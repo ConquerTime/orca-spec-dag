@@ -1,0 +1,177 @@
+// Orca isolated HTML frame bridge: typed RPC, preview fallback, storage prefs,
+// sync.patch subscription and external link handling.
+
+import type { JsonValue, PluginRequestInput, PluginRequestOutput } from 'orca'
+import type {
+  DashboardPayload,
+  PendingFocus,
+  PluginSettings,
+  ProjectsListResponse,
+  SpecStepsPayload,
+  TaskDetailPayload,
+  TimelinePayload,
+  TimelineRange,
+  ViewMode
+} from '../../../plugin/src/protocol'
+
+export const PREFS_KEY = 'uiPrefs.v1'
+
+export type UiPrefs = {
+  theme?: 'dark' | 'light'
+  leftCollapsed?: boolean
+  rightCollapsed?: boolean
+}
+
+export type PreviewData = {
+  projects?: ProjectsListResponse | null
+  dashboard?: DashboardPayload | null
+  steps?: SpecStepsPayload | null
+  taskDetails?: Record<string, TaskDetailPayload>
+  settings?: Partial<PluginSettings>
+  prefs?: UiPrefs
+  timeline?: TimelinePayload | null
+  focusSpecKey?: string
+  focusNodeId?: string
+  /** Optional offline-preview helper so screenshots can open the flow graph directly. */
+  centerView?: 'swimlane' | 'flow'
+}
+
+export function getOrca() {
+  return typeof window !== 'undefined' ? window.orca || null : null
+}
+
+export function getPreviewData(): PreviewData | null {
+  return typeof window !== 'undefined' ? window.__SPEC_DAG_PREVIEW__ || null : null
+}
+
+type RpcName = keyof import('orca').PluginRequests
+
+export async function rpc<K extends RpcName>(
+  name: K,
+  input?: PluginRequestInput<K>
+): Promise<PluginRequestOutput<K>> {
+  const orca = getOrca()
+  if (orca?.plugin) {
+    const request = orca.plugin.request as (n: string, i?: JsonValue) => Promise<unknown>
+    if (input === undefined) {
+      return request(name) as Promise<PluginRequestOutput<K>>
+    }
+    const clean = JSON.parse(JSON.stringify(input)) as JsonValue
+    return request(name, clean) as Promise<PluginRequestOutput<K>>
+  }
+  const preview = getPreviewData()
+  if (preview) {
+    return previewRpc(preview, name, input) as Promise<PluginRequestOutput<K>>
+  }
+  throw new Error('RPC unavailable: ' + String(name))
+}
+
+function previewRpc(preview: PreviewData, name: string, input: unknown): unknown {
+  if (name === 'projects.list') return preview.projects || null
+  if (name === 'dashboard.load') return preview.dashboard || null
+  if (name === 'timeline.load') {
+    if (preview.timeline) return preview.timeline
+    const inp = (input || {}) as { range?: TimelineRange; runId?: string | null }
+    return {
+      range: inp.range || 'all',
+      runId: inp.runId ?? null,
+      botName: preview.dashboard?.botName || null,
+      generatedAt: new Date().toISOString(),
+      nowSec: Date.now() / 1000,
+      startSec: null,
+      endSec: null,
+      summary: {
+        activeSec: 0,
+        peakConcurrency: 0,
+        avgCycleSec: null,
+        reworkSec: 0,
+        reworkPct: null,
+        completedCount: 0,
+        dispatchCount: 0,
+        nodeCount: 0,
+        ongoingCount: 0
+      },
+      completions: [],
+      tasks: {},
+      lanes: [],
+      emptyMessage: '预览模式无时间轴数据'
+    } satisfies TimelinePayload
+  }
+  if (name === 'spec.steps') {
+    if (preview.steps) return preview.steps
+    const inp = (input || {}) as { specKey: string; scope: 'current' | 'history'; issueNumber?: number | null }
+    return {
+      specKey: inp.specKey,
+      scope: inp.scope,
+      runIds: [],
+      activeRunId: null,
+      availableHistoryRuns: [],
+      issueNumber: inp.issueNumber ?? null,
+      nodes: [],
+      edges: [],
+      externalIn: [],
+      externalOut: [],
+      hasCycle: false,
+      emptyReason: '预览模式无步骤详情'
+    } satisfies SpecStepsPayload
+  }
+  if (name === 'task.detail') {
+    const inp = (input || {}) as { runId: string; taskId: string }
+    return preview.taskDetails?.[`${inp.runId}::${inp.taskId}`] || null
+  }
+  if (name === 'settings.get') return preview.settings || {}
+  throw new Error('RPC unavailable: ' + name)
+}
+
+export async function loadPrefs(): Promise<UiPrefs> {
+  const orca = getOrca()
+  if (!orca?.storage) return {}
+  try {
+    const raw = await orca.storage.get(PREFS_KEY)
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const obj = raw as Record<string, JsonValue>
+      return {
+        theme: obj.theme === 'light' ? 'light' : obj.theme === 'dark' ? 'dark' : undefined,
+        leftCollapsed: typeof obj.leftCollapsed === 'boolean' ? obj.leftCollapsed : undefined,
+        rightCollapsed: typeof obj.rightCollapsed === 'boolean' ? obj.rightCollapsed : undefined
+      }
+    }
+  } catch {
+    // fall through to defaults
+  }
+  return {}
+}
+
+export async function savePrefs(prefs: UiPrefs): Promise<void> {
+  const orca = getOrca()
+  if (!orca?.storage) return
+  try {
+    await orca.storage.set(PREFS_KEY, prefs as JsonValue)
+  } catch {
+    // ignore storage failure
+  }
+}
+
+export function subscribeSyncPatch(
+  handler: (patch: import('../../../plugin/src/protocol').SyncPatchEvent) => void
+): import('orca').Disposable | null {
+  const orca = getOrca()
+  if (!orca?.plugin?.on) return null
+  return orca.plugin.on('sync.patch', handler)
+}
+
+export async function openExternal(url: string): Promise<'opened' | 'cancelled' | 'unsupported'> {
+  if (!url || !/^https?:\/\//i.test(url)) return 'unsupported'
+  const orca = getOrca()
+  if (orca?.shell?.openExternal) {
+    try {
+      const res = await orca.shell.openExternal(url)
+      return res?.opened ? 'opened' : 'cancelled'
+    } catch {
+      return 'cancelled'
+    }
+  }
+  return 'unsupported'
+}
+
+export type OpenFullTabFocus = PendingFocus & { mode?: ViewMode }

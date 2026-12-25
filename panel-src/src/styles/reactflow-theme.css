@@ -1,0 +1,293 @@
+/* React Flow canvas theming + Layer-1 flow mode pane (dark/light adaptive) */
+
+/* ── Layer-1 React Flow pane shares split sizing with swimlane-pane ─────── */
+.flow-pane {
+  width: 470px;
+  min-width: 340px;
+  flex-shrink: 0;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+  background: var(--step-bg);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+.wide-layout.left-collapsed.right-collapsed .flow-pane:not(.full-width) {
+  width: 46%;
+  max-width: 680px;
+  min-width: 420px;
+}
+.flow-pane.full-width {
+  width: 100%;
+  border-right: none;
+}
+
+.step-pane {
+  min-height: 0;
+  position: relative;
+}
+.step-flow-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  width: 100%;
+}
+.flow-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  width: 100%;
+}
+.flow-canvas-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+.flow-canvas-toolbar .flow-canvas-title {
+  font-weight: 700;
+  color: var(--text-strong);
+  font-size: 11px;
+}
+.flow-canvas-toolbar .leg-item {
+  gap: 3px;
+}
+.flow-pane-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@container center (max-width: 920px) {
+  .flow-pane,
+  .wide-layout.left-collapsed.right-collapsed .flow-pane:not(.full-width) {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    height: auto;
+    min-height: 0;
+    flex: 1 1 44%;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+  .flow-pane.full-width {
+    flex: 1 1 100%;
+    border-bottom: none;
+  }
+}
+
+/* ── React Flow container ──────────────────────────────────────────────── */
+.react-flow {
+  --xy-background-color-default: transparent;
+  --xy-node-background-color-default: transparent;
+  --xy-node-border-default: none;
+  --xy-node-boxshadow-default: none;
+  --xy-node-color-default: inherit;
+  --xy-edge-stroke-default: #5b8def;
+  background: var(--step-bg);
+  color: var(--text);
+}
+.react-flow.dark {
+  --xy-background-color-default: transparent;
+  --xy-minimap-background-color-default: var(--bg-panel);
+}
+.react-flow.light {
+  --xy-background-color-default: transparent;
+  --xy-minimap-background-color-default: var(--bg-panel);
+}
+.react-flow__pane {
+  cursor: grab;
+}
+.react-flow__pane.dragging {
+  cursor: grabbing;
+}
+.react-flow__node {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+}
+.react-flow__node:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+.react-flow__handle {
+  width: 4px;
+  height: 4px;
+  min-width: 4px;
+  min-height: 4px;
+  border: none;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+.react-flow__edge-path {
+  transition: opacity 0.14s, stroke-width 0.14s;
+}
+.react-flow__attribution {
+  display: none;
+}
+
+/* ── Custom node roots (reuse swimlane/step card visuals) ──────────────── */
+.dag-node.flow-step-node {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.ext-port-node.flow-ext-node {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+}
+.st-card.flow-subtask-node {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.st-card.flow-subtask-node.fold-card {
+  width: 100%;
+  height: 100%;
+}
+
+/* ── Spec Group container node ─────────────────────────────────────────── */
+.spec-group-node {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}
+html.light .spec-group-node {
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+}
+.spec-group-header {
+  height: 38px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+}
+.spec-group-node.collapsed .spec-group-header {
+  border-bottom: none;
+}
+.spec-group-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.spec-group-title {
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--text-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.spec-group-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+.spec-group-node.flash {
+  animation: flashGlow 1.2s ease;
+}
+
+/* ── Semantic SVG edges ────────────────────────────────────────────────── */
+.semantic-edge {
+  fill: none;
+  transition: opacity 0.14s, stroke-width 0.14s;
+}
+.semantic-edge.dimmed {
+  opacity: 0.12 !important;
+}
+.semantic-edge.hl {
+  opacity: 1 !important;
+  stroke-width: 2.5px !important;
+}
+.react-flow__edge .semantic-edge.flow-animated {
+  animation: semanticDashFlow 0.8s linear infinite !important;
+}
+@keyframes semanticDashFlow {
+  to {
+    stroke-dashoffset: -56;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .react-flow__edge .semantic-edge.flow-animated {
+    animation: none !important;
+  }
+}
+
+/* ── MiniMap ───────────────────────────────────────────────────────────── */
+.react-flow__minimap {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: var(--shadow-node);
+}
+.react-flow__minimap-mask {
+  fill: rgba(8, 11, 17, 0.42);
+  stroke: none;
+}
+html.light .react-flow__minimap-mask {
+  fill: rgba(241, 245, 249, 0.55);
+}
+.react-flow__minimap-node {
+  stroke: none;
+}
+
+/* ── Compact segmented view switch in canvas toolbar ───────────────────── */
+.view-switch {
+  display: inline-flex;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 1px;
+}
+.view-switch .seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  font-size: 10px;
+}
+
+/* ── Step flow loading / empty overlays ────────────────────────────────── */
+.step-flow-loading {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.step-flow-empty {
+  padding: 36px 20px;
+}

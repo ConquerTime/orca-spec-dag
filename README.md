@@ -14,22 +14,33 @@
 ## 目录结构
 
 ```text
-plugin/
-├── orca-plugin.json          # 插件 manifest（panel + .specdag customEditor + events + settings）
+plugin/                        # 可直接被 Orca 加载的插件目录
+├── orca-plugin.json           # 插件 manifest（panel + .specdag customEditor + events + settings）
 ├── tsconfig.json
 ├── src/
-│   ├── protocol.ts           # 前后端共享 TypeScript 契约（IPC 类型）
-│   ├── discovery.ts          # Bot / Item / Repo 自动发现与 Spec 分流
-│   ├── githubSync.ts         # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
-│   ├── localOrchestration.ts # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
-│   ├── tokenTailer.ts        # 中轨：四端 JSONL 增量 tail + storage:own L2 缓存 + 全局去重
-│   ├── timeStats.ts          # 时间内核：区间归一化 / 裁剪 / 并集 / 并行峰值 / 返工耗时
-│   ├── timeline.ts           # 时间轴投影：Spec 分组、任务 / Dispatch 行、窗口裁剪汇总
-│   ├── projection.ts         # 状态主权融合、双层 DAG 构建、返工规则、大 Spec 折叠、告警
-│   ├── nav.ts                # 主标签页展开与只读宿主跳转
-│   └── worker.ts             # activate() 入口、生命周期管理、RPC 注册与增量推送
-├── panel/                    # 自包含 HTML/CSS/JS 面板（零外部 CDN 依赖）
-└── tests/                    # discovery / projection / tokenTailer / timeline / worker 单测
+│   ├── protocol.ts            # 前后端共享 TypeScript 契约（IPC 类型）
+│   ├── discovery.ts           # Bot / Item / Repo 自动发现与 Spec 分流
+│   ├── githubSync.ts          # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
+│   ├── localOrchestration.ts  # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
+│   ├── tokenTailer.ts         # 中轨：四端 JSONL 增量 tail + storage:own L2 缓存 + 全局去重
+│   ├── timeStats.ts           # 时间内核：区间归一化 / 裁剪 / 并集 / 并行峰值 / 返工耗时
+│   ├── timeline.ts            # 时间轴投影：Spec 分组、任务 / Dispatch 行、窗口裁剪汇总
+│   ├── projection.ts          # 状态主权融合、双层 DAG 构建、返工规则、大 Spec 折叠、告警
+│   ├── nav.ts                 # 主标签页展开与只读宿主跳转
+│   └── worker.ts              # activate() 入口、生命周期管理、RPC 注册与增量推送
+├── panel/                     # 面板构建产物（Vite 输出，相对路径、离线可用）
+└── tests/                     # discovery / projection / tokenTailer / timeline / worker 单测
+
+panel-src/                     # React + React Flow 面板前端源码（Vite + TypeScript）
+├── index.html
+├── package.json
+├── vite.config.ts
+└── src/
+    ├── main.tsx / App.tsx
+    ├── bridge/orcaBridge.ts   # Orca worker IPC 桥接
+    ├── store/                 # 状态机与 sync.patch 合并
+    ├── components/            # 三栏布局、DAG、时间轴、窄栏、图标
+    ├── hooks/ / lib/ / styles/ / types/
 ```
 
 ---
@@ -85,6 +96,16 @@ orca plugin test ./plugin --json
 
 ```bash
 orca plugin install ./plugin --approve
+```
+
+### 构建面板
+
+`plugin/panel/` 已包含可直接加载的构建产物；修改 `panel-src/` 后重新构建：
+
+```bash
+cd panel-src
+npm ci
+npm run build      # 输出到 ../plugin/panel
 ```
 
 ---

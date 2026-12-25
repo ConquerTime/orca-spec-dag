@@ -4,106 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>需求交付图</title>
-    <link rel="stylesheet" href="styles.css" />
+    <script type="module" crossorigin src="./assets/index-Dx8YDq2P.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/style-BPBvRQtt.css">
   </head>
   <body>
-    <div id="loading-screen" class="loading-screen" role="status" aria-live="polite">
-      <div class="spinner" aria-hidden="true"></div>
-      <div id="loading-text">正在加载需求交付图…</div>
-    </div>
-
-    <!-- Wide Main Tab Shell (3-column collapsible DAG workbench) -->
-    <div id="wide-shell" class="hidden">
-      <header class="topbar" role="banner">
-        <div class="tb-group tb-left">
-          <span id="brand-mark" class="brand-mark" title="需求交付图"></span>
-          <select id="bot-select" class="picker-select" aria-label="选择项目 Bot"></select>
-          <div class="seg-switch" role="tablist" aria-label="视角切换">
-            <button id="mode-spec" class="seg-btn active" type="button" role="tab">Spec</button>
-            <button id="mode-run" class="seg-btn" type="button" role="tab">Run</button>
-            <button id="mode-timeline" class="seg-btn" type="button" role="tab" title="项目级执行时间轴总览">时间轴</button>
-          </div>
-          <select id="run-select" class="picker-select run-picker hidden" aria-label="选择底层 Run"></select>
-        </div>
-
-        <div id="filter-bar" class="filters" aria-label="五态筛选"></div>
-
-        <div class="tb-group tb-right">
-          <div class="search-wrap">
-            <span id="search-ico" class="search-ico"></span>
-            <input id="search-input" class="search-input" type="search" placeholder="#票号 / 模型…" aria-label="搜索" />
-          </div>
-          <div id="top-metrics" class="tb-group"></div>
-          <button id="btn-sync-status" class="icon-btn" type="button" title="同步状态"></button>
-          <button id="btn-refresh" class="icon-btn" type="button" title="强制刷新（本地 + GitHub）" aria-label="刷新"></button>
-          <button id="btn-settings" class="icon-btn" type="button" title="规则与仓库映射设置" aria-label="设置"></button>
-          <button id="btn-toggle-left" class="icon-btn" type="button" title="收起/展开左栏 ([)" aria-label="切换左栏"></button>
-          <button id="btn-toggle-right" class="icon-btn" type="button" title="收起/展开右栏 (])" aria-label="切换右栏"></button>
-          <button id="btn-theme" class="icon-btn" type="button" title="切换深浅主题" aria-label="切换主题"></button>
-          <button id="btn-open-tab" class="expand-tab-btn hidden" type="button" title="在主编辑区展开"></button>
-        </div>
-      </header>
-
-      <div id="wide-layout" class="wide-layout">
-        <aside id="left-col" class="side-col left-col" aria-label="选中详情与成本账单"></aside>
-
-        <main class="col-center">
-          <div class="canvas-toolbar">
-            <div id="spec-tabs" class="spec-tabs"></div>
-            <div class="toolbar-right">
-              <button id="btn-only-anom" class="icon-btn" type="button" title="仅看活跃与异常（进行中 / 就绪 / 失败 / 阻塞及告警）"></button>
-              <button id="btn-toggle-fold" class="icon-btn" type="button" title="展开/收起大 Spec 的已合基线与待开工队列"></button>
-              <button id="btn-toggle-steps" class="icon-btn" type="button" title="展开/收起第二层步骤图"></button>
-            </div>
-          </div>
-          <div class="center-split">
-            <div id="swimlane-pane" class="swimlane-pane"></div>
-            <div id="step-pane" class="step-pane hidden"></div>
-          </div>
-          <div id="timeline-pane" class="timeline-pane hidden"></div>
-        </main>
-
-        <aside id="right-col" class="side-col right-col" aria-label="路线图与管理者告警"></aside>
-
-        <button id="edge-restore-left" class="edge-tab edge-left hidden" type="button" title="展开左栏 ([)" aria-label="展开左栏"></button>
-        <button id="edge-restore-right" class="edge-tab edge-right hidden" type="button" title="展开右栏 (])" aria-label="展开右栏"></button>
-      </div>
-    </div>
-
-    <!-- Narrow Right Sidebar Shell (<= 520px) -->
-    <section id="narrow-shell" class="narrow-view hidden" aria-label="侧栏聚焦视图"></section>
-
-    <!-- Settings Popover -->
-    <div id="settings-popover" class="popover hidden" role="dialog" aria-label="插件设置">
-      <div class="pop-head">
-        <span>插件设置</span>
-        <button id="btn-close-settings" class="icon-btn" type="button" aria-label="关闭"></button>
-      </div>
-      <div class="pop-field">
-        <label for="set-repo-map">Bot → GitHub 仓库映射 (JSON)</label>
-        <textarea id="set-repo-map" rows="3"></textarea>
-      </div>
-      <div class="pop-field">
-        <label for="set-rework-re">返工与同步语义词表 (Regex)</label>
-        <input id="set-rework-re" type="text" />
-      </div>
-      <div class="pop-field">
-        <label for="set-turns">超高轮次阈值</label>
-        <input id="set-turns" type="number" min="10" max="2000" />
-      </div>
-      <div class="pop-field">
-        <label for="set-gh-interval">GitHub 刷新周期（分钟）</label>
-        <input id="set-gh-interval" type="number" min="1" max="1440" />
-      </div>
-      <div class="pop-actions">
-        <button id="btn-save-settings" class="expand-tab-btn" type="button">保存</button>
-      </div>
-    </div>
-
-    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-
-    <script src="icons.js"></script>
-    <script src="dagLayout.js"></script>
-    <script src="app.js"></script>
+    <div id="root"></div>
   </body>
 </html>

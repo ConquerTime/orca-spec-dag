@@ -1,0 +1,1008 @@
+// Global dashboard state machine: boot sequence, RPC orchestration, immutable
+// sync.patch merge, timeline race guard (req seq), lazy task.detail cache,
+// navigation/focus requests and UI preferences.
+
+import { useSyncExternalStore } from 'react'
+import {
+  getOrca,
+  getPreviewData,
+  loadPrefs,
+  openExternal,
+  rpc,
+  savePrefs,
+  subscribeSyncPatch
+} from '../bridge/orcaBridge'
+import type {
+  AlertItem,
+  CrossSpecEdge,
+  DashboardPayload,
+  NavTargetInput,
+  PendingFocus,
+  PluginSettings,
+  ProjectsListResponse,
+  SettingsUpdateInput,
+  SpecStepsPayload,
+  SpecSwimlane,
+  SubTaskNode,
+  SyncPatchEvent,
+  SyncPatchNodeUpdate,
+  TaskDetailPayload,
+  TimelineNode,
+  TimelinePayload,
+  TimelineRange,
+  ViewMode
+} from '../../../plugin/src/protocol'
+
+export type FilterId = 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
+export type AppMode = 'spec' | 'run' | 'timeline'
+export type SelectedKind = 'spec' | 'node' | 'step' | null
+export type PreviewTab = 'spec' | 'result'
+export type CenterView = 'swimlane' | 'flow'
+export type StepScope = 'current' | 'history'
+export type Theme = 'dark' | 'light'
+
+export type FocusRequest = {
+  specKey: string
+  nodeId?: string
+  nonce: number
+}
+
+export type FlashNode = {
+  specKey: string
+  nodeId: string
+  nonce: number
+}
+
+export type DashboardState = {
+  booted: boolean
+  bootError: string | null
+  projects: ProjectsListResponse | null
+  dashboard: DashboardPayload | null
+  settings: PluginSettings | null
+  mode: AppMode
+  botName: string | null
+  runId: string | null
+  theme: Theme
+  leftCollapsed: boolean
+  rightCollapsed: boolean
+  isEditorSurface: boolean
+  settingsOpen: boolean
+
+  filter: FilterId
+  search: string
+  specFilter: string
+  onlyAnom: boolean
+  unfoldedSpecs: Record<string, boolean>
+  allUnfolded: boolean
+  collapsedSpecs: Record<string, boolean>
+  centerView: CenterView
+
+  // Timeline view
+  timelineRange: TimelineRange
+  timelineRunId: string | null
+  timeline: TimelinePayload | null
+  timelineLoading: boolean
+  timelineZoom: number
+  timelineExpandedNodes: Record<string, boolean>
+  timelineExpandedTasks: Record<string, boolean>
+  timelineCollapsedSpecs: Record<string, boolean>
+
+  selectedKind: SelectedKind
+  selectedSpecKey: string | null
+  selectedNodeId: string | null
+  selectedStepId: string | null
+  previewTab: PreviewTab
+  taskDetailCache: Record<string, TaskDetailPayload>
+  loadingDetailKey: string | null
+
+  // Layer-2 step DAG
+  stepPaneOpen: boolean
+  stepScope: StepScope
+  stepHistoryRunId: string | null
+  stepsPayload: SpecStepsPayload | null
+  stepLoading: boolean
+
+  refreshing: boolean
+  toast: string | null
+  focusRequest: FocusRequest | null
+  flashNode: FlashNode | null
+}
+
+const initialState: DashboardState = {
+  booted: false,
+  bootError: null,
+  projects: null,
+  dashboard: null,
+  settings: null,
+  mode: 'spec',
+  botName: null,
+  runId: null,
+  theme: 'dark',
+  leftCollapsed: false,
+  rightCollapsed: false,
+  isEditorSurface: false,
+  settingsOpen: false,
+
+  filter: 'all',
+  search: '',
+  specFilter: 'all',
+  onlyAnom: false,
+  unfoldedSpecs: {},
+  allUnfolded: false,
+  collapsedSpecs: {},
+  centerView: 'swimlane',
+
+  timelineRange: 'all',
+  timelineRunId: null,
+  timeline: null,
+  timelineLoading: false,
+  timelineZoom: 1,
+  timelineExpandedNodes: {},
+  timelineExpandedTasks: {},
+  timelineCollapsedSpecs: {},
+
+  selectedKind: null,
+  selectedSpecKey: null,
+  selectedNodeId: null,
+  selectedStepId: null,
+  previewTab: 'spec',
+  taskDetailCache: {},
+  loadingDetailKey: null,
+
+  stepPaneOpen: false,
+  stepScope: 'current',
+  stepHistoryRunId: null,
+  stepsPayload: null,
+  stepLoading: false,
+
+  refreshing: false,
+  toast: null,
+  focusRequest: null,
+  flashNode: null
+}
+
+let state: DashboardState = initialState
+const listeners = new Set<() => void>()
+
+function setState(patch: Partial<DashboardState> | ((s: DashboardState) => Partial<DashboardState>)) {
+  const next = typeof patch === 'function' ? patch(state) : patch
+  state = { ...state, ...next }
+  listeners.forEach((l) => l())
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+export function getState(): DashboardState {
+  return state
+}
+
+export function useDashboardStore(): DashboardState {
+  return useSyncExternalStore(subscribe, getState, getState)
+}
+
+// ── Selectors ─────────────────────────────────────────────────────────────
+
+export function findSpec(dash: DashboardPayload | null, specKey: string | null | undefined): SpecSwimlane | null {
+  if (!dash || !specKey) return null
+  return dash.specs.find((s) => s.specKey === specKey) || null
+}
+
+export function findNode(
+  dash: DashboardPayload | null,
+  specKey: string | null | undefined,
+  nodeId: string | null | undefined
+): SubTaskNode | null {
+  const sp = findSpec(dash, specKey)
+  if (!sp || !nodeId) return null
+  return sp.nodes.find((n) => n.id === nodeId) || null
+}
+
+export function findTimelineLane(timeline: TimelinePayload | null, specKey: string | null | undefined) {
+  if (!timeline || !specKey) return null
+  return timeline.lanes.find((l) => l.specKey === specKey) || null
+}
+
+export function findTimelineNode(
+  timeline: TimelinePayload | null,
+  specKey: string | null | undefined,
+  nodeId: string | null | undefined
+): TimelineNode | null {
+  const lane = findTimelineLane(timeline, specKey)
+  if (!lane || !nodeId) return null
+  return lane.nodes.find((n) => n.id === nodeId) || null
+}
+
+export function nodeMatchesFilter(
+  n: SubTaskNode,
+  filter: FilterId,
+  search: string,
+  onlyAnom: boolean
+): boolean {
+  if (filter === 'in_progress' && n.status !== 'in_progress') return false
+  if (filter === 'ready' && n.status !== 'ready') return false
+  if (filter === 'bad' && n.status !== 'failed' && n.status !== 'blocked') return false
+  if (filter === 'completed' && n.status !== 'completed') return false
+  if (filter === 'pending' && n.status !== 'pending') return false
+  if (onlyAnom) {
+    const interesting =
+      n.status === 'in_progress' ||
+      n.status === 'failed' ||
+      n.status === 'blocked' ||
+      n.status === 'ready' ||
+      n.flags.prConflict ||
+      n.flags.headDiff ||
+      n.flags.highRework ||
+      n.flags.waitingHuman
+    if (!interesting) return false
+  }
+  if (search) {
+    const q = search.toLowerCase()
+    const hay = [
+      n.title,
+      n.issueNumber ? `#${n.issueNumber}` : '',
+      n.tokens.historicalTotal.primaryModel || '',
+      n.tokens.currentRun.primaryModel || '',
+      n.branch || '',
+      n.prs.map((p) => `#${p.number} ${p.headRefName}`).join(' ')
+    ]
+      .join(' ')
+      .toLowerCase()
+    if (!hay.includes(q)) return false
+  }
+  return true
+}
+
+export function isCrossLinked(
+  dash: DashboardPayload | null,
+  hoverCrossNode: string | null,
+  specKey: string,
+  nodeId: string
+): boolean {
+  if (!hoverCrossNode) return false
+  const cur = `${specKey}::${nodeId}`
+  if (cur === hoverCrossNode) return true
+  for (const ce of (dash?.crossSpecEdges || []) as CrossSpecEdge[]) {
+    const fromKey = `${ce.fromSpecKey}::${ce.fromNodeId}`
+    const toKey = `${ce.toSpecKey}::${ce.toNodeId}`
+    if (hoverCrossNode === fromKey && cur === toKey) return true
+    if (hoverCrossNode === toKey && cur === fromKey) return true
+  }
+  return false
+}
+
+export function getDashboardMode(s: DashboardState = state): ViewMode {
+  if (s.mode === 'timeline') return s.timelineRunId ? 'run' : 'spec'
+  return s.mode
+}
+
+export function getActiveRunId(s: DashboardState = state): string | null {
+  if (s.mode === 'timeline') return s.timelineRunId
+  return s.mode === 'run' ? s.runId : null
+}
+
+// ── Runtime helpers ───────────────────────────────────────────────────────
+
+let bootStarted = false
+let timelineReqSeq = 0
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+let timelineRefreshTimer: ReturnType<typeof setInterval> | null = null
+let nonceCounter = 0
+const disposables: Array<{ dispose(): void }> = []
+let pagehideListener: (() => void) | null = null
+
+function nextNonce() {
+  nonceCounter += 1
+  return nonceCounter
+}
+
+function applyThemeClass(theme: Theme) {
+  if (typeof document === 'undefined') return
+  document.documentElement.classList.toggle('dark', theme === 'dark')
+  document.documentElement.classList.toggle('light', theme === 'light')
+}
+
+function persistPrefs() {
+  void savePrefs({
+    theme: state.theme,
+    leftCollapsed: state.leftCollapsed,
+    rightCollapsed: state.rightCollapsed
+  })
+}
+
+function showToast(msg: string) {
+  if (toastTimer) clearTimeout(toastTimer)
+  setState({ toast: msg })
+  toastTimer = setTimeout(() => {
+    setState({ toast: null })
+    toastTimer = null
+  }, 2600)
+}
+
+function openExternalUrl(url: string) {
+  if (!url || !/^https?:\/\//i.test(url)) return
+  void openExternal(url).then((res) => {
+    if (res === 'cancelled') showToast('外链打开已取消')
+    else if (res === 'unsupported') showToast(url)
+  })
+}
+
+async function navOpenTarget(payload: NavTargetInput) {
+  try {
+    const res = await rpc('nav.openTarget', payload)
+    showToast(res?.message || (res?.ok ? '已跳转' : '跳转失败'))
+  } catch {
+    showToast('当前环境不支持宿主跳转')
+  }
+}
+
+async function openFullTab(focus: PendingFocus) {
+  try {
+    const res = await rpc('nav.openTab', focus)
+    showToast(res?.message || (res?.ok ? '已在主标签页展开' : '展开失败'))
+  } catch {
+    showToast('预览模式无法打开宿主标签页')
+  }
+}
+
+// ── Data loading ──────────────────────────────────────────────────────────
+
+async function loadDashboard(forceRefresh?: boolean): Promise<void> {
+  try {
+    const reqMode = getDashboardMode()
+    const reqRunId = reqMode === 'run' ? getActiveRunId() : null
+    const dash = await rpc('dashboard.load', {
+      mode: reqMode,
+      botName: state.botName || undefined,
+      runId: reqRunId || undefined,
+      forceRefresh: Boolean(forceRefresh)
+    })
+    const patch: Partial<DashboardState> = { dashboard: dash }
+    if (!state.selectedSpecKey && dash.specs.length > 0) {
+      patch.selectedKind = 'spec'
+      patch.selectedSpecKey = dash.specs[0].specKey
+    }
+    setState(patch)
+    if (state.mode === 'timeline') {
+      await loadTimeline()
+    }
+    setState({ booted: true })
+  } catch (err) {
+    const msg = `加载失败：${(err as Error)?.message || String(err)}`
+    setState({ bootError: msg })
+  }
+}
+
+async function loadTimeline(): Promise<void> {
+  if (state.mode !== 'timeline') return
+  const seq = ++timelineReqSeq
+  setState({ timelineLoading: true })
+  try {
+    const payload = await rpc('timeline.load', {
+      botName: state.botName || undefined,
+      runId: state.timelineRunId || null,
+      range: state.timelineRange
+    })
+    if (seq !== timelineReqSeq || state.mode !== 'timeline') return
+    setState({ timeline: payload })
+  } catch {
+    if (seq === timelineReqSeq && state.mode === 'timeline') setState({ timeline: null })
+  } finally {
+    if (seq === timelineReqSeq) setState({ timelineLoading: false })
+  }
+}
+
+async function loadSteps(): Promise<void> {
+  const sp = findSpec(state.dashboard, state.selectedSpecKey)
+  const node = sp ? findNode(state.dashboard, sp.specKey, state.selectedNodeId) : null
+  if (!sp || !node) return
+  setState({ stepLoading: true })
+  try {
+    const payload = await rpc('spec.steps', {
+      specKey: sp.specKey,
+      scope: state.stepScope,
+      issueNumber: node.issueNumber,
+      historyRunId: state.stepHistoryRunId,
+      botName: state.botName,
+      mode: getDashboardMode(),
+      runId: state.runId
+    })
+    setState({ stepsPayload: payload })
+  } catch {
+    setState({
+      stepsPayload: {
+        specKey: sp.specKey,
+        scope: state.stepScope,
+        runIds: [],
+        activeRunId: null,
+        availableHistoryRuns: [],
+        issueNumber: node.issueNumber,
+        nodes: [],
+        edges: [],
+        externalIn: [],
+        externalOut: [],
+        hasCycle: false,
+        emptyReason: '步骤数据加载失败'
+      }
+    })
+  } finally {
+    setState({ stepLoading: false })
+  }
+}
+
+// ── Selection & navigation ────────────────────────────────────────────────
+
+async function selectSubTask(specKey: string, nodeId: string): Promise<void> {
+  setState({
+    selectedKind: 'node',
+    selectedSpecKey: specKey,
+    selectedNodeId: nodeId,
+    selectedStepId: null,
+    stepPaneOpen: true,
+    stepScope: 'current',
+    stepHistoryRunId: null
+  })
+  await loadSteps()
+}
+
+async function selectStep(runId: string, taskId: string): Promise<void> {
+  const key = `${runId}::${taskId}`
+  const alreadyLoading = state.loadingDetailKey === key
+  setState({
+    selectedKind: 'step',
+    selectedStepId: taskId
+  })
+  if (state.taskDetailCache[key] || alreadyLoading) return
+  setState({ loadingDetailKey: key })
+  try {
+    const detail = await rpc('task.detail', { runId, taskId })
+    if (detail) {
+      setState((s) => ({ taskDetailCache: { ...s.taskDetailCache, [key]: detail } }))
+    }
+  } catch {
+    // leave empty
+  } finally {
+    setState((s) => (s.loadingDetailKey === key ? { loadingDetailKey: null } : {}))
+  }
+}
+
+async function jumpToNode(specKey: string, nodeId: string): Promise<void> {
+  setState((s) => ({
+    filter: 'all',
+    specFilter: 'all',
+    onlyAnom: false,
+    search: '',
+    collapsedSpecs: { ...s.collapsedSpecs, [specKey]: false },
+    unfoldedSpecs: { ...s.unfoldedSpecs, [specKey]: true }
+  }))
+  if (state.mode === 'timeline') {
+    const nextMode: ViewMode = specKey.startsWith('run:') ? 'run' : 'spec'
+    setState({
+      mode: nextMode,
+      runId: nextMode === 'run' ? specKey.slice(4) : state.runId,
+      timelineRunId: null,
+      timeline: null
+    })
+    await loadDashboard(false)
+    await selectSubTask(specKey, nodeId)
+    setState({
+      focusRequest: { specKey, nodeId, nonce: nextNonce() },
+      flashNode: { specKey, nodeId, nonce: nextNonce() }
+    })
+    return
+  }
+  await selectSubTask(specKey, nodeId)
+  setState({
+    focusRequest: { specKey, nodeId, nonce: nextNonce() },
+    flashNode: { specKey, nodeId, nonce: nextNonce() }
+  })
+}
+
+function handleAlertClick(a: AlertItem): void {
+  if (a.specKey && a.nodeId) {
+    void jumpToNode(a.specKey, a.nodeId)
+  } else if (a.specKey) {
+    setState({
+      specFilter: a.specKey,
+      selectedKind: 'spec',
+      selectedSpecKey: a.specKey,
+      selectedNodeId: null,
+      focusRequest: { specKey: a.specKey, nonce: nextNonce() }
+    })
+  } else if (a.url) {
+    openExternalUrl(a.url)
+  } else if (a.terminalId || a.workspaceId) {
+    rpc('nav.openTarget', {
+      kind: a.terminalId ? 'terminal' : 'workspace',
+      terminalId: a.terminalId,
+      workspaceId: a.workspaceId
+    }).catch(() => undefined)
+  } else if (a.itemNumber) {
+    rpc('nav.openTarget', {
+      kind: 'item',
+      itemNumber: a.itemNumber,
+      botName: state.botName || undefined
+    }).catch(() => undefined)
+  }
+}
+
+// ── sync.patch immutable merge ────────────────────────────────────────────
+
+function applyPatchNodes(dash: DashboardPayload, updates: SyncPatchNodeUpdate[]): DashboardPayload {
+  if (!updates.length) return dash
+  const map = new Map(updates.map((u) => [`${u.specKey}::${u.nodeId}`, u]))
+  let anyChanged = false
+  const specs = dash.specs.map((sp) => {
+    let specChanged = false
+    const nodes = sp.nodes.map((n) => {
+      const u = map.get(`${sp.specKey}::${n.id}`)
+      if (!u) return n
+      specChanged = true
+      anyChanged = true
+      return {
+        ...n,
+        status: u.status,
+        localState: u.localState,
+        agentState: u.agentState,
+        workspaceId: u.workspaceId,
+        terminalId: u.terminalId,
+        flags: u.flags,
+        currentStepCount: u.currentStepCount,
+        historyStepCount: u.historyStepCount,
+        tokens: u.tokens
+      }
+    })
+    return specChanged ? { ...sp, nodes } : sp
+  })
+  return anyChanged ? { ...dash, specs } : dash
+}
+
+function applySyncPatch(patch: SyncPatchEvent): void {
+  if (!patch || !state.dashboard) return
+  if (patch.reloadRequired) {
+    void loadDashboard(false)
+    return
+  }
+  const dash = state.dashboard
+  let next: DashboardPayload = {
+    ...dash,
+    freshness: patch.freshness,
+    summary: patch.summary ?? dash.summary,
+    alerts: patch.changedAlerts ?? dash.alerts
+  }
+  if (Array.isArray(patch.changedNodes)) {
+    next = applyPatchNodes(next, patch.changedNodes)
+  }
+  setState({ dashboard: next })
+  if (state.mode === 'timeline') {
+    void loadTimeline()
+  }
+}
+
+// ── Boot / dispose ────────────────────────────────────────────────────────
+
+async function boot(): Promise<void> {
+  if (bootStarted) return
+  bootStarted = true
+
+  const previewData = getPreviewData()
+  if (previewData) {
+    const prefs = previewData.prefs || {}
+    const theme: Theme = prefs.theme === 'light' ? 'light' : 'dark'
+    if (prefs.theme) applyThemeClass(theme)
+    const dashboard = previewData.dashboard || null
+    const patch: Partial<DashboardState> = {
+      theme: prefs.theme === 'light' ? 'light' : prefs.theme === 'dark' ? 'dark' : 'dark',
+      leftCollapsed: typeof prefs.leftCollapsed === 'boolean' ? prefs.leftCollapsed : false,
+      rightCollapsed: typeof prefs.rightCollapsed === 'boolean' ? prefs.rightCollapsed : false,
+      centerView: previewData.centerView === 'flow' ? 'flow' : 'swimlane',
+      projects: previewData.projects || null,
+      dashboard,
+      botName: dashboard?.botName || null
+    }
+    if (previewData.steps) {
+      patch.stepsPayload = previewData.steps
+      patch.stepPaneOpen = true
+      patch.selectedKind = 'node'
+      patch.selectedSpecKey = previewData.focusSpecKey || previewData.steps.specKey
+      patch.selectedNodeId =
+        previewData.focusNodeId ||
+        (previewData.steps.issueNumber ? `gh-${previewData.steps.issueNumber}` : null)
+    } else if (dashboard?.specs?.[0]) {
+      patch.selectedKind = 'spec'
+      patch.selectedSpecKey = dashboard.specs[0].specKey
+    }
+    if (previewData.timeline) {
+      patch.timeline = previewData.timeline
+      patch.mode = 'timeline'
+      patch.timelineRange = previewData.timeline.range || 'all'
+    }
+    setState({ ...patch, booted: true })
+    return
+  }
+
+  // 1. UI preferences from orca.storage (memory-only offline preview already returned)
+  const prefs = await loadPrefs()
+  if (prefs.theme) applyThemeClass(prefs.theme === 'light' ? 'light' : 'dark')
+  setState({
+    theme: prefs.theme === 'light' ? 'light' : 'dark',
+    leftCollapsed: Boolean(prefs.leftCollapsed),
+    rightCollapsed: Boolean(prefs.rightCollapsed)
+  })
+
+  // 2. Editor surface detection
+  const orca = getOrca()
+  const isEditorSurface = Boolean(orca?.document)
+  setState({ isEditorSurface })
+
+  // 3. Document handshake (custom editor)
+  if (orca?.document?.get) {
+    orca.document.get().catch(() => undefined)
+  }
+
+  // 4. Subscribe sync.patch (disposed on unmount)
+  const sub = subscribeSyncPatch(applySyncPatch)
+  if (sub) disposables.push(sub)
+
+  // 5. panel.hello → pendingFocus
+  let pendingFocus: PendingFocus | null = null
+  try {
+    const hello = await rpc('panel.hello', { surface: isEditorSurface ? 'editor' : 'panel' })
+    pendingFocus = hello?.pendingFocus || null
+  } catch {
+    // continue loading
+  }
+
+  // 6. projects.list
+  try {
+    const projects = await rpc('projects.list')
+    setState({ projects, botName: pendingFocus?.botName || projects?.defaultBotName || null })
+    if (pendingFocus?.mode) setState({ mode: pendingFocus.mode })
+    if (pendingFocus?.runId) setState({ runId: pendingFocus.runId })
+  } catch {
+    // continue with default
+  }
+
+  // 7. dashboard.load
+  await loadDashboard(false)
+  if (pendingFocus?.specKey && pendingFocus?.issueNumber) {
+    void jumpToNode(pendingFocus.specKey, `gh-${pendingFocus.issueNumber}`)
+  } else if (pendingFocus?.specKey) {
+    setState({ selectedKind: 'spec', selectedSpecKey: pendingFocus.specKey, selectedNodeId: null })
+  }
+
+  // pagehide → panel.bye
+  pagehideListener = () => {
+    if (orca?.plugin) orca.plugin.request('panel.bye', {}).catch(() => undefined)
+  }
+  window.addEventListener('pagehide', pagehideListener)
+
+  // Keep the "now" line and ongoing durations fresh while the timeline view is open.
+  timelineRefreshTimer = setInterval(() => {
+    if (state.mode === 'timeline' && !document.hidden && !state.timelineLoading) {
+      void loadTimeline()
+    }
+  }, 60000)
+}
+
+function dispose(): void {
+  for (const d of disposables) {
+    try {
+      d.dispose()
+    } catch {
+      // ignore
+    }
+  }
+  disposables.length = 0
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+  if (timelineRefreshTimer) {
+    clearInterval(timelineRefreshTimer)
+    timelineRefreshTimer = null
+  }
+  if (pagehideListener) {
+    window.removeEventListener('pagehide', pagehideListener)
+    pagehideListener = null
+  }
+  bootStarted = false
+}
+
+// ── Actions ───────────────────────────────────────────────────────────────
+
+export const dashboardActions = {
+  boot,
+  dispose,
+  loadDashboard,
+  loadTimeline,
+  loadSteps,
+  selectSubTask,
+  selectStep,
+  jumpToNode,
+  handleAlertClick,
+  navOpenTarget,
+  openExternalUrl,
+  openFullTab,
+  showToast,
+
+  setMode(mode: AppMode) {
+    if (state.mode === mode) return
+    const patch: Partial<DashboardState> = {
+      mode,
+      timelineRunId: null,
+      selectedSpecKey: null,
+      selectedNodeId: null,
+      selectedStepId: null,
+      stepPaneOpen: false
+    }
+    if (mode === 'timeline') {
+      patch.timeline = null
+      patch.specFilter = 'all'
+    }
+    setState(patch)
+    void loadDashboard(false)
+  },
+
+  setBotName(botName: string) {
+    const patch: Partial<DashboardState> = {
+      botName,
+      selectedSpecKey: null,
+      selectedNodeId: null,
+      selectedStepId: null,
+      stepPaneOpen: false
+    }
+    if (state.mode === 'timeline') {
+      patch.timelineRunId = null
+      patch.timeline = null
+      patch.specFilter = 'all'
+    }
+    setState(patch)
+    void loadDashboard(false)
+  },
+
+  setNarrowBotName(botName: string) {
+    setState({ botName, mode: 'spec' })
+    void loadDashboard(false)
+  },
+
+  setRunSelect(value: string) {
+    if (state.mode === 'timeline') {
+      setState({
+        timelineRunId: value || null,
+        timeline: null,
+        selectedSpecKey: null,
+        selectedNodeId: null,
+        stepPaneOpen: false
+      })
+      void loadDashboard(false)
+      return
+    }
+    setState({
+      runId: value,
+      selectedSpecKey: null,
+      selectedNodeId: null,
+      stepPaneOpen: false
+    })
+    void loadDashboard(false)
+  },
+
+  setFilter(filter: FilterId) {
+    setState({ filter })
+  },
+
+  setSearch(search: string) {
+    setState({ search })
+  },
+
+  setSpecFilter(specFilter: string) {
+    setState({ specFilter })
+  },
+
+  setCenterView(centerView: CenterView) {
+    setState({ centerView })
+  },
+
+  toggleOnlyAnom() {
+    setState({ onlyAnom: !state.onlyAnom })
+  },
+
+  toggleAllUnfolded() {
+    const next = !state.allUnfolded
+    setState(next ? { allUnfolded: true } : { allUnfolded: false, unfoldedSpecs: {} })
+  },
+
+  toggleSpecCollapsed(specKey: string) {
+    setState((s) => ({
+      collapsedSpecs: { ...s.collapsedSpecs, [specKey]: !s.collapsedSpecs[specKey] }
+    }))
+  },
+
+  unfoldSpec(specKey: string) {
+    setState((s) => ({ unfoldedSpecs: { ...s.unfoldedSpecs, [specKey]: true } }))
+  },
+
+  selectSpec(specKey: string) {
+    setState({
+      selectedKind: 'spec',
+      selectedSpecKey: specKey,
+      selectedNodeId: null
+    })
+  },
+
+  toggleStepsPane() {
+    if (state.stepPaneOpen) {
+      setState({ stepPaneOpen: false })
+      return
+    }
+    if (state.selectedSpecKey && state.selectedNodeId) {
+      setState({ stepPaneOpen: true })
+      return
+    }
+    const sp = findSpec(state.dashboard, state.selectedSpecKey) || state.dashboard?.specs?.[0] || null
+    const first =
+      sp?.nodes?.find((n) => n.currentStepCount > 0 || n.historyStepCount > 0) || sp?.nodes?.[0] || null
+    if (sp && first) {
+      void selectSubTask(sp.specKey, first.id)
+    }
+  },
+
+  closeStepPane() {
+    setState({ stepPaneOpen: false })
+  },
+
+  setStepScope(scope: StepScope) {
+    setState({ stepScope: scope })
+    void loadSteps()
+  },
+
+  setStepHistoryRunId(runId: string) {
+    setState({ stepHistoryRunId: runId })
+    void loadSteps()
+  },
+
+  setPreviewTab(tab: PreviewTab) {
+    setState({ previewTab: tab })
+  },
+
+  toggleTheme() {
+    const theme: Theme = state.theme === 'dark' ? 'light' : 'dark'
+    applyThemeClass(theme)
+    setState({ theme })
+    persistPrefs()
+  },
+
+  toggleLeftCollapsed() {
+    setState({ leftCollapsed: !state.leftCollapsed })
+    persistPrefs()
+  },
+
+  toggleRightCollapsed() {
+    setState({ rightCollapsed: !state.rightCollapsed })
+    persistPrefs()
+  },
+
+  setLeftCollapsed(leftCollapsed: boolean) {
+    setState({ leftCollapsed })
+    persistPrefs()
+  },
+
+  setRightCollapsed(rightCollapsed: boolean) {
+    setState({ rightCollapsed })
+    persistPrefs()
+  },
+
+  async refresh() {
+    if (state.refreshing) return
+    setState({ refreshing: true })
+    try {
+      await rpc('sync.refresh', {
+        scope: 'all',
+        mode: getDashboardMode(),
+        botName: state.botName || undefined,
+        runId: getActiveRunId() || undefined
+      })
+      await loadDashboard(false)
+      showToast('已完成本地与 GitHub 全量同步')
+    } catch {
+      showToast('刷新失败')
+    } finally {
+      setState({ refreshing: false })
+    }
+  },
+
+  async openSettings() {
+    setState({ settingsOpen: true })
+    try {
+      const s = await rpc('settings.get')
+      setState({ settings: s })
+    } catch {
+      showToast('无法读取设置')
+    }
+  },
+
+  closeSettings() {
+    setState({ settingsOpen: false })
+  },
+
+  async saveSettings(input: SettingsUpdateInput) {
+    try {
+      const s = await rpc('settings.update', input)
+      setState({ settings: s, settingsOpen: false })
+      showToast('设置已保存，正在重算…')
+      void loadDashboard(true)
+    } catch {
+      showToast('保存设置失败')
+    }
+  },
+
+  // Timeline
+  async setTimelineRange(range: TimelineRange) {
+    if (state.timelineRange === range) return
+    setState({ timelineRange: range, timeline: null })
+    await loadTimeline()
+  },
+
+  setTimelineZoom(z: number) {
+    setState({ timelineZoom: z })
+  },
+
+  toggleTimelineSpecCollapsed(specKey: string) {
+    setState((s) => ({
+      timelineCollapsedSpecs: {
+        ...s.timelineCollapsedSpecs,
+        [specKey]: !s.timelineCollapsedSpecs[specKey]
+      }
+    }))
+  },
+
+  toggleTimelineNode(key: string) {
+    setState((s) => ({
+      timelineExpandedNodes: {
+        ...s.timelineExpandedNodes,
+        [key]: !s.timelineExpandedNodes[key]
+      }
+    }))
+  },
+
+  toggleTimelineTask(key: string) {
+    setState((s) => ({
+      timelineExpandedTasks: {
+        ...s.timelineExpandedTasks,
+        [key]: !s.timelineExpandedTasks[key]
+      }
+    }))
+  },
+
+  selectTimelineNode(specKey: string, nodeId: string) {
+    setState({
+      selectedKind: 'node',
+      selectedSpecKey: specKey,
+      selectedNodeId: nodeId,
+      selectedStepId: null
+    })
+  },
+
+  selectTimelineSpec(specKey: string) {
+    setState({
+      selectedKind: 'spec',
+      selectedSpecKey: specKey,
+      selectedNodeId: null,
+      selectedStepId: null
+    })
+  },
+
+  /** Select the spec via right-rail roadmap click (toggles spec filter). */
+  focusRoadmapSpec(specKey: string) {
+    setState({
+      specFilter: state.specFilter === specKey ? 'all' : specKey,
+      selectedKind: 'spec',
+      selectedSpecKey: specKey,
+      selectedNodeId: null
+    })
+  }
+}

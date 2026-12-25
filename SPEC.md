@@ -231,38 +231,48 @@ flowchart LR
 
 ---
 
-## 8. 工程目录规划（原地重构 `plugin/`）
+## 8. 工程目录规划
 
 ```text
-plugin/
-├── orca-plugin.json          # id: "orca-spec-dag", panel + .specdag customEditor + events
+plugin/                        # Orca 插件目录（可直接加载）
+├── orca-plugin.json           # id: "orca-spec-dag", panel + .specdag customEditor + events
 ├── tsconfig.json
 ├── src/
-│   ├── protocol.ts           # 前后端共享 TypeScript 契约（五态、图标类别枚举、IPC 类型）
-│   ├── discovery.ts          # Bot/Item/Repo 三级自动发现 + 非 Spec 分流
-│   ├── githubSync.ts         # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
-│   ├── localOrchestration.ts # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
-│   ├── tokenTailer.ts        # 中轨：四端 JSONL 增量 tail + storage:own L2 缓存 + 全局去重
-│   ├── timeStats.ts          # 时间内核：区间归一化/裁剪/并集/并行峰值/等待/返工耗时指标
-│   ├── timeline.ts           # 时间轴投影：Spec 分组、子任务/任务/Dispatch 行、窗口裁剪汇总
-│   ├── projection.ts         # 字段主权融合、双层 DAG 构建、返工规则、大 Spec 折叠、告警聚合
-│   ├── nav.ts                # 主标签页展开（.specdag 载体）与只读宿主跳转（Item/工作区/终端）
-│   └── worker.ts             # activate() 入口、生命周期管理、RPC 注册与增量推送
+│   ├── protocol.ts            # 前后端共享 TypeScript 契约与 IPC 类型
+│   ├── discovery.ts           # Bot/Item/Repo 三级自动发现 + 非 Spec 分流
+│   ├── githubSync.ts          # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
+│   ├── localOrchestration.ts  # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
+│   ├── tokenTailer.ts         # 中轨：四端 JSONL 增量 tail + storage:own L2 缓存 + 全局去重
+│   ├── timeStats.ts           # 时间内核：区间归一化/裁剪/并集/并行峰值/等待/返工耗时指标
+│   ├── timeline.ts            # 时间轴投影：Spec 分组、子任务/任务/Dispatch 行、窗口裁剪汇总
+│   ├── projection.ts          # 字段主权融合、双层 DAG 构建、返工规则、大 Spec 折叠、告警聚合
+│   ├── nav.ts                 # 主标签页展开（.specdag 载体）与只读宿主跳转
+│   └── worker.ts              # activate() 入口、生命周期管理、RPC 注册与增量推送
 ├── panel/
-│   ├── index.html            # 语义化壳层（复用同一套代码自适应宽屏三栏与窄栏模式）
-│   ├── styles.css            # 深色初版基调 + 浅色主题变量 + 可折叠三栏 Grid + 微图标样式
-│   ├── icons.js              # 统一线性 SVG Icon 图标库（零外部字体/CDN 依赖）
-│   ├── dagLayout.js          # Kahn 分层 + 重心排序 + SVG 语义贝塞尔边 + 触控板缩放平移
-│   └── app.js                # 状态机、增量 patch 合并、三栏联动与窄栏极简渲染
+│   ├── index.html             # Vite 构建入口（相对路径引用 assets/）
+│   └── assets/                # 面板 JS/CSS 构建产物（离线可用）
 └── tests/
-    ├── discovery.test.ts     # 三级母票识别、非 Spec 分流、无 GitHub 降级单测
-    ├── projection.test.ts    # 状态主权裁决、跨 Run 去重、大 Spec 折叠与环路容错单测
-    ├── tokenTailer.test.ts   # 四端日志增量 tail、截断重算、L2 缓存失效单测
-    ├── timeline.test.ts      # 时间口径、窗口裁剪、Spec/Run 时间轴投影与汇总单测
-    └── worker.test.ts        # mountWorker 集成测试、IPC 体积预算与面板关闭释放监听校验
-```
+    ├── discovery.test.ts      # 三级母票识别、非 Spec 分流、无 GitHub 降级单测
+    ├── projection.test.ts     # 状态主权裁决、跨 Run 去重、大 Spec 折叠与环路容错单测
+    ├── tokenTailer.test.ts    # 四端日志增量 tail、截断重算、L2 缓存失效单测
+    ├── timeline.test.ts       # 时间口径、窗口裁剪、Spec/Run 时间轴投影与汇总单测
+    └── worker.test.ts         # mountWorker 集成测试、IPC 体积预算与面板关闭释放监听校验
 
----
+panel-src/                     # React + React Flow 面板前端源码
+├── index.html
+├── package.json
+├── tsconfig.json
+├── vite.config.ts             # base: './'，构建输出至 ../plugin/panel
+└── src/
+    ├── main.tsx / App.tsx
+    ├── bridge/orcaBridge.ts
+    ├── store/useDashboardStore.ts
+    ├── components/            # layout / dag / rails / timeline / narrow / icons
+    ├── hooks/
+    ├── lib/                   # dagLayout / format / timelineMath
+    ├── styles/                # tokens.css / reactflow-theme.css
+    └── types/
+```
 
 ## 9. 验收标准
 
