@@ -1,0 +1,113 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "orca-spec-dag",
+  "name": "需求交付图",
+  "version": "1.0.0",
+  "description": "面向管理者的通用 Orca 需求交付双层拓扑 DAG 与四端 Token 精确归因工作台（只读）。",
+  "license": "MIT",
+  "author": {
+    "name": "Orca Community"
+  },
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "spec-dag",
+        "title": "需求交付图",
+        "icon": "layers",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "spec-dag-tab",
+        "title": "需求交付图",
+        "extensions": [
+          ".specdag"
+        ],
+        "entry": "panel/index.html",
+        "frame": "isolated"
+      }
+    ],
+    "commands": [
+      {
+        "id": "spec-dag.openTab",
+        "title": "需求交付图：在标签页中展开"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "botRepoMapJson",
+        "title": "Bot → GitHub 仓库映射 (JSON)",
+        "description": "可选覆写，格式 {\"botName\": \"owner/repo\"}。未配置时自动从 Item 链接与简介推导。",
+        "type": "string",
+        "default": "{}",
+        "multiline": true,
+        "placeholder": "{\"my-bot\": \"owner/repo\"}"
+      },
+      {
+        "key": "reworkPattern",
+        "title": "返工与同步语义识别正则",
+        "description": "用于标记返工、修复、主干同步与隔离补验环节（区分于结构性重试事实）。",
+        "type": "string",
+        "default": "@(?:fix|sync|rework|isolated|final|preview)|返工|修复|同步主干|复审|重跑|隔离"
+      },
+      {
+        "key": "highTurnsThreshold",
+        "title": "超高轮次告警阈值",
+        "description": "单步调用轮次超过该阈值时触发高轮次告警。",
+        "type": "integer",
+        "default": 80,
+        "minimum": 10,
+        "maximum": 2000
+      },
+      {
+        "key": "githubRefreshIntervalMin",
+        "title": "GitHub 后台刷新周期（分钟）",
+        "description": "打开面板时优先秒开本地缓存；超过该周期后在后台静默刷新 GraphQL 图。",
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 1440
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}

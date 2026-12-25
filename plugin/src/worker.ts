@@ -1,0 +1,1052 @@
+// Trusted worker entrypoint for orca-spec-dag (需求交付图).
+// Orchestrates 3-source auto-discovery, 3-speed incremental sync (fast WAL watch,
+// mid byte-offset JSONL tailer with L2 cache, slow GitHub GraphQL cache),
+// read-only host navigation, and strict IPC byte budgets.
+
+import { join } from 'node:path'
+import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
+import {
+  createDefaultOrcaCliRunner,
+  discoverBotSpecs,
+  inferBotRepo,
+  listBotItems,
+  listBots,
+  type DiscoveredSpec,
+  type OrcaCliRunner,
+  type RawBot,
+  type RawBotItem
+} from './discovery.ts'
+import {
+  createDefaultGhCliRunner,
+  getRepoGraphWithCache,
+  type GhCliRunner,
+  type GhRepoGraph,
+  type StoragePort
+} from './githubSync.ts'
+import {
+  findRunIdsByDispatchIds,
+  getDbFingerprint,
+  listRunsSummary,
+  loadRunsBundle,
+  loadTaskDetailRaw,
+  LocalFastTrackWatcher,
+  parseTsSec,
+  queryHostSnapshot,
+  readLocalHeadShas,
+  resolveOrcaAppDir,
+  type GitShaRunner,
+  type HostSnapshot,
+  type LocalRunsBundle
+} from './localOrchestration.ts'
+import { openReadOnlyTarget, TabNavigator } from './nav.ts'
+import { projectTimeline } from './timeline.ts'
+import {
+  classifyStep,
+  compileReworkRegex,
+  computeSyncPatch,
+  projectRunDashboard,
+  projectSpecDashboard,
+  projectSpecSteps
+} from './projection.ts'
+import {
+  DEFAULT_SETTINGS,
+  type CoordinationItem,
+  type DashboardPayload,
+  type GithubSyncStatus,
+  type PluginSettings,
+  type ProjectEntry,
+  type ProjectsListResponse,
+  type RunOption,
+  type SpecStepsPayload,
+  type SyncFreshness,
+  type SyncPatchEvent,
+  type TaskDetailDispatch,
+  type TaskDetailPayload,
+  type TimelinePayload,
+  type ViewMode
+} from './protocol.ts'
+import { emptyTokenBucket, TokenTailer, type TailerEnv, type TokenCollectionResult } from './tokenTailer.ts'
+
+const MAX_POST_BYTES = 200 * 1024
+const DEFAULT_WATCH_DEBOUNCE_MS = 1500
+const DEFAULT_IDLE_TEARDOWN_MS = 10_000
+
+export type WorkerRuntimeDeps = {
+  orcaAppDir?: string
+  cli?: OrcaCliRunner
+  gh?: GhCliRunner
+  tailerEnv?: TailerEnv
+  gitRunner?: GitShaRunner
+  watchDebounceMs?: number
+  idleTeardownMs?: number
+}
+
+export type WorkerRuntimeController = {
+  isWatching(): boolean
+  activePanelCount(): number
+  dispose(): void
+}
+
+type CachedContext = {
+  mode: ViewMode
+  botName: string | null
+  runId: string | null
+  repo: string | null
+  specs: DiscoveredSpec[]
+  coordinationItems: CoordinationItem[]
+  ghGraph: GhRepoGraph | null
+  ghStatus: GithubSyncStatus
+  ghSyncedAt: string | null
+  ghNote: string
+  bundle: LocalRunsBundle
+  tokenResult: TokenCollectionResult
+  host: HostSnapshot
+  localHeadShas: Map<string, string>
+  availableRuns: RunOption[]
+  dashboard: DashboardPayload
+  fingerprint: string | null
+}
+
+function makeStoragePort(orca: OrcaWorkerApi): StoragePort {
+  return {
+    get: async (key) => {
+      try {
+        return await orca.storage.get(key)
+      } catch {
+        return null
+      }
+    },
+    set: async (key, value) => {
+      try {
+        await orca.storage.set(key, value as JsonValue)
+      } catch {
+        // ignore if storage unavailable
+      }
+    }
+  }
+}
+
+function parseBotRepoMapJson(raw: unknown): Record<string, string> {
+  if (typeof raw !== 'string' || !raw.trim()) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()) {
+        out[k.trim()] = v.trim()
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+async function readPluginSettings(orca: OrcaWorkerApi): Promise<PluginSettings> {
+  try {
+    const raw = await orca.settings.get()
+    const highTurns = Number(raw.highTurnsThreshold)
+    const refreshMin = Number(raw.githubRefreshIntervalMin)
+    return {
+      botRepoMap: parseBotRepoMapJson(raw.botRepoMapJson),
+      reworkPattern:
+        typeof raw.reworkPattern === 'string' && raw.reworkPattern.trim()
+          ? raw.reworkPattern
+          : DEFAULT_SETTINGS.reworkPattern,
+      highTurnsThreshold: Number.isInteger(highTurns) && highTurns >= 10 ? highTurns : DEFAULT_SETTINGS.highTurnsThreshold,
+      githubRefreshIntervalMin:
+        Number.isInteger(refreshMin) && refreshMin >= 1 ? refreshMin : DEFAULT_SETTINGS.githubRefreshIntervalMin
+    }
+  } catch {
+    return { ...DEFAULT_SETTINGS, botRepoMap: {} }
+  }
+}
+
+function collectCoordinatorWindows(bundle: LocalRunsBundle): Array<{ runId: string; sessionId: string; startTs: number; endTs: number }> {
+  const out: Array<{ runId: string; sessionId: string; startTs: number; endTs: number }> = []
+  const nowSec = Date.now() / 1000
+  for (const run of bundle.runs.values()) {
+    if (!run.coordinatorSessionId) continue
+    const startTs = parseTsSec(run.createdAt) ?? nowSec - 86400
+    const tasks = bundle.tasksByRun.get(run.id) ?? []
+    const endCandidates = tasks
+      .map((t) => parseTsSec(t.completedAt))
+      .filter((x): x is number => x !== null)
+    const endTs = endCandidates.length > 0 ? Math.max(...endCandidates) : nowSec
+    out.push({ runId: run.id, sessionId: run.coordinatorSessionId, startTs, endTs })
+  }
+  return out
+}
+
+function extractOpenPrBranches(ghGraph: GhRepoGraph | null): Set<string> {
+  const set = new Set<string>()
+  if (!ghGraph) return set
+  for (const p of Object.values(ghGraph.parents)) {
+    for (const sub of p.subIssues) {
+      for (const pr of sub.linkedPrs) {
+        if (pr.state === 'OPEN' && pr.headRefName) set.add(pr.headRefName)
+      }
+    }
+  }
+  for (const pr of ghGraph.openPrs) {
+    if (pr.state === 'OPEN' && pr.headRefName) set.add(pr.headRefName)
+  }
+  return set
+}
+
+function buildProvenanceDetail(p: string): string {
+  switch (p) {
+    case 'exact_exclusive':
+      return '独占会话直连本地日志（精确归因）'
+    case 'exact_window_split':
+      return '共享会话按时间窗去重切分（精确归因）'
+    case 'interval_approx':
+      return '协调者主聊天区间估算（不混入 Worker 账单）'
+    case 'unknown_missing':
+      return '未找到本地日志或会话记录（数据缺口）'
+    default:
+      return '尚未派发或人工验收'
+  }
+}
+
+let activeRuntime: WorkerRuntimeController | null = null
+
+export function createWorkerRuntime(
+  orca: OrcaWorkerApi,
+  deps?: WorkerRuntimeDeps
+): WorkerRuntimeController {
+  const orcaAppDir = resolveOrcaAppDir(deps?.orcaAppDir)
+  const orchDbPath = join(orcaAppDir, 'orchestration.db')
+  const cli = deps?.cli ?? createDefaultOrcaCliRunner()
+  const gh = deps?.gh ?? createDefaultGhCliRunner()
+  const storage = makeStoragePort(orca)
+  const navigator = new TabNavigator()
+  const tailer = new TokenTailer({
+    ...deps?.tailerEnv,
+    orcaAppDir: deps?.tailerEnv?.orcaAppDir ?? orcaAppDir
+  })
+  const idleTeardownMs = deps?.idleTeardownMs ?? DEFAULT_IDLE_TEARDOWN_MS
+  const watchDebounceMs = deps?.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
+
+  const disposables: Disposable[] = []
+  const activePanels = new Map<string, { surface: 'panel' | 'editor'; lastSeenAt: number }>()
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
+  let rev = 0
+  let lastContext: CachedContext | null = null
+  let syncInFlight = false
+  let pendingHostTrigger = false
+  let cachedBots: RawBot[] = []
+  let cachedItemsByBot = new Map<string, RawBotItem[]>()
+
+  function postSafe(patch: SyncPatchEvent): void {
+    if (disposed || activePanels.size === 0) return
+    const serialized = JSON.stringify(patch)
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_POST_BYTES) {
+      orca.panels.post('sync.patch', {
+        rev: patch.rev,
+        freshness: patch.freshness,
+        reloadRequired: true
+      })
+      return
+    }
+    orca.panels.post('sync.patch', JSON.parse(serialized))
+  }
+
+  function clearIdleTimer(): void {
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+  }
+
+  const watcher = new LocalFastTrackWatcher(
+    orcaAppDir,
+    () => {
+      if (disposed || activePanels.size === 0 || !lastContext) return
+      const forceHost = pendingHostTrigger
+      pendingHostTrigger = false
+      void runFastTrackTick(forceHost)
+    },
+    watchDebounceMs
+  )
+
+  function ensureWatching(): void {
+    clearIdleTimer()
+    if (!disposed && activePanels.size > 0) {
+      watcher.start()
+    }
+  }
+
+  function scheduleIdleTeardown(): void {
+    clearIdleTimer()
+    if (activePanels.size > 0) return
+    if (idleTeardownMs <= 0) {
+      watcher.stop()
+      return
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = null
+      if (activePanels.size === 0) {
+        watcher.stop()
+      }
+    }, idleTeardownMs)
+  }
+
+  function makeRunLookup(runs: RunOption[]) {
+    const byId = new Map(runs.map((r) => [r.id, r]))
+    return {
+      findLatestRunByCoordinatorSession(sessionId: string): RunOption | null {
+        let best: RunOption | null = null
+        for (const r of runs) {
+          if (r.coordinatorSessionId !== sessionId) continue
+          if (!best || (r.updatedAt ?? '') > (best.updatedAt ?? '')) best = r
+        }
+        return best
+      },
+      findRunById(runId: string): RunOption | null {
+        return byId.get(runId) ?? null
+      },
+      findRunIdsByDispatchIds(dispatchIds: string[]): string[] {
+        return findRunIdsByDispatchIds(orchDbPath, dispatchIds)
+      }
+    }
+  }
+
+  async function buildSpecContext(opts: {
+    botName?: string
+    forceRefresh?: boolean
+    allowBackgroundGh?: boolean
+  }): Promise<CachedContext> {
+    const settings = await readPluginSettings(orca)
+    const runs = listRunsSummary(orchDbPath)
+    const runLookup = makeRunLookup(runs)
+
+    if (cachedBots.length === 0 || opts.forceRefresh) {
+      cachedBots = await listBots(cli)
+    }
+    const targetBot =
+      (opts.botName ? cachedBots.find((b) => b.name === opts.botName) : undefined) ??
+      cachedBots[0] ?? {
+        id: 'local',
+        name: opts.botName ?? 'local'
+      }
+
+    let items = cachedItemsByBot.get(targetBot.name) ?? null
+    if (!items || opts.forceRefresh) {
+      items = await listBotItems(targetBot.name, cli)
+      cachedItemsByBot.set(targetBot.name, items)
+    }
+
+    const discovered = discoverBotSpecs(targetBot, items, runLookup, settings)
+    const parentNumbers = discovered.specs
+      .map((s) => s.parentIssueNumber)
+      .filter((n): n is number => n !== null)
+    const targetRunIds = [
+      ...new Set(
+        discovered.specs.flatMap((s) => [s.currentRunId, ...s.historicalRunIds]).filter((x): x is string => Boolean(x))
+      )
+    ]
+
+    const [ghRes, host] = await Promise.all([
+      getRepoGraphWithCache({
+        repo: discovered.repoInfo.repo,
+        parentNumbers,
+        storage,
+        gh,
+        refreshIntervalMin: settings.githubRefreshIntervalMin,
+        forceRefresh: opts.forceRefresh,
+        onBackgroundUpdated: opts.allowBackgroundGh
+          ? async (freshGraph) => {
+              if (disposed || activePanels.size === 0 || !lastContext) return
+              if (lastContext.mode !== 'spec' || lastContext.repo !== freshGraph.repo) return
+              await rebuildAfterGithubUpdate(freshGraph)
+            }
+          : undefined
+      }),
+      queryHostSnapshot(orca)
+    ])
+
+    const bundle = loadRunsBundle(orchDbPath, targetRunIds)
+    const coordWindows = collectCoordinatorWindows(bundle)
+    const tokenResult = await tailer.collect({
+      dispatches: bundle.allDispatches,
+      coordinatorWindows: coordWindows,
+      storage,
+      allowRescan: opts.forceRefresh
+    })
+    const localHeadShas = await readLocalHeadShas(
+      host.workspaces,
+      extractOpenPrBranches(ghRes.graph),
+      deps?.gitRunner
+    )
+
+    rev++
+    const freshness: SyncFreshness = {
+      localAt: new Date().toISOString(),
+      localAvailable: bundle.available,
+      localNote: [bundle.note, host.note].filter(Boolean).join(' · '),
+      tokensAt: tokenResult.collectedAt,
+      tokenCoveragePct: tokenResult.coveragePct,
+      tokenCacheHits: tokenResult.cacheHits,
+      tokenTotalSessions: tokenResult.totalSessions,
+      githubStatus: ghRes.status,
+      githubSyncedAt: ghRes.syncedAt,
+      githubNote: ghRes.note,
+      watching: watcher.isWatching(),
+      rev
+    }
+
+    const dashboard = projectSpecDashboard({
+      botName: targetBot.name,
+      repo: discovered.repoInfo.repo,
+      specs: discovered.specs,
+      coordinationItems: discovered.coordinationItems,
+      ghGraph: ghRes.graph,
+      bundle,
+      tokenResult,
+      host,
+      localHeadShas,
+      availableRuns: runs,
+      settings,
+      freshness
+    })
+
+    const ctx: CachedContext = {
+      mode: 'spec',
+      botName: targetBot.name,
+      runId: null,
+      repo: discovered.repoInfo.repo,
+      specs: discovered.specs,
+      coordinationItems: discovered.coordinationItems,
+      ghGraph: ghRes.graph,
+      ghStatus: ghRes.status,
+      ghSyncedAt: ghRes.syncedAt,
+      ghNote: ghRes.note,
+      bundle,
+      tokenResult,
+      host,
+      localHeadShas,
+      availableRuns: runs,
+      dashboard,
+      fingerprint: getDbFingerprint(orchDbPath)
+    }
+    lastContext = ctx
+    return ctx
+  }
+
+  async function buildRunContext(opts: {
+    runId?: string
+    forceRefresh?: boolean
+  }): Promise<CachedContext> {
+    const settings = await readPluginSettings(orca)
+    const runs = listRunsSummary(orchDbPath)
+    const selectedRunId =
+      (opts.runId && runs.some((r) => r.id === opts.runId) ? opts.runId : null) ??
+      runs.find((r) => r.taskCount > 0)?.id ??
+      runs[0]?.id ??
+      ''
+
+    const [host] = await Promise.all([queryHostSnapshot(orca)])
+    const bundle = loadRunsBundle(orchDbPath, selectedRunId ? [selectedRunId] : [])
+    const coordWindows = collectCoordinatorWindows(bundle)
+    const tokenResult = await tailer.collect({
+      dispatches: bundle.allDispatches,
+      coordinatorWindows: coordWindows,
+      storage,
+      allowRescan: opts.forceRefresh
+    })
+
+    rev++
+    const freshness: SyncFreshness = {
+      localAt: new Date().toISOString(),
+      localAvailable: bundle.available,
+      localNote: [bundle.note, host.note].filter(Boolean).join(' · '),
+      tokensAt: tokenResult.collectedAt,
+      tokenCoveragePct: tokenResult.coveragePct,
+      tokenCacheHits: tokenResult.cacheHits,
+      tokenTotalSessions: tokenResult.totalSessions,
+      githubStatus: 'none',
+      githubSyncedAt: null,
+      githubNote: '底层 Run 视角（无 GitHub 映射）',
+      watching: watcher.isWatching(),
+      rev
+    }
+
+    const dashboard = projectRunDashboard({
+      runId: selectedRunId,
+      bundle,
+      tokenResult,
+      host,
+      availableRuns: runs,
+      settings,
+      freshness
+    })
+
+    const ctx: CachedContext = {
+      mode: 'run',
+      botName: null,
+      runId: selectedRunId,
+      repo: null,
+      specs: [],
+      coordinationItems: [],
+      ghGraph: null,
+      ghStatus: 'none',
+      ghSyncedAt: null,
+      ghNote: freshness.githubNote,
+      bundle,
+      tokenResult,
+      host,
+      localHeadShas: new Map(),
+      availableRuns: runs,
+      dashboard,
+      fingerprint: getDbFingerprint(orchDbPath)
+    }
+    lastContext = ctx
+    return ctx
+  }
+
+  async function rebuildAfterGithubUpdate(freshGraph: GhRepoGraph): Promise<void> {
+    if (!lastContext || lastContext.mode !== 'spec') return
+    const prev = lastContext
+    const settings = await readPluginSettings(orca)
+    const localHeadShas = await readLocalHeadShas(
+      prev.host.workspaces,
+      extractOpenPrBranches(freshGraph),
+      deps?.gitRunner
+    )
+    rev++
+    const freshness: SyncFreshness = {
+      ...prev.dashboard.freshness,
+      githubStatus: 'live',
+      githubSyncedAt: freshGraph.syncedAt,
+      githubNote: `后台已同步 ${Object.keys(freshGraph.parents).length} 张母票 / ${freshGraph.openPrs.length} 个 Open PR`,
+      watching: watcher.isWatching(),
+      rev
+    }
+    const nextDash = projectSpecDashboard({
+      botName: prev.botName ?? '',
+      repo: prev.repo,
+      specs: prev.specs,
+      coordinationItems: prev.coordinationItems,
+      ghGraph: freshGraph,
+      bundle: prev.bundle,
+      tokenResult: prev.tokenResult,
+      host: prev.host,
+      localHeadShas,
+      availableRuns: prev.availableRuns,
+      settings,
+      freshness
+    })
+    lastContext = {
+      ...prev,
+      ghGraph: freshGraph,
+      ghStatus: 'live',
+      ghSyncedAt: freshGraph.syncedAt,
+      ghNote: freshness.githubNote,
+      localHeadShas,
+      dashboard: nextDash
+    }
+    postSafe(computeSyncPatch(prev.dashboard, nextDash, rev))
+  }
+
+  async function runFastTrackTick(forceHostRefresh: boolean): Promise<void> {
+    if (syncInFlight || disposed || !lastContext || activePanels.size === 0) return
+    syncInFlight = true
+    try {
+      const prev = lastContext
+      const fp = getDbFingerprint(orchDbPath)
+      if (!forceHostRefresh && fp !== null && fp === prev.fingerprint) {
+        return
+      }
+      const settings = await readPluginSettings(orca)
+      const host = await queryHostSnapshot(orca)
+      const runs = listRunsSummary(orchDbPath)
+      const targetRunIds =
+        prev.mode === 'spec'
+          ? [...new Set(prev.specs.flatMap((s) => [s.currentRunId, ...s.historicalRunIds]).filter((x): x is string => Boolean(x)))]
+          : prev.runId
+            ? [prev.runId]
+            : []
+      const bundle = loadRunsBundle(orchDbPath, targetRunIds)
+      const coordWindows = collectCoordinatorWindows(bundle)
+      const tokenResult = await tailer.collect({
+        dispatches: bundle.allDispatches,
+        coordinatorWindows: coordWindows,
+        storage,
+        allowRescan: false
+      })
+      const localHeadShas =
+        prev.mode === 'spec'
+          ? await readLocalHeadShas(host.workspaces, extractOpenPrBranches(prev.ghGraph), deps?.gitRunner)
+          : new Map<string, string>()
+
+      rev++
+      const freshness: SyncFreshness = {
+        localAt: new Date().toISOString(),
+        localAvailable: bundle.available,
+        localNote: [bundle.note, host.note].filter(Boolean).join(' · '),
+        tokensAt: tokenResult.collectedAt,
+        tokenCoveragePct: tokenResult.coveragePct,
+        tokenCacheHits: tokenResult.cacheHits,
+        tokenTotalSessions: tokenResult.totalSessions,
+        githubStatus: prev.ghStatus,
+        githubSyncedAt: prev.ghSyncedAt,
+        githubNote: prev.ghNote,
+        watching: watcher.isWatching(),
+        rev
+      }
+
+      const nextDash =
+        prev.mode === 'spec'
+          ? projectSpecDashboard({
+              botName: prev.botName ?? '',
+              repo: prev.repo,
+              specs: prev.specs,
+              coordinationItems: prev.coordinationItems,
+              ghGraph: prev.ghGraph,
+              bundle,
+              tokenResult,
+              host,
+              localHeadShas,
+              availableRuns: runs,
+              settings,
+              freshness
+            })
+          : projectRunDashboard({
+              runId: prev.runId ?? '',
+              bundle,
+              tokenResult,
+              host,
+              availableRuns: runs,
+              settings,
+              freshness
+            })
+
+      lastContext = {
+        ...prev,
+        bundle,
+        tokenResult,
+        host,
+        localHeadShas,
+        availableRuns: runs,
+        dashboard: nextDash,
+        fingerprint: fp
+      }
+      postSafe(computeSyncPatch(prev.dashboard, nextDash, rev))
+    } finally {
+      syncInFlight = false
+    }
+  }
+
+  // Host event subscriptions (fast track trigger)
+  const onHostEvent = () => {
+    if (disposed || activePanels.size === 0) return
+    pendingHostTrigger = true
+    watcher.triggerNow()
+  }
+  disposables.push(orca.events.on('agent.status.changed', onHostEvent))
+  disposables.push(orca.events.on('workspace.created', onHostEvent))
+  disposables.push(orca.events.on('workspace.removed', onHostEvent))
+  disposables.push(orca.events.on('workspace.changed', onHostEvent))
+
+  // RPC handlers
+  disposables.push(
+    orca.panels.handle('panel.hello', (input, ctx) => {
+      const surface = input?.surface === 'editor' ? 'editor' : ctx?.panel?.surface === 'editor' ? 'editor' : 'panel'
+      const panelId = ctx?.panel?.id ?? `panel-${activePanels.size + 1}`
+      activePanels.set(panelId, { surface, lastSeenAt: Date.now() })
+      ensureWatching()
+      const pendingFocus = surface === 'editor' ? navigator.consumePendingFocus() : null
+      return { ok: true as const, panelId, rev, pendingFocus }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('panel.bye', (_input, ctx) => {
+      const panelId = ctx?.panel?.id
+      if (panelId) activePanels.delete(panelId)
+      else activePanels.clear()
+      if (activePanels.size === 0) scheduleIdleTeardown()
+      return { ok: true as const }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('projects.list', async (): Promise<ProjectsListResponse> => {
+      const settings = await readPluginSettings(orca)
+      const bots = await listBots(cli)
+      cachedBots = bots
+      const runs = listRunsSummary(orchDbPath)
+      const runLookup = makeRunLookup(runs)
+
+      const entries: ProjectEntry[] = []
+      for (const bot of bots) {
+        const items = await listBotItems(bot.name, cli)
+        cachedItemsByBot.set(bot.name, items)
+        const disc = discoverBotSpecs(bot, items, runLookup, settings)
+        const activeRunCount = disc.specs.filter((s) => Boolean(s.currentRunId)).length
+        entries.push({
+          botId: bot.id,
+          name: bot.name,
+          repo: disc.repoInfo.repo,
+          githubMode: disc.repoInfo.githubMode,
+          repoSource: disc.repoInfo.source,
+          paused: Boolean(bot.paused),
+          activeRunCount,
+          activeItemCount: items.length
+        })
+      }
+
+      // Default to bot with most active Specs/Repos, else first bot
+      const defaultEntry =
+        entries
+          .slice()
+          .sort((a, b) => {
+            const scoreA = (a.githubMode === 'repo' ? 100 : 0) + a.activeRunCount * 10 + a.activeItemCount
+            const scoreB = (b.githubMode === 'repo' ? 100 : 0) + b.activeRunCount * 10 + b.activeItemCount
+            return scoreB - scoreA
+          })[0] ?? null
+
+      return {
+        bots: entries,
+        defaultBotName: defaultEntry?.name ?? null,
+        runsCount: runs.length,
+        recentRuns: runs.slice(0, 40)
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('dashboard.load', async (input): Promise<DashboardPayload> => {
+      if (input?.mode === 'run') {
+        const ctx = await buildRunContext({
+          runId: input.runId,
+          forceRefresh: Boolean(input.forceRefresh)
+        })
+        return ctx.dashboard
+      }
+      const ctx = await buildSpecContext({
+        botName: input?.botName,
+        forceRefresh: Boolean(input?.forceRefresh),
+        allowBackgroundGh: true
+      })
+      return ctx.dashboard
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('timeline.load', async (input): Promise<TimelinePayload> => {
+      const settings = await readPluginSettings(orca)
+      const range = input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
+      const runId = input?.runId ? String(input.runId) : null
+      const ctx = runId
+        ? lastContext && lastContext.mode === 'run' && lastContext.runId === runId
+          ? lastContext
+          : await buildRunContext({ runId })
+        : lastContext && lastContext.mode === 'spec' && (!input?.botName || lastContext.botName === input.botName)
+          ? lastContext
+          : await buildSpecContext({ botName: input?.botName, allowBackgroundGh: false })
+      return projectTimeline({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        range,
+        runId,
+        nowSec: Date.now() / 1000
+      })
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('spec.steps', async (input): Promise<SpecStepsPayload> => {
+      const settings = await readPluginSettings(orca)
+      if (input.mode === 'run' || input.specKey.startsWith('run:')) {
+        const rid = input.runId ?? input.specKey.replace(/^run:/, '')
+        const ctx = lastContext && lastContext.mode === 'run' && lastContext.runId === rid
+          ? lastContext
+          : await buildRunContext({ runId: rid })
+        return projectSpecSteps({
+          specKey: input.specKey,
+          scope: 'current',
+          parentIssueNumber: null,
+          currentRunId: rid,
+          historicalRunIds: [],
+          issueNumber: null,
+          subIssueNums: new Set(),
+          prToSubIssues: new Map(),
+          bundle: ctx.bundle,
+          tokenResult: ctx.tokenResult,
+          host: ctx.host,
+          settings
+        })
+      }
+
+      const ctx =
+        lastContext && lastContext.mode === 'spec' && (!input.botName || lastContext.botName === input.botName)
+          ? lastContext
+          : await buildSpecContext({ botName: input.botName ?? undefined, allowBackgroundGh: false })
+      const spec = ctx.specs.find((s) => s.specKey === input.specKey)
+      if (!spec) {
+        return {
+          specKey: input.specKey,
+          scope: input.scope,
+          runIds: [],
+          activeRunId: null,
+          availableHistoryRuns: [],
+          issueNumber: input.issueNumber ?? null,
+          nodes: [],
+          edges: [],
+          externalIn: [],
+          externalOut: [],
+          hasCycle: false,
+          emptyReason: '未找到对应的 Spec 泳道'
+        }
+      }
+
+      const parentGraph =
+        spec.parentIssueNumber !== null && ctx.ghGraph
+          ? (ctx.ghGraph.parents[String(spec.parentIssueNumber)] ?? null)
+          : null
+      const subIssueNums = new Set((parentGraph?.subIssues ?? []).map((s) => s.number))
+      const prToSubIssues = new Map<number, number[]>()
+      for (const sub of parentGraph?.subIssues ?? []) {
+        for (const pr of sub.linkedPrs) {
+          const arr = prToSubIssues.get(pr.number) ?? []
+          if (!arr.includes(sub.number)) arr.push(sub.number)
+          prToSubIssues.set(pr.number, arr)
+        }
+      }
+
+      return projectSpecSteps({
+        specKey: spec.specKey,
+        scope: input.scope,
+        parentIssueNumber: spec.parentIssueNumber,
+        currentRunId: spec.currentRunId,
+        historicalRunIds: spec.historicalRunIds,
+        selectedHistoryRunId: input.historyRunId ?? null,
+        issueNumber: input.issueNumber ?? null,
+        subIssueNums,
+        prToSubIssues,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        host: ctx.host,
+        settings
+      })
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('task.detail', async (input): Promise<TaskDetailPayload> => {
+      const settings = await readPluginSettings(orca)
+      const raw = loadTaskDetailRaw(orchDbPath, input.runId, input.taskId)
+      if (!raw) {
+        const err = new Error(`未找到任务详情：${input.runId} / ${input.taskId}`) as Error & { code: string }
+        err.code = 'action_failed'
+        throw err
+      }
+
+      const tokenResult =
+        lastContext && lastContext.bundle.tasksByRun.has(input.runId)
+          ? lastContext.tokenResult
+          : await tailer.collect({
+              dispatches: raw.dispatches,
+              coordinatorWindows: [],
+              storage,
+              allowRescan: false
+            })
+
+      let aggIn = 0
+      let aggOut = 0
+      let aggCr = 0
+      let aggCw = 0
+      let aggTurns = 0
+      const provSet = new Set<string>()
+      const modelCounts = new Map<string, number>()
+
+      const dispatches: TaskDetailDispatch[] = raw.dispatches.map((d) => {
+        const m = tokenResult.byDispatch.get(d.dispatchId)
+        const u = m?.usage ?? emptyTokenBucket()
+        aggIn += u.input
+        aggOut += u.output
+        aggCr += u.cacheRead
+        aggCw += u.cacheWrite
+        aggTurns += u.turns
+        if (m) provSet.add(m.provenance)
+        if (u.primaryModel && u.turns > 0) {
+          modelCounts.set(u.primaryModel, (modelCounts.get(u.primaryModel) ?? 0) + u.turns)
+        }
+        return {
+          dispatchId: d.dispatchId,
+          status: d.status,
+          provider: m?.provider ?? 'unknown',
+          model: m?.model ?? d.dockModel ?? 'unknown',
+          provenance: m?.provenance ?? 'unknown_missing',
+          dispatchedAt: d.dispatchedAt,
+          completedAt: d.completedAt,
+          durationSec: m?.durationSec ?? null,
+          retryOf: d.retryOfDispatchId,
+          followUpOf: d.followUpOfDispatchId,
+          tokens: u,
+          lastFailure: d.lastFailure
+        }
+      })
+
+      let primaryModel: string | null = null
+      let bestW = 0
+      for (const [m, w] of modelCounts) {
+        if (w > bestW) {
+          bestW = w
+          primaryModel = m
+        }
+      }
+      const denom = aggIn + aggCr
+      const provenance =
+        dispatches.length === 0
+          ? 'unassigned'
+          : provSet.has('exact_window_split')
+            ? 'exact_window_split'
+            : provSet.has('exact_exclusive')
+              ? 'exact_exclusive'
+              : 'unknown_missing'
+
+      const cls = classifyStep({
+        title: raw.title,
+        status: raw.status,
+        dispatches: raw.dispatches,
+        turns: aggTurns,
+        reworkRegex: compileReworkRegex(settings.reworkPattern),
+        highTurnsThreshold: settings.highTurnsThreshold
+      })
+
+      return {
+        runId: raw.runId,
+        taskId: raw.taskId,
+        title: raw.title,
+        status: raw.status,
+        category: cls.category,
+        isRework: cls.isRework,
+        reworkReason: cls.reworkReason,
+        specExcerpt: raw.spec,
+        resultSubject: raw.resultSubject,
+        resultBody: raw.resultBody,
+        provenance,
+        provenanceDetail: buildProvenanceDetail(provenance),
+        tokens: {
+          input: aggIn,
+          output: aggOut,
+          cacheRead: aggCr,
+          cacheWrite: aggCw,
+          total: aggIn + aggOut + aggCr + aggCw,
+          nonCache: aggIn + aggOut + aggCw,
+          turns: aggTurns,
+          cacheHitRate: denom > 0 ? Math.round((aggCr / denom) * 1000) / 10 : 0,
+          primaryModel
+        },
+        dispatches
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('sync.refresh', async (input) => {
+      const mode: ViewMode = input.mode ?? lastContext?.mode ?? 'spec'
+      if (input.scope === 'local' && lastContext) {
+        pendingHostTrigger = true
+        await runFastTrackTick(true)
+        return {
+          ok: true,
+          rev,
+          freshness: lastContext.dashboard.freshness,
+          message: '已刷新本地状态与 Token'
+        }
+      }
+      const forceGh = input.scope === 'github' || input.scope === 'all'
+      const ctx =
+        mode === 'run'
+          ? await buildRunContext({ runId: input.runId ?? lastContext?.runId ?? undefined, forceRefresh: true })
+          : await buildSpecContext({
+              botName: input.botName ?? lastContext?.botName ?? undefined,
+              forceRefresh: forceGh,
+              allowBackgroundGh: false
+            })
+      postSafe({ rev, freshness: ctx.dashboard.freshness, reloadRequired: true })
+      return {
+        ok: true,
+        rev,
+        freshness: ctx.dashboard.freshness,
+        message: forceGh ? '已执行本地与 GitHub 全量刷新' : '已刷新本地状态'
+      }
+    })
+  )
+
+  disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
+  disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
+
+  disposables.push(orca.panels.handle('settings.get', async () => readPluginSettings(orca)))
+  disposables.push(
+    orca.panels.handle('settings.update', async (input) => {
+      if (input.botRepoMap !== undefined) {
+        await orca.settings.set('botRepoMapJson', JSON.stringify(input.botRepoMap, null, 2)).catch(() => undefined)
+      }
+      if (input.reworkPattern !== undefined) {
+        await orca.settings.set('reworkPattern', input.reworkPattern).catch(() => undefined)
+      }
+      if (input.highTurnsThreshold !== undefined) {
+        await orca.settings.set('highTurnsThreshold', Math.max(10, Math.round(input.highTurnsThreshold))).catch(() => undefined)
+      }
+      if (input.githubRefreshIntervalMin !== undefined) {
+        await orca.settings
+          .set('githubRefreshIntervalMin', Math.max(1, Math.round(input.githubRefreshIntervalMin)))
+          .catch(() => undefined)
+      }
+      return readPluginSettings(orca)
+    })
+  )
+
+  disposables.push(
+    orca.commands.register('spec-dag.openTab', async () => {
+      const res = await navigator.openFullTab(orca, cli)
+      return res.message
+    })
+  )
+
+  orca.log('orca-spec-dag worker 已启动（三源自动联接 + 三速增量只读同步）')
+
+  return {
+    isWatching: () => watcher.isWatching(),
+    activePanelCount: () => activePanels.size,
+    dispose() {
+      disposed = true
+      clearIdleTimer()
+      watcher.stop()
+      activePanels.clear()
+      for (const d of disposables) {
+        try {
+          d.dispose()
+        } catch {
+          // ignore
+        }
+      }
+      disposables.length = 0
+    }
+  }
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  if (activeRuntime) {
+    activeRuntime.dispose()
+    activeRuntime = null
+  }
+  activeRuntime = createWorkerRuntime(orca)
+}
+
+export function deactivate(): void {
+  if (activeRuntime) {
+    activeRuntime.dispose()
+    activeRuntime = null
+  }
+}

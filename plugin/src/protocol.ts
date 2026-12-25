@@ -1,0 +1,651 @@
+// Shared TypeScript contract between the orca-spec-dag worker and its HTML frames.
+// Contains zero project-specific identifiers and strictly bounded IPC payloads.
+
+export type NodeStatus =
+  | 'completed'
+  | 'in_progress'
+  | 'ready'
+  | 'failed'
+  | 'blocked'
+  | 'pending'
+
+export type StepCategory =
+  | 'core_dev'
+  | 'core_review'
+  | 'core_accept'
+  | 'rework_fix'
+  | 'rework_review'
+  | 'sync_wave'
+  | 'isolated_wave'
+  | 'cross_check'
+
+export type ReworkReason = 'none' | 'structural' | 'rule' | 'both'
+
+export type TokenProvenance =
+  | 'exact_exclusive'
+  | 'exact_window_split'
+  | 'interval_approx'
+  | 'unknown_missing'
+  | 'unassigned'
+
+export type GithubSyncStatus =
+  | 'live'
+  | 'cached'
+  | 'stale'
+  | 'offline'
+  | 'unauthenticated'
+  | 'none'
+
+export type AlertSeverity = 'P0' | 'P1' | 'P2'
+
+export type AlertKind =
+  | 'task_failed'
+  | 'cross_spec_block'
+  | 'item_waiting'
+  | 'agent_waiting'
+  | 'dangling_ready'
+  | 'pr_conflict'
+  | 'pr_ready_merge'
+  | 'high_rework'
+  | 'high_turns'
+
+export type ViewMode = 'spec' | 'run'
+
+export type PluginSettings = {
+  botRepoMap: Record<string, string>
+  reworkPattern: string
+  highTurnsThreshold: number
+  githubRefreshIntervalMin: number
+}
+
+export const DEFAULT_REWORK_PATTERN =
+  '@(?:fix|sync|rework|isolated|final|preview)|返工|修复|同步主干|复审|重跑|隔离'
+
+export const DEFAULT_SETTINGS: PluginSettings = {
+  botRepoMap: {},
+  reworkPattern: DEFAULT_REWORK_PATTERN,
+  highTurnsThreshold: 80,
+  githubRefreshIntervalMin: 5
+}
+
+export type TokenBucket = {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  nonCache: number
+  turns: number
+  cacheHitRate: number
+  primaryModel: string | null
+}
+
+export type DualTokenLedger = {
+  currentRun: TokenBucket
+  historicalTotal: TokenBucket
+  provenance: TokenProvenance
+  dispatchCountCurrent: number
+  dispatchCountTotal: number
+  reworkTokensTotal: number
+  reworkStepsTotal: number
+}
+
+export type PrSummary = {
+  number: number
+  title: string
+  state: 'OPEN' | 'MERGED' | 'CLOSED'
+  isDraft: boolean
+  mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN'
+  checkState: string | null
+  headRefName: string
+  baseRefName: string
+  remoteHeadSha: string
+  localHeadSha: string | null
+  headDiff: boolean
+  url: string
+}
+
+export type CrossSpecLink = {
+  peerSpecKey: string | null
+  peerNodeId: string
+  peerIssueNumber: number
+  peerRepo: string | null
+  peerState: 'OPEN' | 'CLOSED' | null
+  label: string
+  active: boolean
+}
+
+export type TimeMetrics = {
+  totalSec: number | null
+  activeSec: number | null
+  waitSec: number | null
+  reworkSec: number | null
+  reworkPct: number | null
+  dispatchCount: number
+  firstStart: number | null
+  lastEnd: number | null
+  ongoing: boolean
+  unknown: boolean
+}
+
+export type SubTaskFlags = {
+  prConflict: boolean
+  headDiff: boolean
+  highRework: boolean
+  waitingHuman: boolean
+  cycleWarning: boolean
+}
+
+export type SubTaskNode = {
+  id: string
+  specKey: string
+  issueNumber: number | null
+  title: string
+  status: NodeStatus
+  githubState: 'OPEN' | 'CLOSED' | null
+  localState: string | null
+  url: string | null
+  deps: string[]
+  crossDepsIn: CrossSpecLink[]
+  crossDepsOut: CrossSpecLink[]
+  prs: PrSummary[]
+  workspaceId: string | null
+  workspaceName: string | null
+  terminalId: string | null
+  branch: string | null
+  agentState: 'working' | 'blocked' | 'waiting' | 'done' | null
+  tokens: DualTokenLedger
+  currentStepCount: number
+  historyStepCount: number
+  flags: SubTaskFlags
+  reworkCount: number
+  maxTurns: number
+  isSpecLevelSlot?: boolean
+  time?: TimeMetrics
+}
+
+export type SpecCounts = {
+  total: number
+  completed: number
+  inProgress: number
+  ready: number
+  failed: number
+  blocked: number
+  pending: number
+  openPrs: number
+  conflictingPrs: number
+  progressPct: number
+}
+
+export type CoordinatorApproxSummary = {
+  bucket: TokenBucket
+  provider: string
+  model: string | null
+  runId: string
+}
+
+export type FoldMeta = {
+  autoFold: boolean
+  completedBaselineIds: string[]
+  pendingQueueIds: string[]
+}
+
+export type SpecSwimlane = {
+  specKey: string
+  title: string
+  shortLabel: string
+  color: string
+  repo: string | null
+  parentIssueNumber: number | null
+  parentIssueUrl: string | null
+  parentIssueState: 'OPEN' | 'CLOSED' | null
+  itemNumber: number | null
+  itemStatus: string | null
+  itemWaitText: string | null
+  itemQuestion: string | null
+  ownerName: string | null
+  chatId: string | null
+  currentRunId: string | null
+  currentRunObjective: string | null
+  historicalRunIds: string[]
+  counts: SpecCounts
+  tokens: DualTokenLedger
+  coordinatorApprox: CoordinatorApproxSummary | null
+  nodes: SubTaskNode[]
+  intraEdges: Array<{ from: string; to: string; isCycle?: boolean }>
+  foldMeta: FoldMeta
+  hasCycle: boolean
+  time?: TimeMetrics
+}
+
+export type CrossSpecEdge = {
+  id: string
+  fromSpecKey: string
+  fromNodeId: string
+  fromLabel: string
+  toSpecKey: string
+  toNodeId: string
+  toLabel: string
+  active: boolean
+  externalRepo?: string | null
+  externalState?: string | null
+}
+
+export type CoordinationItem = {
+  number: number
+  title: string
+  status: string
+  botId: string | null
+  botName: string | null
+  chatId: string | null
+  waitText: string | null
+  question: string | null
+  updatedAt: string | null
+}
+
+export type AlertItem = {
+  id: string
+  severity: AlertSeverity
+  kind: AlertKind
+  anchor: string
+  summary: string
+  tooltip: string
+  specKey?: string
+  nodeId?: string
+  runId?: string
+  taskId?: string
+  itemNumber?: number
+  workspaceId?: string
+  terminalId?: string
+  url?: string
+}
+
+export type StepNode = {
+  id: string
+  runId: string
+  title: string
+  status: NodeStatus
+  rawStatus: string
+  category: StepCategory
+  isRework: boolean
+  reworkReason: ReworkReason
+  role: string | null
+  issueNumber: number | null
+  deps: string[]
+  dependents: string[]
+  providers: string[]
+  models: string[]
+  dispatchCount: number
+  durationSec: number | null
+  tokens: TokenBucket
+  provenance: TokenProvenance
+  workspaceId: string | null
+  terminalId: string | null
+  branch: string | null
+  createdAt: string | null
+  completedAt: string | null
+  flags: {
+    highTurns: boolean
+    repeatedDispatch: boolean
+    cycleWarning: boolean
+  }
+}
+
+export type StepEdgeKind = 'normal' | 'review' | 'rework' | 'sync' | 'failed'
+
+export type SpecStepsPayload = {
+  specKey: string
+  scope: 'current' | 'history'
+  runIds: string[]
+  activeRunId: string | null
+  availableHistoryRuns: Array<{
+    runId: string
+    objective: string
+    taskCount: number
+    createdAt: string | null
+  }>
+  issueNumber: number | null
+  nodes: StepNode[]
+  edges: Array<{
+    from: string
+    to: string
+    kind: StepEdgeKind
+    isCycle?: boolean
+  }>
+  externalIn: Array<{
+    id: string
+    runId: string
+    title: string
+    targetIds: string[]
+    specKey?: string
+  }>
+  externalOut: Array<{
+    id: string
+    runId: string
+    title: string
+    sourceIds: string[]
+    specKey?: string
+  }>
+  hasCycle: boolean
+  emptyReason: string | null
+}
+
+export type TaskDetailDispatch = {
+  dispatchId: string
+  status: string
+  provider: string
+  model: string
+  provenance: TokenProvenance
+  dispatchedAt: string | null
+  completedAt: string | null
+  durationSec: number | null
+  retryOf: string | null
+  followUpOf: string | null
+  tokens: TokenBucket
+  lastFailure: string
+}
+
+export type TaskDetailPayload = {
+  runId: string
+  taskId: string
+  title: string
+  status: string
+  category: StepCategory
+  isRework: boolean
+  reworkReason: ReworkReason
+  specExcerpt: string
+  resultSubject: string
+  resultBody: string
+  provenance: TokenProvenance
+  provenanceDetail: string
+  tokens: TokenBucket
+  dispatches: TaskDetailDispatch[]
+}
+
+export type SyncFreshness = {
+  localAt: string | null
+  localAvailable: boolean
+  localNote: string
+  tokensAt: string | null
+  tokenCoveragePct: number
+  tokenCacheHits: number
+  tokenTotalSessions: number
+  githubStatus: GithubSyncStatus
+  githubSyncedAt: string | null
+  githubNote: string
+  watching: boolean
+  rev: number
+}
+
+export type DashboardSummary = {
+  totalTasks: number
+  completed: number
+  inProgress: number
+  ready: number
+  failed: number
+  blocked: number
+  pending: number
+  progressPct: number
+  currentRunTokens: number
+  historicalTotalTokens: number
+  nonCacheTokens: number
+  workerTurns: number
+  reworkTokens: number
+  reworkSteps: number
+  totalSteps: number
+  reworkTokensPct: number
+  reworkStepsPct: number
+  coordinatorApproxTokens: number
+  coordinatorApproxTurns: number
+  conflictingPrs: number
+  headDiffPrs: number
+  waitingHumanCount: number
+  specCount: number
+  coordinationCount: number
+}
+
+export type RunOption = {
+  id: string
+  objective: string
+  taskCount: number
+  dispatchCount: number
+  updatedAt: string | null
+  createdAt: string | null
+  coordinatorSessionId: string | null
+}
+
+export type DashboardPayload = {
+  mode: ViewMode
+  botName: string | null
+  repo: string | null
+  selectedRunId: string | null
+  availableRuns: RunOption[]
+  summary: DashboardSummary
+  specs: SpecSwimlane[]
+  crossSpecEdges: CrossSpecEdge[]
+  coordinationItems: CoordinationItem[]
+  alerts: AlertItem[]
+  freshness: SyncFreshness
+  emptyMessage: string | null
+}
+
+export type ProjectEntry = {
+  botId: string
+  name: string
+  repo: string | null
+  githubMode: 'repo' | 'none'
+  repoSource: 'settings' | 'item_links' | 'text' | 'none'
+  paused: boolean
+  activeRunCount: number
+  activeItemCount: number
+}
+
+export type ProjectsListResponse = {
+  bots: ProjectEntry[]
+  defaultBotName: string | null
+  runsCount: number
+  recentRuns: RunOption[]
+}
+
+export type PendingFocus = {
+  mode?: ViewMode
+  botName?: string
+  runId?: string
+  specKey?: string
+  issueNumber?: number
+  taskId?: string
+}
+
+export type PanelHelloInput = {
+  surface: 'panel' | 'editor'
+}
+
+export type PanelHelloOutput = {
+  ok: true
+  panelId: string
+  rev: number
+  pendingFocus: PendingFocus | null
+}
+
+export type DashboardLoadInput = {
+  mode: ViewMode
+  botName?: string
+  runId?: string
+  forceRefresh?: boolean
+}
+
+export type SpecStepsInput = {
+  specKey: string
+  scope: 'current' | 'history'
+  issueNumber?: number | null
+  historyRunId?: string | null
+  botName?: string | null
+  mode?: ViewMode
+  runId?: string | null
+}
+
+export type TaskDetailInput = {
+  runId: string
+  taskId: string
+}
+
+export type SyncRefreshInput = {
+  scope: 'local' | 'github' | 'all'
+  botName?: string
+  mode?: ViewMode
+  runId?: string
+}
+
+export type SyncRefreshOutput = {
+  ok: boolean
+  rev: number
+  freshness: SyncFreshness
+  message: string
+}
+
+export type NavTargetInput =
+  | { kind: 'workspace'; workspaceId?: string | null; branch?: string | null }
+  | { kind: 'terminal'; terminalId?: string | null; workspaceId?: string | null; branch?: string | null }
+  | { kind: 'item'; itemNumber?: number | null; botName?: string | null; chatId?: string | null; branch?: string | null }
+
+export type NavResult = {
+  ok: boolean
+  opened: boolean
+  via: 'editor' | 'workspace' | 'terminal' | 'bot_link' | 'none'
+  message: string
+}
+
+export type SettingsUpdateInput = Partial<{
+  botRepoMap: Record<string, string>
+  reworkPattern: string
+  highTurnsThreshold: number
+  githubRefreshIntervalMin: number
+}>
+
+export type SyncPatchNodeUpdate = {
+  specKey: string
+  nodeId: string
+  status: NodeStatus
+  localState: string | null
+  agentState: 'working' | 'blocked' | 'waiting' | 'done' | null
+  workspaceId: string | null
+  terminalId: string | null
+  flags: SubTaskFlags
+  currentStepCount: number
+  historyStepCount: number
+  tokens: DualTokenLedger
+}
+
+export type SyncPatchEvent = {
+  rev: number
+  freshness: SyncFreshness
+  summary?: DashboardSummary
+  changedNodes?: SyncPatchNodeUpdate[]
+  changedAlerts?: AlertItem[]
+  reloadRequired?: boolean
+}
+
+export type TimelineRange = '7d' | '30d' | 'all'
+
+export type TimelineDispatch = {
+  id: string
+  start: number | null
+  end: number | null
+  ongoing: boolean
+  anomalous: boolean
+  invalid: boolean
+  status: string
+  tokensTotal: number
+  turns: number
+  model: string | null
+}
+
+export type TimelineTask = {
+  runId: string
+  taskId: string
+  title: string
+  status: NodeStatus
+  rawStatus: string
+  category: StepCategory
+  isRework: boolean
+  isCurrentRun: boolean
+  dispatches: TimelineDispatch[]
+}
+
+export type TimelineNode = {
+  id: string
+  specKey: string
+  label: string
+  title: string
+  status: NodeStatus
+  issueNumber: number | null
+  isSpecLevelSlot?: boolean
+  metrics: TimeMetrics
+  taskKeys: string[]
+}
+
+export type TimelineLane = {
+  specKey: string
+  title: string
+  shortLabel: string
+  color: string
+  parentIssueNumber: number | null
+  currentRunId: string | null
+  metrics: TimeMetrics
+  activeSegments: Array<{ s: number; e: number }>
+  nodes: TimelineNode[]
+}
+
+export type TimelineSummary = {
+  activeSec: number
+  peakConcurrency: number
+  avgCycleSec: number | null
+  reworkSec: number
+  reworkPct: number | null
+  completedCount: number
+  dispatchCount: number
+  nodeCount: number
+  ongoingCount: number
+}
+
+export type TimelinePayload = {
+  range: TimelineRange
+  runId: string | null
+  botName: string | null
+  generatedAt: string
+  nowSec: number
+  startSec: number | null
+  endSec: number | null
+  summary: TimelineSummary
+  completions: number[]
+  /** Shared task pool keyed by `${runId}::${taskId}` so tasks matched to multiple nodes stay deduplicated. */
+  tasks: Record<string, TimelineTask>
+  lanes: TimelineLane[]
+  emptyMessage: string | null
+}
+
+export type TimelineLoadInput = {
+  botName?: string
+  runId?: string | null
+  range: TimelineRange
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'panel.hello': { input: PanelHelloInput; output: PanelHelloOutput }
+    'panel.bye': { input: Record<string, never> | undefined; output: { ok: true } }
+    'projects.list': { input: Record<string, never> | undefined; output: ProjectsListResponse }
+    'dashboard.load': { input: DashboardLoadInput; output: DashboardPayload }
+    'timeline.load': { input: TimelineLoadInput; output: TimelinePayload }
+    'spec.steps': { input: SpecStepsInput; output: SpecStepsPayload }
+    'task.detail': { input: TaskDetailInput; output: TaskDetailPayload }
+    'sync.refresh': { input: SyncRefreshInput; output: SyncRefreshOutput }
+    'nav.openTab': { input: PendingFocus | undefined; output: NavResult }
+    'nav.openTarget': { input: NavTargetInput; output: NavResult }
+    'settings.get': { input: Record<string, never> | undefined; output: PluginSettings }
+    'settings.update': { input: SettingsUpdateInput; output: PluginSettings }
+  }
+  interface PluginPanelEvents {
+    'sync.patch': SyncPatchEvent
+  }
+}

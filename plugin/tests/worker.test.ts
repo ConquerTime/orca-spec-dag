@@ -1,0 +1,288 @@
+import { strict as assert } from 'node:assert'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { mockHost, mountWorker, test } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { createWorkerRuntime } from '../src/worker.ts'
+import * as workerModule from '../src/worker.ts'
+
+type SqliteDb = { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): void }; close(): void }
+type SqliteMod = { DatabaseSync: new (path: string) => SqliteDb }
+
+function getSqlite(): SqliteMod | null {
+  const get = process.getBuiltinModule
+  if (typeof get !== 'function') return null
+  return (get('node:sqlite') as SqliteMod | undefined) ?? null
+}
+
+function seedFixtureEnv() {
+  const root = mkdtempSync(join(tmpdir(), 'specdag-worker-'))
+  const orcaDir = join(root, 'orca')
+  const claudeDir = join(root, 'claude', 'p')
+  mkdirSync(orcaDir, { recursive: true })
+  mkdirSync(claudeDir, { recursive: true })
+
+  const sqlite = getSqlite()
+  if (sqlite) {
+    const oconn = new sqlite.DatabaseSync(join(orcaDir, 'orchestration.db'))
+    oconn.exec(`
+      CREATE TABLE runs (id TEXT PRIMARY KEY, objective TEXT NOT NULL, coordinator_orca_session_id TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, parent_id TEXT, task_title TEXT, display_name TEXT, spec TEXT NOT NULL, status TEXT NOT NULL, deps TEXT NOT NULL, result TEXT, created_at TEXT, completed_at TEXT);
+      CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT NOT NULL, assignee_orca_session_id TEXT, creator_orca_session_id TEXT, status TEXT, dispatched_at TEXT, completed_at TEXT, retry_of_dispatch_id TEXT, follow_up_of_dispatch_id TEXT, last_failure TEXT);
+      CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, agent_terminal_handle TEXT, last_error TEXT, updated_at TEXT);
+      CREATE TABLE worker_dock_facts (dispatch_id TEXT PRIMARY KEY, model TEXT);
+      CREATE TABLE worker_bound_terminals (terminal_handle TEXT PRIMARY KEY, dispatch_id TEXT NOT NULL, pane_key TEXT NOT NULL);
+    `)
+    oconn.prepare('INSERT INTO runs VALUES (?,?,?,?,?)').run('run_active', 'Alpha Spec Run', 'sess-spec-1', '2026-12-25 01:00:00', '2026-12-25 02:00:00')
+    oconn.prepare('INSERT INTO runs VALUES (?,?,?,?,?)').run('run_old', 'Alpha Hist Run', null, '2026-12-20 01:00:00', '2026-12-21 02:00:00')
+    oconn.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'task_1', 'run_active', null, '#101@dev Build API', null,
+      'Secret token Bearer supersecret123456 at /home/alice/project/secret.env',
+      'dispatched', '[]', JSON.stringify({ subject: 'ok', body: 'done path /home/alice/out.log' }),
+      '2026-12-25 01:05:00', null
+    )
+    oconn.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'task_h1', 'run_old', null, '#101@dev Prototype API', null,
+      'Initial prototype', 'completed', '[]', 'completed',
+      '2026-12-20 01:05:00', '2026-12-20 02:00:00'
+    )
+    oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'ctx_1', 'run_active', 'task_1', 'sid-1', null, 'dispatched', '2026-12-25 01:05:00', null, null, null, null
+    )
+    oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'ctx_h1', 'run_old', 'task_h1', 'sid-1', null, 'completed', '2026-12-20 01:05:00', '2026-12-20 01:55:00', null, null, null
+    )
+    oconn.prepare('INSERT INTO worker_dispatches VALUES (?,?,?,?,?)').run('ctx_1', 'proj::/masked/wt-101', 'term-101', null, '2026-12-25 01:05:00')
+    oconn.prepare('INSERT INTO worker_bound_terminals VALUES (?,?,?)').run('term-101', 'ctx_1', 'pane-1')
+    oconn.close()
+
+    const sconn = new sqlite.DatabaseSync(join(orcaDir, 'agent-session-domain.db'))
+    sconn.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)')
+    sconn.prepare('INSERT INTO agent_session_records VALUES (?,?)').run(
+      'sid-1',
+      JSON.stringify({ provider: 'claude', options: { model: 'claude-x' }, providerHandleChain: [{ handle: { sessionId: 'c-uuid-1' } }] })
+    )
+    sconn.close()
+  }
+
+  writeFileSync(
+    join(claudeDir, 'c-uuid-1.jsonl'),
+    [
+      JSON.stringify({ type: 'assistant', requestId: 'r1', timestamp: '2026-12-20T01:10:00Z', message: { id: 'm1', model: 'claude-x', usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 200 } } }),
+      JSON.stringify({ type: 'assistant', requestId: 'r2', timestamp: '2026-12-25T01:10:00Z', message: { id: 'm2', model: 'claude-x', usage: { input_tokens: 200, output_tokens: 80, cache_read_input_tokens: 400 } } })
+    ].join('\n') + '\n',
+    'utf8'
+  )
+
+  return { root, orcaDir, claudeRoot: join(root, 'claude') }
+}
+
+test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', async () => {
+  const env = seedFixtureEnv()
+  const runtimeHolder: { current: ReturnType<typeof createWorkerRuntime> | null } = { current: null }
+  try {
+    const openedEditors: Array<{ workspaceId: string; path: string }> = []
+    const focusedTerms: string[] = []
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write', 'agent:read'],
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'folder:tab', kind: 'folder', name: 'orca-spec-dag', projectId: 'p-tab', path: `${process.env.HOME ?? ''}/Library/Application Support/orca-spec-dag`, branch: null, hostId: 'local' },
+            { id: 'wt-101', kind: 'worktree', name: 'wt-101', path: '/masked/wt-101', branch: 'refs/heads/feat/101-api', hostId: 'local', status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: null } }
+          ],
+          truncated: false
+        },
+        'workspace.open': { opened: true },
+        'editor.open': (params: { workspaceId: string; path: string }) => {
+          openedEditors.push(params)
+          return { opened: true }
+        },
+        'terminal.focus': (params: { terminalId: string }) => {
+          focusedTerms.push(params.terminalId)
+          return { focused: true }
+        },
+        'agents.list': { agents: [] }
+      }
+    })
+
+    const fakeCli = {
+      async runJson<T>(args: string[]): Promise<T | null> {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return { bots: [{ id: 'b1', name: 'alpha-bot', specialty: 'Maintains acme/alpha' }] } as T
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return {
+            items: [
+              {
+                number: 1,
+                title: 'Alpha delivery（母票 #100）',
+                status: 'in_progress',
+                chat: { id: 'sess-spec-1', kind: 'chat' },
+                links: [
+                  { kind: 'url', ref: 'https://github.com/acme/alpha/issues/100' },
+                  { kind: 'dispatch', ref: 'ctx_h1' }
+                ]
+              },
+              {
+                number: 2,
+                title: 'Weekly sync',
+                status: 'waiting',
+                wait: { text: 'Need decision' },
+                chat: { id: 'sess-home', kind: 'home' },
+                links: []
+              }
+            ]
+          } as T
+        }
+        return null
+      }
+    }
+
+    const fakeGh = {
+      async graphql(): Promise<unknown> {
+        return {
+          repository: {
+            i_100: {
+              number: 100,
+              title: '[Epic] Alpha delivery',
+              state: 'OPEN',
+              url: 'https://github.com/acme/alpha/issues/100',
+              updatedAt: '2026-12-25T02:00:00Z',
+              subIssues: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    number: 101,
+                    title: 'Build API',
+                    state: 'OPEN',
+                    url: 'https://github.com/acme/alpha/issues/101',
+                    labels: { nodes: [] },
+                    blockedBy: { nodes: [] },
+                    closedByPullRequestsReferences: {
+                      nodes: [
+                        { number: 50, title: 'feat: #101', state: 'OPEN', isDraft: true, mergeable: 'MERGEABLE', headRefOid: 'abc1234', headRefName: 'feat/101-api', baseRefName: 'main', url: 'https://github.com/acme/alpha/pull/50', statusCheckRollup: null }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+          }
+        }
+      }
+    }
+
+    const customModule = {
+      default(orca: OrcaWorkerApi) {
+        runtimeHolder.current = createWorkerRuntime(orca, {
+          orcaAppDir: env.orcaDir,
+          cli: fakeCli,
+          gh: fakeGh,
+          tailerEnv: { orcaAppDir: env.orcaDir, claudeRoot: env.claudeRoot, codexBase: join(env.root, 'codex'), agyCliRoot: join(env.root, 'agy'), ompBase: join(env.root, 'omp') },
+          gitRunner: async () => 'abc1234',
+          watchDebounceMs: 40,
+          idleTeardownMs: 40
+        })
+      },
+      deactivate() {
+        runtimeHolder.current?.dispose()
+      }
+    }
+
+    const worker = await mountWorker(customModule, { host })
+    assert.equal(runtimeHolder.current!.isWatching(), false)
+
+    // Panel hello activates fast-track watcher
+    const hello = await worker.request('panel.hello', { surface: 'editor' }, { panel: 'spec-dag-tab' })
+    assert.equal(hello.ok, true)
+    assert.equal(runtimeHolder.current!.isWatching(), true)
+
+    const projects = await worker.request('projects.list', undefined)
+    assert.equal(projects.defaultBotName, 'alpha-bot')
+    assert.equal(projects.bots[0].repo, 'acme/alpha')
+
+    const dash = await worker.request('dashboard.load', { mode: 'spec', botName: 'alpha-bot', forceRefresh: true })
+    assert.equal(dash.specs.length, 1)
+    assert.equal(dash.coordinationItems.length, 1)
+    assert.ok(Buffer.byteLength(JSON.stringify(dash), 'utf8') < 500 * 1024)
+
+    // Run mode works independently
+    const runDash = await worker.request('dashboard.load', { mode: 'run', runId: 'run_active' })
+    assert.equal(runDash.mode, 'run')
+    assert.equal(runDash.specs.length, 1)
+
+    // Timeline RPC: project-level (all Runs) and single-Run scopes
+    const timeline = await worker.request('timeline.load', { botName: 'alpha-bot', range: 'all' })
+    assert.equal(timeline.range, 'all')
+    assert.equal(timeline.runId, null)
+    assert.equal(timeline.lanes.length, 1)
+    assert.ok(timeline.lanes[0].nodes.some((n: { id: string }) => n.id === 'gh-101'))
+    assert.ok(timeline.summary.nodeCount >= 1)
+    assert.ok(Buffer.byteLength(JSON.stringify(timeline), 'utf8') < 500 * 1024)
+
+    const runTimeline = await worker.request('timeline.load', { runId: 'run_active', range: '7d' })
+    assert.equal(runTimeline.runId, 'run_active')
+    assert.equal(runTimeline.range, '7d')
+    assert.equal(runTimeline.lanes[0].specKey, 'run:run_active')
+
+    // Layer-2 steps (current & history)
+    const curSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'current', issueNumber: 101, botName: 'alpha-bot' })
+    assert.equal(curSteps.nodes.length, 1)
+    assert.ok(Buffer.byteLength(JSON.stringify(curSteps), 'utf8') < 150 * 1024)
+
+    const histSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'history', issueNumber: 101, botName: 'alpha-bot' })
+    assert.equal(histSteps.nodes.length, 1)
+
+    // Task detail redacts secrets and local paths
+    const detail = await worker.request('task.detail', { runId: 'run_active', taskId: 'task_1' })
+    assert.equal(detail.specExcerpt.includes('supersecret'), false)
+    assert.equal(detail.specExcerpt.includes('/home/alice'), false)
+    assert.equal(detail.resultBody.includes('/home/alice'), false)
+    assert.ok(detail.specExcerpt.includes('[REDACTED]'))
+    assert.ok(detail.specExcerpt.includes('[LOCAL_PATH]'))
+    assert.ok(Buffer.byteLength(JSON.stringify(detail), 'utf8') < 30 * 1024)
+
+    // Read-only navigation
+    const tabRes = await worker.request('nav.openTab', { specKey: dash.specs[0].specKey, issueNumber: 101 })
+    assert.equal(tabRes.ok, true)
+    assert.equal(openedEditors[0].path, '需求交付图.specdag')
+
+    const termRes = await worker.request('nav.openTarget', { kind: 'terminal', terminalId: 'term-101', workspaceId: 'wt-101' })
+    assert.equal(termRes.ok, true)
+    assert.deepEqual(focusedTerms, ['term-101'])
+
+    // Settings update roundtrip
+    const updated = await worker.request('settings.update', { highTurnsThreshold: 120, botRepoMap: { 'alpha-bot': 'acme/alpha' } })
+    assert.equal(updated.highTurnsThreshold, 120)
+
+    // Closing last panel tears down watcher after idle delay
+    await worker.request('panel.bye', {}, { panel: 'spec-dag-tab' })
+    await new Promise((r) => setTimeout(r, 90))
+    assert.equal(runtimeHolder.current!.isWatching(), false)
+    assert.deepEqual(worker.refusals, [])
+
+    await worker.deactivate()
+  } finally {
+    runtimeHolder.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+test('real worker module mounts and deactivates cleanly with zero refusals', async () => {
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write', 'agent:read'],
+    results: {
+      'workspace.list': { workspaces: [], truncated: false },
+      'agents.list': { agents: [] }
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  const hello = await worker.request('panel.hello', { surface: 'panel' })
+  assert.equal(hello.ok, true)
+  await worker.request('panel.bye', {})
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

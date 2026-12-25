@@ -1,0 +1,386 @@
+// Timeline projection: project-level / single-Run execution-time overview.
+// Reuses already-projected Spec swimlanes for row identity & status sovereignty,
+// then attaches window-clipped timing metrics derived from local dispatch windows.
+
+import type { GhRepoGraph } from './githubSync.ts'
+import type { LocalDispatchRecord, LocalRunsBundle, LocalTaskRecord } from './localOrchestration.ts'
+import { classifyStep, compileReworkRegex, matchTaskToSubIssues } from './projection.ts'
+import type {
+  DashboardPayload,
+  NodeStatus,
+  PluginSettings,
+  StepCategory,
+  TimeMetrics,
+  TimelineDispatch,
+  TimelineLane,
+  TimelineNode,
+  TimelinePayload,
+  TimelineRange,
+  TimelineSummary,
+  TimelineTask
+} from './protocol.ts'
+import type { TokenCollectionResult } from './tokenTailer.ts'
+import {
+  clipRanges,
+  clippedActiveSegments,
+  computeTimeMetrics,
+  mergeRanges,
+  normalizeDispatchTime,
+  peakOverlap,
+  toTimedDispatchInput,
+  unionSeconds,
+  type TimedDispatchInput,
+  type TimeRange
+} from './timeStats.ts'
+
+const round1 = (v: number): number => Math.round(v * 10) / 10
+
+export type TimelineProjectionOpts = {
+  dashboard: DashboardPayload
+  bundle: LocalRunsBundle
+  tokenResult: TokenCollectionResult
+  ghGraph: GhRepoGraph | null
+  settings: PluginSettings
+  range: TimelineRange
+  runId?: string | null
+  nowSec?: number
+}
+
+function toNodeStatus(raw: string): NodeStatus {
+  if (raw === 'completed') return 'completed'
+  if (raw === 'failed') return 'failed'
+  if (raw === 'dispatched' || raw === 'in_progress') return 'in_progress'
+  if (raw === 'ready') return 'ready'
+  if (raw === 'blocked') return 'blocked'
+  return 'pending'
+}
+
+function dispatchStart(d: LocalDispatchRecord): number {
+  return d.startTs !== null && Number.isFinite(d.startTs) ? d.startTs : Number.POSITIVE_INFINITY
+}
+
+export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
+  const nowSec = Math.round(opts.nowSec ?? Date.now() / 1000)
+  const range = opts.range
+  const windowStart = range === '7d' ? nowSec - 7 * 86400 : range === '30d' ? nowSec - 30 * 86400 : null
+  const windowEnd = range === '7d' || range === '30d' ? nowSec : null
+  const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
+
+  const taskClassCache = new Map<string, { category: StepCategory; isRework: boolean; turns: number }>()
+  const classifyTask = (t: LocalTaskRecord, dispatches: LocalDispatchRecord[]) => {
+    const key = `${t.runId}::${t.id}`
+    const cached = taskClassCache.get(key)
+    if (cached) return cached
+    let turns = 0
+    for (const d of dispatches) {
+      const m = opts.tokenResult.byDispatch.get(d.dispatchId)
+      if (m) turns += m.usage.turns
+    }
+    const cls = classifyStep({
+      title: t.title,
+      status: t.status,
+      dispatches,
+      turns,
+      reworkRegex,
+      highTurnsThreshold: opts.settings.highTurnsThreshold
+    })
+    const out = { category: cls.category, isRework: cls.isRework, turns }
+    taskClassCache.set(key, out)
+    return out
+  }
+
+  const allScopeDispatches = new Map<string, LocalDispatchRecord>()
+  const reworkDispatchIds = new Set<string>()
+  const tasksByKey: Record<string, TimelineTask> = {}
+  const lanes: TimelineLane[] = []
+  const completions: number[] = []
+  const cycles: number[] = []
+  let totalNodeCount = 0
+
+  for (const lane of opts.dashboard.specs) {
+    const isRunLane = lane.specKey.startsWith('run:')
+    const laneRunIds = isRunLane
+      ? (lane.currentRunId ? [lane.currentRunId] : [])
+      : [lane.currentRunId, ...lane.historicalRunIds].filter((x): x is string => Boolean(x))
+
+    const laneTasks: LocalTaskRecord[] = []
+    const laneDispatches: LocalDispatchRecord[] = []
+    for (const rid of laneRunIds) {
+      laneTasks.push(...(opts.bundle.tasksByRun.get(rid) ?? []))
+      laneDispatches.push(...(opts.bundle.dispatchesByRun.get(rid) ?? []))
+    }
+
+    // Classify every task in scope (including hidden historical tasks) so rework status is consistent.
+    for (const t of laneTasks) {
+      const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+      const cls = classifyTask(t, ds)
+      if (cls.isRework) {
+        for (const d of ds) reworkDispatchIds.add(d.dispatchId)
+      }
+    }
+
+    for (const d of laneDispatches) {
+      if (!d.dispatchId || allScopeDispatches.has(d.dispatchId)) continue
+      allScopeDispatches.set(d.dispatchId, d)
+    }
+
+    const laneInputs: TimedDispatchInput[] = dedupeInputs(
+      laneDispatches.map((d) => toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId)))
+    )
+    const laneMetrics = compactMetrics(computeTimeMetrics(laneInputs, { nowSec, windowStart, windowEnd }))
+    const laneSegments = clippedActiveSegments(laneInputs, { nowSec, windowStart, windowEnd })
+
+    // Map lane tasks onto existing DAG node identities.
+    const nodeTasks = new Map<string, LocalTaskRecord[]>()
+    const parentGraph =
+      !isRunLane && lane.parentIssueNumber !== null && opts.ghGraph
+        ? (opts.ghGraph.parents[String(lane.parentIssueNumber)] ?? null)
+        : null
+    const subIssueNums = new Set((parentGraph?.subIssues ?? []).map((s) => s.number))
+    const prToSubIssues = new Map<number, number[]>()
+    for (const sub of parentGraph?.subIssues ?? []) {
+      for (const pr of sub.linkedPrs) {
+        const arr = prToSubIssues.get(pr.number) ?? []
+        if (!arr.includes(sub.number)) arr.push(sub.number)
+        prToSubIssues.set(pr.number, arr)
+      }
+    }
+
+    if (isRunLane) {
+      for (const n of lane.nodes) {
+        nodeTasks.set(
+          n.id,
+          laneTasks.filter((t) => t.id === n.id)
+        )
+      }
+    } else if (subIssueNums.size > 0) {
+      const hitsByTask = new Map<string, number[]>()
+      for (const t of laneTasks) {
+        const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+        hitsByTask.set(t.id, matchTaskToSubIssues(t, ds, subIssueNums, prToSubIssues, lane.parentIssueNumber))
+      }
+      for (const n of lane.nodes) {
+        if (n.issueNumber !== null) {
+          nodeTasks.set(
+            n.id,
+            laneTasks.filter((t) => hitsByTask.get(t.id)?.includes(n.issueNumber as number))
+          )
+        } else if (n.isSpecLevelSlot) {
+          nodeTasks.set(
+            n.id,
+            laneTasks.filter((t) => (hitsByTask.get(t.id)?.length ?? 0) === 0)
+          )
+        } else {
+          nodeTasks.set(
+            n.id,
+            laneTasks.filter((t) => t.id === n.id)
+          )
+        }
+      }
+    } else {
+      for (const n of lane.nodes) {
+        nodeTasks.set(
+          n.id,
+          laneTasks.filter((t) => t.id === n.id)
+        )
+      }
+    }
+
+    const nodes: TimelineNode[] = []
+    for (const n of lane.nodes) {
+      totalNodeCount++
+      const tasksForNode = (nodeTasks.get(n.id) ?? []).slice().sort((a, b) => {
+        const sa = earliestStart(opts.bundle.dispatchesByTask.get(a.id) ?? [])
+        const sb = earliestStart(opts.bundle.dispatchesByTask.get(b.id) ?? [])
+        if (sa !== sb) return sa - sb
+        return a.id.localeCompare(b.id)
+      })
+      const nodeInputs: TimedDispatchInput[] = []
+      const taskKeys: string[] = []
+
+      for (const t of tasksForNode) {
+        const ds = (opts.bundle.dispatchesByTask.get(t.id) ?? [])
+          .slice()
+          .sort((a, b) => dispatchStart(a) - dispatchStart(b) || a.dispatchId.localeCompare(b.dispatchId))
+        const cls = classifyTask(t, ds)
+        const taskInputs = ds.map((d) => toTimedDispatchInput(d, cls.isRework))
+        nodeInputs.push(...taskInputs)
+        const taskKey = `${t.runId}::${t.id}`
+        taskKeys.push(taskKey)
+        if (!tasksByKey[taskKey]) {
+          const dispatches: TimelineDispatch[] = ds.map((d) => {
+            const norm = normalizeDispatchTime(toTimedDispatchInput(d, cls.isRework), nowSec)
+            const metric = opts.tokenResult.byDispatch.get(d.dispatchId)
+            return {
+              id: d.dispatchId,
+              start: norm.start !== null ? Math.round(norm.start) : null,
+              end: norm.end !== null ? Math.round(norm.end) : null,
+              ongoing: norm.ongoing,
+              anomalous: norm.anomalous,
+              invalid: norm.invalid,
+              status: d.status,
+              tokensTotal: metric?.usage.total ?? 0,
+              turns: metric?.usage.turns ?? 0,
+              model: metric?.model ?? d.dockModel ?? null
+            }
+          })
+          tasksByKey[taskKey] = {
+            runId: t.runId,
+            taskId: t.id,
+            title: t.title,
+            status: toNodeStatus(t.status),
+            rawStatus: t.status,
+            category: cls.category,
+            isRework: cls.isRework,
+            isCurrentRun: t.runId === lane.currentRunId,
+            dispatches
+          }
+        }
+      }
+
+      const uniqNodeInputs = dedupeInputs(nodeInputs)
+      const metrics = compactMetrics(computeTimeMetrics(uniqNodeInputs, { nowSec, windowStart, windowEnd }))
+
+      // Completed subtasks drive average cycle & daily completion strip.
+      if (n.status === 'completed' && metrics.firstStart !== null && metrics.lastEnd !== null) {
+        const completion = metrics.lastEnd
+        const inWindow =
+          (windowStart === null || completion >= windowStart) &&
+          (windowEnd === null || completion <= windowEnd)
+        if (inWindow) {
+          completions.push(Math.round(completion))
+          cycles.push(Math.max(0, completion - metrics.firstStart))
+        }
+      }
+
+      nodes.push({
+        id: n.id,
+        specKey: lane.specKey,
+        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '集成' : n.id.slice(0, 6),
+        title: n.title,
+        status: n.status,
+        issueNumber: n.issueNumber,
+        ...(n.isSpecLevelSlot ? { isSpecLevelSlot: true } : {}),
+        metrics,
+        taskKeys
+      })
+    }
+
+    lanes.push({
+      specKey: lane.specKey,
+      title: lane.title,
+      shortLabel: lane.shortLabel,
+      color: lane.color,
+      parentIssueNumber: lane.parentIssueNumber,
+      currentRunId: lane.currentRunId,
+      metrics: laneMetrics,
+      activeSegments: laneSegments,
+      nodes
+    })
+  }
+
+  // Project-level summary over all unique dispatches in the selected scope.
+  const summaryInputs = [...allScopeDispatches.values()].map((d) =>
+    toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId))
+  )
+  const normalized = summaryInputs.map((r) => normalizeDispatchTime(r, nowSec))
+  const validRanges: TimeRange[] = normalized
+    .filter((n): n is typeof n & { start: number; end: number } => !n.invalid && n.start !== null && n.end !== null)
+    .map((n) => ({ start: n.start, end: n.end }))
+  const clippedAll = clipRanges(validRanges, windowStart, windowEnd)
+  const activeSec = round1(unionSeconds(clippedAll))
+  const reworkRanges = clipRanges(
+    normalized
+      .filter((n) => n.rework && !n.invalid && n.start !== null && n.end !== null)
+      .map((n) => ({ start: n.start as number, end: n.end as number })),
+    windowStart,
+    windowEnd
+  )
+  const reworkSec = round1(unionSeconds(reworkRanges))
+  const reworkPct = activeSec > 0 ? round1((reworkSec / activeSec) * 100) : null
+  const avgCycleSec = cycles.length > 0 ? round1(cycles.reduce((a, b) => a + b, 0) / cycles.length) : null
+
+  const summary: TimelineSummary = {
+    activeSec,
+    peakConcurrency: peakOverlap(clippedAll),
+    avgCycleSec,
+    reworkSec,
+    reworkPct,
+    completedCount: cycles.length,
+    dispatchCount: allScopeDispatches.size,
+    nodeCount: totalNodeCount,
+    ongoingCount: normalized.filter((n) => n.ongoing).length
+  }
+
+  let startSec: number | null
+  let endSec: number | null
+  if (windowStart !== null && windowEnd !== null) {
+    startSec = windowStart
+    endSec = windowEnd
+  } else {
+    const allMetrics = computeTimeMetrics(summaryInputs, { nowSec })
+    if (allMetrics.firstStart === null || allMetrics.lastEnd === null) {
+      startSec = null
+      endSec = null
+    } else {
+      startSec = Math.round(allMetrics.firstStart)
+      endSec = allMetrics.lastEnd > allMetrics.firstStart ? Math.round(allMetrics.lastEnd) : startSec + 60
+    }
+  }
+
+  const hasAnyNode = lanes.some((l) => l.nodes.length > 0)
+  const hasAnyDispatch = allScopeDispatches.size > 0
+  const emptyMessage =
+    lanes.length === 0 || (!hasAnyNode && !hasAnyDispatch)
+      ? opts.dashboard.emptyMessage || '当前项目暂无可用的本地执行时间数据'
+      : null
+
+  return {
+    range,
+    runId: opts.runId ?? null,
+    botName: opts.dashboard.botName,
+    generatedAt: new Date(nowSec * 1000).toISOString(),
+    nowSec,
+    startSec,
+    endSec,
+    summary,
+    completions: completions.slice().sort((a, b) => a - b),
+    tasks: tasksByKey,
+    lanes,
+    emptyMessage
+  }
+}
+
+function compactMetrics(m: TimeMetrics): TimeMetrics {
+  return {
+    ...m,
+    firstStart: m.firstStart !== null ? Math.round(m.firstStart) : null,
+    lastEnd: m.lastEnd !== null ? Math.round(m.lastEnd) : null
+  }
+}
+
+function dedupeInputs(inputs: TimedDispatchInput[]): TimedDispatchInput[] {
+  const seen = new Set<string>()
+  const out: TimedDispatchInput[] = []
+  for (const inp of inputs) {
+    if (inp.dispatchId) {
+      if (seen.has(inp.dispatchId)) continue
+      seen.add(inp.dispatchId)
+    }
+    out.push(inp)
+  }
+  return out
+}
+
+function earliestStart(dispatches: LocalDispatchRecord[]): number {
+  let best = Number.POSITIVE_INFINITY
+  for (const d of dispatches) {
+    if (d.startTs !== null && Number.isFinite(d.startTs) && d.startTs < best) best = d.startTs
+  }
+  return best
+}
+
+// Exposed for tests / UI helpers that need merged active spans.
+export function mergeTimelineRanges(ranges: TimeRange[]): TimeRange[] {
+  return mergeRanges(ranges)
+}
