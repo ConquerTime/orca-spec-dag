@@ -3,6 +3,7 @@ import {
   dashboardActions,
   getActiveRunId,
   getDashboardMode,
+  getEntityParams,
   useDashboardStore,
   type FilterId
 } from '../../store/useDashboardStore'
@@ -17,11 +18,16 @@ export default function Topbar() {
   if (!dash) return null
 
   const bots = state.projects?.bots
-    ? state.projects.bots.map((b) => ({ name: b.name, githubMode: b.githubMode }))
+    ? state.projects.bots
     : dash.botName
       ? [{ name: dash.botName, githubMode: dash.repo ? 'repo' : 'none' }]
       : []
-  const selectedBot = state.botName || dash.botName || ''
+  const projects = state.projects?.projects || []
+  const entityKind = state.entityKind
+  const selectedEntity =
+    entityKind === 'project'
+      ? `project:${state.projectKey || dash.projectKey || ''}`
+      : `bot:${state.botName || dash.botName || ''}`
   const runs = dash.availableRuns || state.projects?.recentRuns || []
   const runValue =
     state.mode === 'timeline'
@@ -58,18 +64,52 @@ export default function Topbar() {
         <span id="brand-mark" className="brand-mark" title="需求交付图">
           <Icon name="layers" size={14} />
         </span>
+        <span
+          className="entity-kind-tag"
+          title={entityKind === 'project' ? '当前视图：项目' : '当前视图：Bot（优先）'}
+        >
+          {entityKind === 'project' ? '项目' : 'Bot'}
+        </span>
         <select
           id="bot-select"
           className={`picker-select${state.mode === 'run' ? ' hidden' : ''}`}
-          aria-label="选择项目 Bot"
-          value={selectedBot}
-          onChange={(e) => dashboardActions.setBotName(e.target.value)}
+          aria-label="选择 Bot 或项目"
+          value={selectedEntity}
+          onChange={(e) => {
+            const v = e.target.value
+            const idx = v.indexOf(':')
+            if (idx <= 0) return
+            const kind = v.slice(0, idx)
+            const key = v.slice(idx + 1)
+            if ((kind === 'bot' || kind === 'project') && key) dashboardActions.setEntity(kind, key)
+          }}
         >
-          {bots.map((b) => (
-            <option key={b.name} value={b.name}>
-              {b.name + (b.githubMode === 'repo' ? '' : ' (local)')}
-            </option>
-          ))}
+          <optgroup label="Bot（优先）">
+            {bots.map((b) => (
+              <option key={`bot:${b.name}`} value={`bot:${b.name}`}>
+                {b.name + (b.githubMode === 'repo' ? '' : ' (local)')}
+              </option>
+            ))}
+          </optgroup>
+          {projects.length > 0 ? (
+            <optgroup label="项目（可选）">
+              {projects.map((pr) => {
+                const key = pr.projectKey || pr.botId
+                const suffix = [
+                  pr.repo && pr.repo !== pr.name ? pr.repo : '',
+                  pr.activeRunCount ? `${pr.activeRunCount} Run` : '',
+                  pr.activeSessionCount ? `${pr.activeSessionCount} 会话` : ''
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+                return (
+                  <option key={`project:${key}`} value={`project:${key}`}>
+                    {pr.name + (suffix ? ` · ${suffix}` : '')}
+                  </option>
+                )
+              })}
+            </optgroup>
+          ) : null}
         </select>
         <div className="seg-switch" role="tablist" aria-label="视角切换">
           <button
@@ -240,7 +280,7 @@ export default function Topbar() {
           onClick={() =>
             void dashboardActions.openFullTab({
               mode: getDashboardMode(state),
-              botName: state.botName || undefined,
+              ...getEntityParams(),
               runId: getActiveRunId(state) || undefined
             })
           }

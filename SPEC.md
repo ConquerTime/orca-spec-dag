@@ -42,6 +42,7 @@
 flowchart LR
   subgraph S["只读真相源（严格零写回）"]
     BOT["Orca Bot & Items\norca bot list / item list --json"]
+    AGENT["Orca 会话与项目\norca agent list / repo list / worktree list --json"]
     ODB["orchestration.db (mode=ro)\nruns / tasks / dispatch_contexts\nworker_dispatches / worker_bound_terminals"]
     SDB["agent-session-domain.db (mode=ro)\nagent_session_records (PK 查 ~18ms)"]
     LOGS["四端本地会话日志 (JSONL)\nClaude / Codex / Antigravity / OMP"]
@@ -50,7 +51,7 @@ flowchart LR
   end
 
   subgraph W["Trusted Worker · 三速增量同步引擎"]
-    DISC["1. 发现与关联器\nBot→Repo · Item→母票/Run · 非Spec分流"]
+    DISC["1. 发现与关联器\nBot/项目会话→Repo · Item/Run→Spec · 非Spec分流"]
     FAST["2a. 快轨 (1~2s)\nHost Events + orchestration.db-wal watch\n防抖 1.5s · 面板打开才激活"]
     MID["2b. 中轨 (按文件 Tail)\n内存 byteOffset+mtime 增量解析\n终结会话聚合落盘 storage:own"]
     SLOW["2c. 慢轨 (低频缓存)\nGraphQL 批量查询 → storage:own\n明示同步时间 · 离线自动降级"]
@@ -62,7 +63,7 @@ flowchart LR
     VIEW["主标签页可折叠三栏 / 窄栏极简视图"]
   end
 
-  BOT & ODB & HOST --> DISC
+  BOT & AGENT & ODB & HOST --> DISC
   ODB & HOST --> FAST --> MERGE
   SDB & LOGS --> MID --> MERGE
   BOT & GH --> SLOW --> MERGE
@@ -74,7 +75,7 @@ flowchart LR
 
 ## 3. 自动发现与关联规则（彻底零硬编码）
 
-### 3.1 项目（Bot）与 GitHub 仓库映射
+### 3.1 项目（Bot 与 Orca 项目）与 GitHub 仓库映射
 
 1. 通过 `orca bot list --json` 获取全部 Bot 列表作为「项目」候选项；同时从 `orchestration.db` 的 `runs` 表支持切换到「全部底层 Run」视图。
 2. 每个 Bot 对应的默认 `owner/repo` 按以下优先级自动推导：
@@ -82,6 +83,7 @@ flowchart LR
    - **P2**：该 Bot 旗下 Item 的 `links[].ref` 中出现频次最高的 `https://github.com/<owner>/<repo>/issues/<n>`；
    - **P3**：Bot `specialty` 文本或活跃 Item 标题/描述中匹配到的 `<owner>/<repo>`；
    - **P4**：无 GitHub 仓库的纯本地 Bot → 标记 `githubMode: "none"`，自动降级为纯本地 Run/Task 视图，不报错。
+3. 通过 `orca repo list --json` 获取 Orca 项目列表作为「项目（可选）」候选项：项目 key 取 `repo.id`，展示名取 `displayName`，GitHub slug 取 `gitRemoteIdentity.canonicalKey` 去掉 `github.com/`；无 GitHub 远程时同样降级为 `githubMode: "none"`。
 
 ### 3.2 Spec 泳道自动识别与非 Spec 分流
 
@@ -107,6 +109,43 @@ flowchart LR
 
 ---
 
+### 3.4 会话发现与项目会话接入（Bot 优先 / 项目可选）
+
+所有会话发现均通过 `orca agent list --json`、`orca repo list --json`、`orca worktree list --json` 只读获取；旧会话可回退查询 `agent-session-domain.db` 的 `location.workspaceId / workspaceKind / launchDirectory`。
+
+1. **会话归属优先级（命中即停止，单一归属）**：
+
+| 优先级 | 条件 | 归类 |
+| :---: | --- | --- |
+| 1 | `orcaSessionId` 命中 Bot Item 的 `chat.id` | Bot（Item 会话） |
+| 2 | `agent.workspace` 等于 Bot 名称，或 folder 工作区可由 Bot 工作区映射反查 | Bot（普通会话） |
+| 3 | `agent.worktreeId` 为 `<repoId>::<path>` 或会话记录 `workspaceKind = git-worktree`，且 `repoId` 命中 `repo list` | 项目会话 |
+| 4 | 非 Bot 的 folder 工作区 / 未注册 repoId | 未归属（仅 Run 视角可见） |
+| 5 | 找不到会话记录 | 未知 |
+
+同一仓库可同时以 Bot 和项目两种身份出现，但两者数据集合严格按协调者来源分区，不合并、不重复。
+
+2. **Run 归属**：
+   - 仅接受 `coordinator_orca_session_id_generation == consumer_generation` 的协调者会话（任一为空视为旧数据兼容）；
+   - `run_unbound`、`run_legacy_local` 不进入任何视图；
+   - 无协调者 Run 仅用于项目视角兜底：当该 Run 所有 dispatch 的 `worker_dispatches.worktree_id` 前缀 repoId 唯一一致时归入该项目，否则仅 Run 视角可见；
+   - 同一 Spec 下按 `updated_at` 倒序，当前 Run 取最新的有任务 Run，其余进入 `historicalRunIds`。
+
+3. **Spec 识别与推断**（项目会话与 Bot 普通会话共用）：
+   - 候选来源优先级：协调者 worktree `linkedIssue` → dispatch worktree `linkedIssue` → Run `objective` / task `display_name`·`spec`·`result` 文本引用；
+   - 文本正则优先级：显式标记（`母票` / `父 Spec` / `Spec #N` / `Issue #N`）→ 完整 slug（`owner/repo#N`）→ 裸 `#N`（需排除 `pull request` / `PR` / `MR` 语境并先剔除 URL）；
+   - 候选 Issue 通过 GitHub GraphQL 校验存在性并向上解析 `parent` 至同仓库根节点作为 Spec 母票（跨仓库父票不跟随）；
+   - 多个根候选按「显式标记 → 协调者 worktree linkedIssue → objective 优先 → 来源优先级 → 顺序 → 编号」裁定；
+   - GitHub 不可用时仅接受显式标记与 `linkedIssue` 候选；未验证的裸编号丢弃；
+   - 无母票时：项目会话 Run 生成 `run-<runId>` 本地 Spec（有任务时），Bot 普通会话无母票 Run 不进入 Spec 视图（仅 Run 视角）。
+   - 有 `linkedIssue` 但尚无 Run 的项目 worktree 会话生成 `pending` 母票 Spec；其余无 Run 的活跃 / 24h 内结束项目会话进入「沟通中」列表（按 `updatedAt` 倒序，最多 20 条，不参与 DAG / 时间轴 / Token 统计）。
+
+4. **Bot 会话补挂**：Bot Item 仍是 Bot 视图的 Spec 主账本；未绑定 Item 的 Bot 普通会话 Run 若推断出经 GitHub 校验的母票，命中已有 `repo#N` Spec 时补挂为当前/历史 Run，未命中时新建 `origin: bot_session` 的 `github_parent` 泳道；无母票的临时 Run 仅 Run 视角可见。
+
+5. **Spec 字段派生**：会话来源的 `itemStatus` 由当前 Run 任务状态推导（全部完成 → `completed`；存在失败/阻塞 → `blocked`；存在进行中/待派发 → `in_progress`；其余 → `pending`）；`itemWaitText` 仅对 `blocked/waiting` 会话填固定文案，绝不读取或展示会话正文；`itemQuestion` 固定为 `null`。
+
+6. **UI 区分与记忆**：选择器分「Bot（优先）」与「项目（可选）」两组，Bot 组置顶；首次默认 Bot，之后按 `storage:own` 偏好恢复上次 `entityKind + botName/projectKey`；项目视图无 Spec 时展示空状态与沟通中会话。
+
 ## 4. 三速增量同步引擎规格
 
 ### 4.1 生命周期与激活作用域
@@ -121,7 +160,8 @@ flowchart LR
   2. 文件监听：`fs.watch` 监听 `<orcaAppDir>` 目录下 `orchestration.db-wal` 与 `orchestration.db` 的变更事件（统一防抖 **1500ms**，避免 SQLite 高频写事务引发抖动）。
 - **增量查询**：
   - 仅以 `{ readOnly: true }` 打开 `orchestration.db`，对比 `MAX(updated_at)` / `COUNT(*)` / `MAX(rowid)` 指纹；
-  - 指纹未变化则直接跳过；变化时仅重查当前选中项目涉及的 `runs`、`tasks`、`dispatch_contexts`、`worker_dispatches` 与 `worker_bound_terminals`，并刷新宿主 `agents.list` / `workspace.list`。
+  - 指纹未变化则直接跳过；变化时在 Spec 视角重新执行当前实体的会话 / Run / Spec 发现（`agent/repo/worktree` CLI 结果在 worker 内存缓存并带 ≥5s 最小刷新间隔；GitHub Issue 元数据缓存 60s），使新建项目 Run 或新会话可自动出现；`沟通中` 会话列表变化时推送 `{ reloadRequired: true }`；
+  - Run 视角仅重查当前 Run 涉及的 `runs`、`tasks`、`dispatch_contexts`、`worker_dispatches` 与 `worker_bound_terminals`，并刷新宿主 `agents.list` / `workspace.list`。
 - **推送策略**：计算轻量 `SyncPatch`（仅变更的节点状态、活跃 Worker、告警列表与汇总计数），校验序列化字节数 **≤ 200 KiB**（预留安全边际低于 Orca 256 KiB 上限）后通过 `orca.panels.post('sync.patch', patch)` 推送；若结构变更超过阈值，则推送 `{ kind: 'reload_required', rev }` 通知前端拉取完整投影。
 
 ### 4.3 中轨（按文件 Tail · 四端精确 Token 增量归因）
@@ -218,10 +258,10 @@ flowchart LR
 | RPC / Event | 方向 | 负载要点 | 体积预算 |
 | --- | --- | --- | --- |
 | `panel.hello` / `panel.bye` | Panel → Worker | `{ surface: 'panel' \| 'editor' }`，驱动快轨监听生命周期 | < 1 KiB |
-| `projects.list` | Panel → Worker | 返回全部 Bot（项目）列表、仓库映射状态、活跃 Run 数量与当前默认选中项 | < 20 KiB |
-| `dashboard.load` | Panel → Worker | 入参 `{ mode: 'spec' \| 'run', botName?, runId?, forceRefresh? }`；返回精简投影（Spec 泳道、子任务节点、跨 Spec 边、当前/历史去重 Token 汇总、右栏告警、同步时点，**不含大段 spec/result 正文**） | < 300 KiB |
-| `timeline.load` | Panel → Worker | 懒加载时间轴视角：入参 `{ botName?, runId?, range: '7d' \| '30d' \| 'all' }`；返回窗口裁剪后的行结构、汇总指标、每日完成时间戳与共享任务池；`runId` 为空表示项目全部 Run，指定时限定到该 Run | ≤ 500 KiB |
-| `spec.steps` | Panel → Worker | 入参 `{ specKey, scope: 'current' \| 'history', issueNumber? }`；按需拉取第二层执行步骤 DAG（节点、语义边、外部端口、单步 Token 紧凑指标） | < 150 KiB |
+| `projects.list` | Panel → Worker | 返回 `bots`（Bot 优先排序）、`projects`（Orca 项目列表）、仓库映射状态、活跃 Run / 会话数量、默认选中项与 `defaultProjectKey` | < 20 KiB |
+| `dashboard.load` | Panel → Worker | 入参 `{ mode: 'spec' \| 'run', entityKind?, botName?, projectKey?, runId?, forceRefresh? }`；返回精简投影（`entityKind`、`projectKey`、Spec 泳道、子任务节点、跨 Spec 边、当前/历史去重 Token 汇总、右栏告警、`communicationSessions`、同步时点，**不含大段 spec/result 正文**） | < 300 KiB |
+| `timeline.load` | Panel → Worker | 懒加载时间轴视角：入参 `{ entityKind?, botName?, projectKey?, runId?, range: '7d' \| '30d' \| 'all' }`；返回窗口裁剪后的行结构、汇总指标、每日完成时间戳与共享任务池；`runId` 为空表示项目全部 Run，指定时限定到该 Run | ≤ 500 KiB |
+| `spec.steps` | Panel → Worker | 入参 `{ specKey, scope: 'current' \| 'history', issueNumber?, entityKind?, botName?, projectKey? }`；按需拉取第二层执行步骤 DAG（节点、语义边、外部端口、单步 Token 紧凑指标） | < 150 KiB |
 | `task.detail` | Panel → Worker | 入参 `{ runId, taskId }`；懒加载单步脱敏后的 `spec`、`result`、每次 Dispatch 明细与归因口径 | < 30 KiB |
 | `sync.refresh` | Panel → Worker | 入参 `{ scope: 'local' \| 'github' \| 'all' }`；手动触发对应轨道刷新 | < 2 KiB |
 | `nav.openTab` | Panel → Worker | 在 Orca 主编辑区展开 `.specdag` 主标签页（可附带目标聚焦 `{ specKey?, issueNumber? }`） | < 2 KiB |
@@ -239,7 +279,8 @@ plugin/                        # Orca 插件目录（可直接加载）
 ├── tsconfig.json
 ├── src/
 │   ├── protocol.ts            # 前后端共享 TypeScript 契约与 IPC 类型
-│   ├── discovery.ts           # Bot/Item/Repo 三级自动发现 + 非 Spec 分流
+│   ├── discovery.ts           # Bot/Item/Repo/Agent/Worktree 自动发现、Issue 引用提取与会话分类
+│   ├── sessions.ts            # 会话归属、项目会话 Spec 推断、沟通中会话、Bot 会话补挂
 │   ├── githubSync.ts          # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
 │   ├── localOrchestration.ts  # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
 │   ├── tokenTailer.ts         # 中轨：四端 JSONL 增量 tail + storage:own L2 缓存 + 全局去重
@@ -253,6 +294,8 @@ plugin/                        # Orca 插件目录（可直接加载）
 │   └── assets/                # 面板 JS/CSS 构建产物（离线可用）
 └── tests/
     ├── discovery.test.ts      # 三级母票识别、非 Spec 分流、无 GitHub 降级单测
+    ├── sessions.test.ts       # 会话分类、项目 Spec 推断、Bot 会话补挂与沟通中会话单测
+    ├── projectWorker.test.ts  # 项目视角 Worker 集成测试（projects.list / dashboard / timeline / steps）
     ├── projection.test.ts     # 状态主权裁决、跨 Run 去重、大 Spec 折叠与环路容错单测
     ├── tokenTailer.test.ts    # 四端日志增量 tail、截断重算、L2 缓存失效单测
     ├── timeline.test.ts       # 时间口径、窗口裁剪、Spec/Run 时间轴投影与汇总单测
@@ -286,3 +329,8 @@ panel-src/                     # React + React Flow 面板前端源码
    - 顶栏第三视角「时间轴」：项目级 Spec 分组可视化、`7天/30天/全部` 裁剪、汇总条 + 每日完成带、默认展开到子任务并可下钻 Dispatch、缩放平移、左栏时间明细卡联动；窄栏不出现时间轴。
    - `timeline.load` 响应满足 RPC 体积预算（当前真实数据约 288 KiB < 500 KiB）。
 5. **工具链门禁**：`tsc --noEmit`、`orca plugin validate`、`orca plugin inspect`、`orca plugin check`、`orca plugin test` 全部 0 错误通过。
+6. **会话发现与项目接入**：
+   - `projects.list` 同时返回 `bots` 与 `projects`；选择器 Bot 组置顶、项目组可选，首次默认 Bot 并恢复上次选择；
+   - 项目 worktree 会话协调的 Run 可按母票 / `linkedIssue` / 本地 Run 规则形成 Spec 泳道；无协调者但 dispatch 同仓的 Run 归入项目；活跃 / 24h 内无 Run 会话进入「沟通中」（≤20 条）且不参与 DAG / 时间轴 / Token 统计；
+   - Bot Item 视图不回归；Bot 普通会话仅在 GitHub 校验通过时补挂或新建 Spec，无母票临时 Run 仅 Run 视角可见；
+   - 快轨在 `orchestration.db` 变化时能重新发现会话/新增 Run，并保持只读与非敏感路径脱敏边界。

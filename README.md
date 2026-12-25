@@ -1,8 +1,9 @@
 # 需求交付图 · `orca-spec-dag`
 
-面向多 Agent 并行研发场景的通用 Orca 只读插件：自动联接 **Orca Bot & Items**、**GitHub 原生图（Sub-issues / `blockedBy` / PR）** 与 **本机只读 SQLite / 四端会话日志**，为管理者提供双层拓扑 DAG、项目级时间轴与精确 Token 归因工作台。
+面向多 Agent 并行研发场景的通用 Orca 只读插件：自动联接 **Orca Bot & Items / 项目 worktree 会话**、**GitHub 原生图（Sub-issues / `blockedBy` / PR）** 与 **本机只读 SQLite / 四端会话日志**，为管理者提供双层拓扑 DAG、项目级时间轴与精确 Token 归因工作台。
 
-- **零项目硬编码、零手工快照**：不依赖任何手工交接 JSON，自动从任意 Bot 推导 GitHub 仓库与 Spec 泳道；无 GitHub 仓库时自动降级为纯本地 Run/Task 视图。
+- **Bot 优先、项目可选**：顶栏选择器分组展示 Bot（置顶优先）与 Orca 项目；既支持 Bot Item 管理交付，也支持直接在项目 worktree 下开普通会话沟通需求，按同一链路（会话 → Run → Spec → 拆任务 → 执行）发现与监看。
+- **零项目硬编码、零手工快照**：不依赖任何手工交接 JSON，自动从任意 Bot / 项目推导 GitHub 仓库与 Spec 泳道；无 GitHub 仓库时自动降级为纯本地 Run/Task 视图。
 - **业务状态零写入**：所有 SQLite 连接严格使用 `{ readOnly: true }`；不提供启动、停止、重跑、改依赖、发消息或合并/关闭等任何写操作。
 - **三速增量同步**：快轨（宿主事件 + `orchestration.db-wal` 监听）· 中轨（四端 JSONL 增量 tail + L2 数值缓存）· 慢轨（GitHub GraphQL 批量查询与离线降级）。
 - **双形态视口**：主标签页（`.specdag` Custom Editor）高密度三栏 DAG 工作台与 `时间轴` 视角；右侧窄栏（`≤520px`）极简聚焦入口。
@@ -19,7 +20,8 @@ plugin/                        # 可直接被 Orca 加载的插件目录
 ├── tsconfig.json
 ├── src/
 │   ├── protocol.ts            # 前后端共享 TypeScript 契约（IPC 类型）
-│   ├── discovery.ts           # Bot / Item / Repo 自动发现与 Spec 分流
+│   ├── discovery.ts           # Bot / Item / Repo / Agent / Worktree 自动发现与 Spec 分流
+│   ├── sessions.ts            # 会话归属判定、项目会话 Spec 推断、Bot 会话补挂
 │   ├── githubSync.ts          # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
 │   ├── localOrchestration.ts  # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
 │   ├── tokenTailer.ts         # 中轨：四端 JSONL 增量 tail + storage:own L2 缓存 + 全局去重
@@ -29,7 +31,7 @@ plugin/                        # 可直接被 Orca 加载的插件目录
 │   ├── nav.ts                 # 主标签页展开与只读宿主跳转
 │   └── worker.ts              # activate() 入口、生命周期管理、RPC 注册与增量推送
 ├── panel/                     # 面板构建产物（Vite 输出，相对路径、离线可用）
-└── tests/                     # discovery / projection / tokenTailer / timeline / worker 单测
+└── tests/                     # discovery / sessions / projection / tokenTailer / timeline / worker 单测
 
 panel-src/                     # React + React Flow 面板前端源码（Vite + TypeScript）
 ├── index.html
@@ -51,6 +53,7 @@ panel-src/                     # React + React Flow 面板前端源码（Vite + 
 flowchart LR
   subgraph S["只读真相源（严格零写回）"]
     BOT["Orca Bot & Items<br/>orca bot list / item list"]
+    AGENT["Orca 会话与项目<br/>orca agent / repo / worktree list"]
     ODB["orchestration.db (mode=ro)<br/>runs / tasks / dispatches"]
     SDB["agent-session-domain.db (mode=ro)<br/>agent_session_records"]
     LOGS["四端本地会话日志 (JSONL)<br/>Claude / Codex / Antigravity / OMP"]
@@ -59,19 +62,29 @@ flowchart LR
   end
 
   subgraph W["Trusted Worker"]
-    DISC["发现与关联<br/>Bot→Repo · Item→母票/Run"]
+    DISC["发现与关联<br/>Bot/项目会话→Repo · Run→Spec"]
     FAST["快轨：事件 + WAL 监听"]
     MID["中轨：JSONL 增量 Tail + L2 缓存"]
     SLOW["慢轨：GraphQL 缓存 + 离线降级"]
     MERGE["融合投影<br/>双层 DAG · 时间轴 · Token 归因"]
   end
 
-  BOT & ODB & HOST --> DISC
+  BOT & AGENT & ODB & HOST --> DISC
   ODB & HOST --> FAST --> MERGE
   SDB & LOGS --> MID --> MERGE
   BOT & GH --> SLOW --> MERGE
   DISC --> MERGE
 ```
+
+## 会话与 Spec 发现规则
+
+- **会话归属优先级**：Bot Item `chat.id` → Bot 工作区名称 / Bot folder → 项目 git worktree（`repoId` 映射 GitHub 仓库）→ 未归属。同一会话只归一个来源，不重复出现在 Bot 与项目视图。
+- **项目视图**：以项目 worktree 会话 / 无协调者 Run（dispatch worktree 全部同仓）为协调来源。
+  - Spec 识别优先级：协调者 worktree `linkedIssue` → dispatch worktree `linkedIssue` → Run `objective` / task 文本中的 Issue 引用（`母票` / `Spec #N` / `owner/repo#N` / 裸 `#N`）→ 无母票则生成「本地 Run」Spec。
+  - 文本引用经 GitHub GraphQL 校验存在性并归一到根母票；GitHub 不可用时仅采用显式标记与 `linkedIssue`。
+  - 有 `linkedIssue` 但尚无 Run 的 worktree 会话生成「待拆解」Spec；其余活跃或 24 小时内结束的无 Run 会话展示为「沟通中」轻量列表（最多 20 条，不进入 DAG / 时间轴 / Token 账单）。
+- **Bot 视图**：Bot Item 仍是 Spec 主账本；Bot 普通会话的 Run 命中已校验母票时，补挂到已有 Spec 或新建 Bot 会话 Spec；无母票的临时 Run 仅进入底层 Run 视角，避免污染主视图。
+- **Token 归因**：项目会话与 Bot 会话的协调者窗口、Worker Dispatch 统一复用现有 `sessionId + 时间窗` 去重链路，不新增口径。
 
 四端 Token 归因链路：`dispatch_contexts.assignee_orca_session_id` → `agent_session_records.providerHandleChain` → 四端真实日志文件；按 `message.id` / `total_token_usage` 签名 / `step_index` / `message.usage` 去重，并严格区分 5 级归因口径。
 

@@ -6,38 +6,58 @@
 import { join } from 'node:path'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
+  buildBotFolderMap,
   createDefaultOrcaCliRunner,
   discoverBotSpecs,
   inferBotRepo,
+  listAgents,
   listBotItems,
   listBots,
+  listRepos,
+  listWorktrees,
+  repoIdFromWorktreeId,
   type DiscoveredSpec,
   type OrcaCliRunner,
+  type RawAgent,
   type RawBot,
-  type RawBotItem
+  type RawBotItem,
+  type RawRepo,
+  type RawWorktree,
+  type SessionLocation
 } from './discovery.ts'
 import {
   createDefaultGhCliRunner,
   getRepoGraphWithCache,
+  resolveIssueCandidates,
   type GhCliRunner,
   type GhRepoGraph,
+  type ResolvedIssueCandidate,
   type StoragePort
 } from './githubSync.ts'
 import {
   findRunIdsByDispatchIds,
   getDbFingerprint,
   listRunsSummary,
+  loadRunSpecSignals,
   loadRunsBundle,
   loadTaskDetailRaw,
   LocalFastTrackWatcher,
+  lookupSessionLocations,
   parseTsSec,
   queryHostSnapshot,
   readLocalHeadShas,
   resolveOrcaAppDir,
   type GitShaRunner,
   type HostSnapshot,
-  type LocalRunsBundle
+  type LocalRunsBundle,
+  type RunSpecSignals
 } from './localOrchestration.ts'
+import {
+  augmentBotSpecsWithSessions,
+  buildProjectEntries,
+  discoverProjectView,
+  type IssueResolver
+} from './sessions.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { projectTimeline } from './timeline.ts'
 import {
@@ -50,8 +70,10 @@ import {
 } from './projection.ts'
 import {
   DEFAULT_SETTINGS,
+  type CommunicationSession,
   type CoordinationItem,
   type DashboardPayload,
+  type EntityKind,
   type GithubSyncStatus,
   type PluginSettings,
   type ProjectEntry,
@@ -89,11 +111,15 @@ export type WorkerRuntimeController = {
 
 type CachedContext = {
   mode: ViewMode
+  entityKind: EntityKind
+  entityKey: string | null
+  projectKey: string | null
   botName: string | null
   runId: string | null
   repo: string | null
   specs: DiscoveredSpec[]
   coordinationItems: CoordinationItem[]
+  communicationSessions: CommunicationSession[]
   ghGraph: GhRepoGraph | null
   ghStatus: GithubSyncStatus
   ghSyncedAt: string | null
@@ -239,6 +265,94 @@ export function createWorkerRuntime(
   let pendingHostTrigger = false
   let cachedBots: RawBot[] = []
   let cachedItemsByBot = new Map<string, RawBotItem[]>()
+  let cachedAgents: RawAgent[] = []
+  let cachedRepos: RawRepo[] = []
+  let cachedWorktrees: RawWorktree[] = []
+  let lastDiscoveryAt = 0
+  const issueMetaCache = new Map<string, { at: number; meta: ResolvedIssueCandidate }>()
+  const sessionLocationCache = new Map<string, SessionLocation>()
+
+  async function ensureDiscoveryData(forceRefresh: boolean): Promise<void> {
+    const now = Date.now()
+    if (!forceRefresh && lastDiscoveryAt > 0 && now - lastDiscoveryAt < 5000) return
+    const [agents, repos, worktrees] = await Promise.all([
+      listAgents(cli),
+      listRepos(cli),
+      listWorktrees(cli)
+    ])
+    cachedAgents = agents
+    cachedRepos = repos
+    cachedWorktrees = worktrees
+    lastDiscoveryAt = now
+    if (forceRefresh) sessionLocationCache.clear()
+  }
+
+  function getBotItemChatsMap(): Map<string, string> {
+    const map = new Map<string, string>()
+    for (const [botName, items] of cachedItemsByBot) {
+      for (const item of items) {
+        const cid = item.chat?.id
+        if (cid) map.set(cid, item.owner?.name ?? botName)
+      }
+    }
+    return map
+  }
+
+  function getSessionLocations(sessionIds: string[], forceRefresh: boolean): Map<string, SessionLocation> {
+    const out = new Map<string, SessionLocation>()
+    const missing: string[] = []
+    for (const sid of new Set(sessionIds.filter(Boolean))) {
+      const hit = sessionLocationCache.get(sid)
+      if (hit) out.set(sid, hit)
+      else missing.push(sid)
+    }
+    if (missing.length > 0) {
+      const fetched = lookupSessionLocations(orchDbPath, missing)
+      for (const [sid, loc] of fetched) {
+        sessionLocationCache.set(sid, loc)
+        out.set(sid, loc)
+      }
+    }
+    return out
+  }
+
+  async function resolveIssuesCached(
+    repoSlug: string,
+    numbers: number[]
+  ): Promise<Map<number, ResolvedIssueCandidate>> {
+    const now = Date.now()
+    const ttl = 60_000
+    const out = new Map<number, ResolvedIssueCandidate>()
+    const missing: number[] = []
+    for (const n of numbers) {
+      const key = `${repoSlug.toLowerCase()}#${n}`
+      const hit = issueMetaCache.get(key)
+      if (hit && now - hit.at < ttl) out.set(n, hit.meta)
+      else missing.push(n)
+    }
+    if (missing.length > 0) {
+      const res = await resolveIssueCandidates(repoSlug, missing, gh)
+      for (const [n, meta] of res) {
+        issueMetaCache.set(`${repoSlug.toLowerCase()}#${n}`, { at: now, meta })
+        out.set(n, meta)
+      }
+    }
+    return out
+  }
+
+  function decorateSpecDashboard(
+    dash: DashboardPayload,
+    entityKind: EntityKind,
+    projectKey: string | null,
+    communicationSessions: CommunicationSession[],
+    emptyMessage?: string | null
+  ): DashboardPayload {
+    dash.entityKind = entityKind
+    dash.projectKey = projectKey
+    dash.communicationSessions = communicationSessions
+    if (emptyMessage !== undefined) dash.emptyMessage = emptyMessage
+    return dash
+  }
 
   function postSafe(patch: SyncPatchEvent): void {
     if (disposed || activePanels.size === 0) return
@@ -315,10 +429,14 @@ export function createWorkerRuntime(
   }
 
   async function buildSpecContext(opts: {
+    entityKind?: EntityKind
     botName?: string
+    projectKey?: string
     forceRefresh?: boolean
     allowBackgroundGh?: boolean
   }): Promise<CachedContext> {
+    const entityKind: EntityKind =
+      opts.entityKind === 'project' || (Boolean(opts.projectKey) && !opts.botName) ? 'project' : 'bot'
     const settings = await readPluginSettings(orca)
     const runs = listRunsSummary(orchDbPath)
     const runLookup = makeRunLookup(runs)
@@ -326,32 +444,120 @@ export function createWorkerRuntime(
     if (cachedBots.length === 0 || opts.forceRefresh) {
       cachedBots = await listBots(cli)
     }
-    const targetBot =
-      (opts.botName ? cachedBots.find((b) => b.name === opts.botName) : undefined) ??
-      cachedBots[0] ?? {
-        id: 'local',
-        name: opts.botName ?? 'local'
+    await ensureDiscoveryData(Boolean(opts.forceRefresh))
+
+    const agentsBySession = new Map(cachedAgents.map((a) => [a.orcaSessionId, a]))
+    const reposById = new Map(cachedRepos.map((r) => [r.id, r]))
+    const botNames = new Set(cachedBots.map((b) => b.name))
+    const botFolderMap = buildBotFolderMap(cachedAgents, botNames)
+    const botItemChats = getBotItemChatsMap()
+    const resolver: IssueResolver = (repoSlug, numbers) => resolveIssuesCached(repoSlug, numbers)
+
+    let specs: DiscoveredSpec[] = []
+    let coordinationItems: CoordinationItem[] = []
+    let communicationSessions: CommunicationSession[] = []
+    let repoInfo: { repo: string | null; githubMode: 'repo' | 'none'; source: 'settings' | 'item_links' | 'text' | 'project' | 'none' } = {
+      repo: null,
+      githubMode: 'none',
+      source: 'none'
+    }
+    let entityName = ''
+    let entityKey: string | null = null
+    let projectKey: string | null = null
+
+    if (entityKind === 'project') {
+      const repoId = opts.projectKey ?? ''
+      const foundRepo = cachedRepos.find((r) => r.id === repoId)
+      const projectName = foundRepo?.displayName || opts.botName || repoId || '项目'
+      const repo: RawRepo = foundRepo ?? { id: repoId || `project:${projectName}`, displayName: projectName }
+      entityName = projectName
+      entityKey = repo.id
+      projectKey = repo.id
+      const missingSessions = runs
+        .map((r) => r.coordinatorSessionId)
+        .filter((sid): sid is string => sid !== null && sid !== '' && !agentsBySession.has(sid))
+      const sessionLocations = getSessionLocations(missingSessions, Boolean(opts.forceRefresh))
+      const signals = loadRunSpecSignals(orchDbPath, runs.map((r) => r.id))
+      const proj = await discoverProjectView({
+        repo,
+        agents: cachedAgents,
+        worktrees: cachedWorktrees,
+        sessionLocations,
+        botItemChats,
+        botNames,
+        botFolderMap,
+        agentsBySession,
+        reposById,
+        runs,
+        signals,
+        resolveIssues: resolver,
+        nowMs: Date.now()
+      })
+      specs = proj.specs
+      coordinationItems = []
+      communicationSessions = proj.communicationSessions
+      repoInfo = proj.repoInfo
+    } else {
+      const targetBot =
+        (opts.botName ? cachedBots.find((b) => b.name === opts.botName) : undefined) ??
+        cachedBots[0] ?? {
+          id: 'local',
+          name: opts.botName ?? 'local'
+        }
+      entityName = targetBot.name
+      entityKey = targetBot.name
+
+      let items = cachedItemsByBot.get(targetBot.name) ?? null
+      if (!items || opts.forceRefresh) {
+        items = await listBotItems(targetBot.name, cli)
+        cachedItemsByBot.set(targetBot.name, items)
       }
 
-    let items = cachedItemsByBot.get(targetBot.name) ?? null
-    if (!items || opts.forceRefresh) {
-      items = await listBotItems(targetBot.name, cli)
-      cachedItemsByBot.set(targetBot.name, items)
+      const discoveredBot = discoverBotSpecs(targetBot, items, runLookup, settings)
+      specs = discoveredBot.specs
+      coordinationItems = discoveredBot.coordinationItems
+      repoInfo = discoveredBot.repoInfo
+
+      if (discoveredBot.repoInfo.repo && cachedAgents.length > 0) {
+        const missingSessions = runs
+          .map((r) => r.coordinatorSessionId)
+          .filter((sid): sid is string => sid !== null && sid !== '' && !agentsBySession.has(sid))
+        const sessionLocations = getSessionLocations(missingSessions, Boolean(opts.forceRefresh))
+        const signals = loadRunSpecSignals(orchDbPath, runs.map((r) => r.id))
+        specs = await augmentBotSpecsWithSessions({
+          botName: targetBot.name,
+          botRepo: discoveredBot.repoInfo.repo,
+          specs,
+          items,
+          runs,
+          agents: cachedAgents,
+          sessionLocations,
+          botItemChats,
+          botNames,
+          botFolderMap,
+          agentsBySession,
+          reposById,
+          signals,
+          resolveIssues: resolver,
+          nowMs: Date.now()
+        })
+      }
     }
 
-    const discovered = discoverBotSpecs(targetBot, items, runLookup, settings)
-    const parentNumbers = discovered.specs
-      .map((s) => s.parentIssueNumber)
-      .filter((n): n is number => n !== null)
+    const parentNumbers = [
+      ...new Set(
+        specs.map((s) => s.parentIssueNumber).filter((n): n is number => n !== null)
+      )
+    ]
     const targetRunIds = [
       ...new Set(
-        discovered.specs.flatMap((s) => [s.currentRunId, ...s.historicalRunIds]).filter((x): x is string => Boolean(x))
+        specs.flatMap((s) => [s.currentRunId, ...s.historicalRunIds]).filter((x): x is string => Boolean(x))
       )
     ]
 
     const [ghRes, host] = await Promise.all([
       getRepoGraphWithCache({
-        repo: discovered.repoInfo.repo,
+        repo: repoInfo.repo,
         parentNumbers,
         storage,
         gh,
@@ -360,7 +566,14 @@ export function createWorkerRuntime(
         onBackgroundUpdated: opts.allowBackgroundGh
           ? async (freshGraph) => {
               if (disposed || activePanels.size === 0 || !lastContext) return
-              if (lastContext.mode !== 'spec' || lastContext.repo !== freshGraph.repo) return
+              if (
+                lastContext.mode !== 'spec' ||
+                lastContext.entityKind !== entityKind ||
+                lastContext.entityKey !== entityKey ||
+                lastContext.repo !== freshGraph.repo
+              ) {
+                return
+              }
               await rebuildAfterGithubUpdate(freshGraph)
             }
           : undefined
@@ -399,10 +612,10 @@ export function createWorkerRuntime(
     }
 
     const dashboard = projectSpecDashboard({
-      botName: targetBot.name,
-      repo: discovered.repoInfo.repo,
-      specs: discovered.specs,
-      coordinationItems: discovered.coordinationItems,
+      botName: entityName,
+      repo: repoInfo.repo,
+      specs,
+      coordinationItems,
       ghGraph: ghRes.graph,
       bundle,
       tokenResult,
@@ -412,14 +625,27 @@ export function createWorkerRuntime(
       settings,
       freshness
     })
+    const emptyForProject =
+      entityKind === 'project'
+        ? specs.length === 0
+          ? communicationSessions.length > 0
+            ? null
+            : '该项目暂无交付 Spec，可在项目工作树中发起会话并写成 Spec'
+          : undefined
+        : undefined
+    decorateSpecDashboard(dashboard, entityKind, projectKey, communicationSessions, emptyForProject)
 
     const ctx: CachedContext = {
       mode: 'spec',
-      botName: targetBot.name,
+      entityKind,
+      entityKey,
+      projectKey,
+      botName: entityName,
       runId: null,
-      repo: discovered.repoInfo.repo,
-      specs: discovered.specs,
-      coordinationItems: discovered.coordinationItems,
+      repo: repoInfo.repo,
+      specs,
+      coordinationItems,
+      communicationSessions,
       ghGraph: ghRes.graph,
       ghStatus: ghRes.status,
       ghSyncedAt: ghRes.syncedAt,
@@ -486,11 +712,15 @@ export function createWorkerRuntime(
 
     const ctx: CachedContext = {
       mode: 'run',
+      entityKind: 'bot',
+      entityKey: null,
+      projectKey: null,
       botName: null,
       runId: selectedRunId,
       repo: null,
       specs: [],
       coordinationItems: [],
+      communicationSessions: [],
       ghGraph: null,
       ghStatus: 'none',
       ghSyncedAt: null,
@@ -539,6 +769,13 @@ export function createWorkerRuntime(
       settings,
       freshness
     })
+    decorateSpecDashboard(
+      nextDash,
+      prev.entityKind,
+      prev.projectKey,
+      prev.communicationSessions,
+      prev.dashboard.emptyMessage
+    )
     lastContext = {
       ...prev,
       ghGraph: freshGraph,
@@ -560,15 +797,29 @@ export function createWorkerRuntime(
       if (!forceHostRefresh && fp !== null && fp === prev.fingerprint) {
         return
       }
+      if (prev.mode === 'spec') {
+        // Re-discover specs/communication sessions so new project runs or sessions surface promptly.
+        const ctx = await buildSpecContext({
+          entityKind: prev.entityKind,
+          botName: prev.botName ?? undefined,
+          projectKey: prev.projectKey ?? undefined,
+          forceRefresh: false,
+          allowBackgroundGh: false
+        })
+        const commChanged =
+          JSON.stringify(prev.dashboard.communicationSessions ?? []) !==
+          JSON.stringify(ctx.dashboard.communicationSessions ?? [])
+        postSafe(
+          commChanged
+            ? { rev, freshness: ctx.dashboard.freshness, reloadRequired: true }
+            : computeSyncPatch(prev.dashboard, ctx.dashboard, rev)
+        )
+        return
+      }
       const settings = await readPluginSettings(orca)
       const host = await queryHostSnapshot(orca)
       const runs = listRunsSummary(orchDbPath)
-      const targetRunIds =
-        prev.mode === 'spec'
-          ? [...new Set(prev.specs.flatMap((s) => [s.currentRunId, ...s.historicalRunIds]).filter((x): x is string => Boolean(x)))]
-          : prev.runId
-            ? [prev.runId]
-            : []
+      const targetRunIds = prev.runId ? [prev.runId] : []
       const bundle = loadRunsBundle(orchDbPath, targetRunIds)
       const coordWindows = collectCoordinatorWindows(bundle)
       const tokenResult = await tailer.collect({
@@ -577,10 +828,7 @@ export function createWorkerRuntime(
         storage,
         allowRescan: false
       })
-      const localHeadShas =
-        prev.mode === 'spec'
-          ? await readLocalHeadShas(host.workspaces, extractOpenPrBranches(prev.ghGraph), deps?.gitRunner)
-          : new Map<string, string>()
+      const localHeadShas = new Map<string, string>()
 
       rev++
       const freshness: SyncFreshness = {
@@ -598,31 +846,15 @@ export function createWorkerRuntime(
         rev
       }
 
-      const nextDash =
-        prev.mode === 'spec'
-          ? projectSpecDashboard({
-              botName: prev.botName ?? '',
-              repo: prev.repo,
-              specs: prev.specs,
-              coordinationItems: prev.coordinationItems,
-              ghGraph: prev.ghGraph,
-              bundle,
-              tokenResult,
-              host,
-              localHeadShas,
-              availableRuns: runs,
-              settings,
-              freshness
-            })
-          : projectRunDashboard({
-              runId: prev.runId ?? '',
-              bundle,
-              tokenResult,
-              host,
-              availableRuns: runs,
-              settings,
-              freshness
-            })
+      const nextDash = projectRunDashboard({
+        runId: prev.runId ?? '',
+        bundle,
+        tokenResult,
+        host,
+        availableRuns: runs,
+        settings,
+        freshness
+      })
 
       lastContext = {
         ...prev,
@@ -678,6 +910,7 @@ export function createWorkerRuntime(
       const settings = await readPluginSettings(orca)
       const bots = await listBots(cli)
       cachedBots = bots
+      await ensureDiscoveryData(false)
       const runs = listRunsSummary(orchDbPath)
       const runLookup = makeRunLookup(runs)
 
@@ -688,7 +921,9 @@ export function createWorkerRuntime(
         const disc = discoverBotSpecs(bot, items, runLookup, settings)
         const activeRunCount = disc.specs.filter((s) => Boolean(s.currentRunId)).length
         entries.push({
+          kind: 'bot',
           botId: bot.id,
+          projectKey: null,
           name: bot.name,
           repo: disc.repoInfo.repo,
           githubMode: disc.repoInfo.githubMode,
@@ -699,19 +934,24 @@ export function createWorkerRuntime(
         })
       }
 
-      // Default to bot with most active Specs/Repos, else first bot
-      const defaultEntry =
-        entries
-          .slice()
-          .sort((a, b) => {
-            const scoreA = (a.githubMode === 'repo' ? 100 : 0) + a.activeRunCount * 10 + a.activeItemCount
-            const scoreB = (b.githubMode === 'repo' ? 100 : 0) + b.activeRunCount * 10 + b.activeItemCount
-            return scoreB - scoreA
-          })[0] ?? null
+      entries.sort((a, b) => {
+        const scoreA = (a.githubMode === 'repo' ? 100 : 0) + a.activeRunCount * 10 + a.activeItemCount
+        const scoreB = (b.githubMode === 'repo' ? 100 : 0) + b.activeRunCount * 10 + b.activeItemCount
+        return scoreB - scoreA
+      })
+      const defaultEntry = entries[0] ?? null
+      const projects = buildProjectEntries({
+        repos: cachedRepos,
+        agents: cachedAgents,
+        runs,
+        nowMs: Date.now()
+      })
 
       return {
         bots: entries,
+        projects,
         defaultBotName: defaultEntry?.name ?? null,
+        defaultProjectKey: projects[0]?.projectKey ?? null,
         runsCount: runs.length,
         recentRuns: runs.slice(0, 40)
       }
@@ -728,7 +968,9 @@ export function createWorkerRuntime(
         return ctx.dashboard
       }
       const ctx = await buildSpecContext({
+        entityKind: input?.entityKind,
         botName: input?.botName,
+        projectKey: input?.projectKey,
         forceRefresh: Boolean(input?.forceRefresh),
         allowBackgroundGh: true
       })
@@ -741,13 +983,26 @@ export function createWorkerRuntime(
       const settings = await readPluginSettings(orca)
       const range = input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
       const runId = input?.runId ? String(input.runId) : null
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
       const ctx = runId
         ? lastContext && lastContext.mode === 'run' && lastContext.runId === runId
           ? lastContext
           : await buildRunContext({ runId })
-        : lastContext && lastContext.mode === 'spec' && (!input?.botName || lastContext.botName === input.botName)
+        : lastContext &&
+            lastContext.mode === 'spec' &&
+            lastContext.entityKind === entityKind &&
+            (entityKind === 'project'
+              ? lastContext.projectKey === projectKey
+              : !input?.botName || lastContext.botName === input.botName)
           ? lastContext
-          : await buildSpecContext({ botName: input?.botName, allowBackgroundGh: false })
+          : await buildSpecContext({
+              entityKind,
+              botName: input?.botName,
+              projectKey: projectKey ?? undefined,
+              allowBackgroundGh: false
+            })
       return projectTimeline({
         dashboard: ctx.dashboard,
         bundle: ctx.bundle,
@@ -785,10 +1040,23 @@ export function createWorkerRuntime(
         })
       }
 
+      const entityKind: EntityKind =
+        input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName) ? 'project' : 'bot'
+      const projectKey = input.projectKey ?? null
       const ctx =
-        lastContext && lastContext.mode === 'spec' && (!input.botName || lastContext.botName === input.botName)
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !input.botName || lastContext.botName === input.botName)
           ? lastContext
-          : await buildSpecContext({ botName: input.botName ?? undefined, allowBackgroundGh: false })
+          : await buildSpecContext({
+              entityKind,
+              botName: input.botName ?? undefined,
+              projectKey: projectKey ?? undefined,
+              allowBackgroundGh: false
+            })
       const spec = ctx.specs.find((s) => s.specKey === input.specKey)
       if (!spec) {
         return {
@@ -965,11 +1233,15 @@ export function createWorkerRuntime(
         }
       }
       const forceGh = input.scope === 'github' || input.scope === 'all'
+      const entityKind: EntityKind =
+        input.entityKind ?? (lastContext?.entityKind === 'project' ? 'project' : 'bot')
       const ctx =
         mode === 'run'
           ? await buildRunContext({ runId: input.runId ?? lastContext?.runId ?? undefined, forceRefresh: true })
           : await buildSpecContext({
+              entityKind,
               botName: input.botName ?? lastContext?.botName ?? undefined,
+              projectKey: input.projectKey ?? lastContext?.projectKey ?? undefined,
               forceRefresh: forceGh,
               allowBackgroundGh: false
             })

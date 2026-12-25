@@ -16,6 +16,7 @@ import type {
   AlertItem,
   CrossSpecEdge,
   DashboardPayload,
+  EntityKind,
   NavTargetInput,
   PendingFocus,
   PluginSettings,
@@ -60,7 +61,9 @@ export type DashboardState = {
   dashboard: DashboardPayload | null
   settings: PluginSettings | null
   mode: AppMode
+  entityKind: EntityKind
   botName: string | null
+  projectKey: string | null
   runId: string | null
   theme: Theme
   leftCollapsed: boolean
@@ -115,7 +118,9 @@ const initialState: DashboardState = {
   dashboard: null,
   settings: null,
   mode: 'spec',
+  entityKind: 'bot',
   botName: null,
+  projectKey: null,
   runId: null,
   theme: 'dark',
   leftCollapsed: false,
@@ -285,6 +290,14 @@ export function getActiveRunId(s: DashboardState = state): string | null {
   return s.mode === 'run' ? s.runId : null
 }
 
+export function getEntityParams(
+  s: DashboardState = state
+): { entityKind: EntityKind; botName?: string; projectKey?: string } {
+  return s.entityKind === 'project'
+    ? { entityKind: 'project', projectKey: s.projectKey || undefined }
+    : { entityKind: 'bot', botName: s.botName || undefined }
+}
+
 // ── Runtime helpers ───────────────────────────────────────────────────────
 
 let bootStarted = false
@@ -310,7 +323,10 @@ function persistPrefs() {
   void savePrefs({
     theme: state.theme,
     leftCollapsed: state.leftCollapsed,
-    rightCollapsed: state.rightCollapsed
+    rightCollapsed: state.rightCollapsed,
+    entityKind: state.entityKind,
+    botName: state.botName || undefined,
+    projectKey: state.projectKey || undefined
   })
 }
 
@@ -357,7 +373,7 @@ async function loadDashboard(forceRefresh?: boolean): Promise<void> {
     const reqRunId = reqMode === 'run' ? getActiveRunId() : null
     const dash = await rpc('dashboard.load', {
       mode: reqMode,
-      botName: state.botName || undefined,
+      ...getEntityParams(),
       runId: reqRunId || undefined,
       forceRefresh: Boolean(forceRefresh)
     })
@@ -383,7 +399,7 @@ async function loadTimeline(): Promise<void> {
   setState({ timelineLoading: true })
   try {
     const payload = await rpc('timeline.load', {
-      botName: state.botName || undefined,
+      ...getEntityParams(),
       runId: state.timelineRunId || null,
       range: state.timelineRange
     })
@@ -407,7 +423,7 @@ async function loadSteps(): Promise<void> {
       scope: state.stepScope,
       issueNumber: node.issueNumber,
       historyRunId: state.stepHistoryRunId,
-      botName: state.botName,
+      ...getEntityParams(),
       mode: getDashboardMode(),
       runId: state.runId
     })
@@ -602,7 +618,9 @@ async function boot(): Promise<void> {
       centerView: previewData.centerView === 'flow' ? 'flow' : 'swimlane',
       projects: previewData.projects || null,
       dashboard,
-      botName: dashboard?.botName || null
+      entityKind: dashboard?.entityKind || 'bot',
+      botName: dashboard?.botName || null,
+      projectKey: dashboard?.projectKey || null
     }
     if (previewData.steps) {
       patch.stepsPayload = previewData.steps
@@ -657,10 +675,41 @@ async function boot(): Promise<void> {
     // continue loading
   }
 
-  // 6. projects.list
+  // 6. projects.list — Bot first, Project optional; restore last selection
   try {
     const projects = await rpc('projects.list')
-    setState({ projects, botName: pendingFocus?.botName || projects?.defaultBotName || null })
+    const botList = projects?.bots || []
+    const projectList = projects?.projects || []
+    const focusIsProject =
+      pendingFocus?.entityKind === 'project' || (Boolean(pendingFocus?.projectKey) && !pendingFocus?.botName)
+    let entityKind: EntityKind = focusIsProject ? 'project' : 'bot'
+    let botName: string | null = pendingFocus?.botName || null
+    let projectKey: string | null = pendingFocus?.projectKey || null
+    if (!botName && !projectKey) {
+      if (prefs.entityKind === 'project' && prefs.projectKey && projectList.some((p) => p.projectKey === prefs.projectKey)) {
+        entityKind = 'project'
+        projectKey = prefs.projectKey
+      } else if (prefs.botName && botList.some((b) => b.name === prefs.botName)) {
+        entityKind = 'bot'
+        botName = prefs.botName
+      } else if (projects?.defaultBotName && botList.some((b) => b.name === projects.defaultBotName)) {
+        entityKind = 'bot'
+        botName = projects.defaultBotName
+      } else if (projectList.length > 0) {
+        entityKind = 'project'
+        projectKey = projectList[0].projectKey || null
+      } else {
+        botName = projects?.defaultBotName || null
+      }
+    }
+    if (entityKind === 'project') {
+      if (!projectKey && projects?.defaultProjectKey) projectKey = projects.defaultProjectKey
+      botName = null
+    } else {
+      if (!botName && projects?.defaultBotName) botName = projects.defaultBotName
+      projectKey = null
+    }
+    setState({ projects, entityKind, botName, projectKey })
     if (pendingFocus?.mode) setState({ mode: pendingFocus.mode })
     if (pendingFocus?.runId) setState({ runId: pendingFocus.runId })
   } catch {
@@ -748,13 +797,18 @@ export const dashboardActions = {
     void loadDashboard(false)
   },
 
-  setBotName(botName: string) {
+  setEntity(entityKind: EntityKind, key: string) {
     const patch: Partial<DashboardState> = {
-      botName,
+      entityKind,
+      botName: entityKind === 'bot' ? key : null,
+      projectKey: entityKind === 'project' ? key : null,
       selectedSpecKey: null,
       selectedNodeId: null,
       selectedStepId: null,
-      stepPaneOpen: false
+      stepPaneOpen: false,
+      stepScope: 'current',
+      stepHistoryRunId: null,
+      stepsPayload: null
     }
     if (state.mode === 'timeline') {
       patch.timelineRunId = null
@@ -762,12 +816,21 @@ export const dashboardActions = {
       patch.specFilter = 'all'
     }
     setState(patch)
+    persistPrefs()
     void loadDashboard(false)
   },
 
+  setBotName(botName: string) {
+    dashboardActions.setEntity('bot', botName)
+  },
+
   setNarrowBotName(botName: string) {
-    setState({ botName, mode: 'spec' })
-    void loadDashboard(false)
+    dashboardActions.setEntity('bot', botName)
+  },
+
+  setNarrowEntity(entityKind: EntityKind, key: string) {
+    if (state.mode !== 'spec') setState({ mode: 'spec' })
+    dashboardActions.setEntity(entityKind, key)
   },
 
   setRunSelect(value: string) {
@@ -902,8 +965,8 @@ export const dashboardActions = {
     try {
       await rpc('sync.refresh', {
         scope: 'all',
+        ...getEntityParams(),
         mode: getDashboardMode(),
-        botName: state.botName || undefined,
         runId: getActiveRunId() || undefined
       })
       await loadDashboard(false)
