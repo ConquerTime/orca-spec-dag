@@ -998,3 +998,52 @@ test('comparison redacts cross-platform local paths and secrets while preserving
   assert.equal(payload.groups.A.samples[0].models[0], 'deepseek/provider-model-1')
   assert.ok(payload.report.markdown.includes('deepseek/provider-model-1'))
 })
+
+test('comparison redacts full Authorization credentials and URL embedded auth while preserving clean URLs and repo prefixes', () => {
+  const normalUrl = 'https://github.com/acme/alpha/issues/100'
+  const tasks: ComparisonTaskInput[] = [
+    task('run_x::auth1', {
+      title: 'Authorization: Bearer fake-bearer-token-1234567890 Authorization: Basic ZmFrZXVzZXI6ZmFrZXBhc3M=',
+      dispatches: [dispatch('auth1-d', { startSec: BASE, durationSec: 600, tokens: 1000, model: 'm', agent: 'a' })]
+    }),
+    task('run_x::auth2', {
+      title: 'Proxy-Authorization: Basic ZmFrZXByb3h5OnBhc3M= https://fuser:fpass@example.com/x',
+      dispatches: [dispatch('auth2-d', { startSec: BASE, durationSec: 600, tokens: 1000, model: 'm', agent: 'a' })]
+    }),
+    task('run_x::auth3', {
+      title: `${normalUrl} 工作区 repo1::/Users/alice/private/repo/app`,
+      dispatches: [dispatch('auth3-d', { startSec: BASE, durationSec: 600, tokens: 1000, model: 'm', agent: 'a' })]
+    })
+  ]
+  const payload = buildComparison({
+    groupA: {
+      label: normalUrl,
+      filter: emptyFilter({ models: ['m'] }) as never
+    },
+    groupB: {
+      label: '工作区 repo1::/work/alpha',
+      filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never
+    },
+    tasks,
+    nowSec: BASE + 5000,
+    projectLabel: '项目 https://fuser:fpass@example.com/x'
+  })
+  const serialized = JSON.stringify(payload)
+  for (const fragment of [
+    'fake-bearer-token-1234567890',
+    'ZmFrZXVzZXI6ZmFrZXBhc3M=',
+    'ZmFrZXByb3h5OnBhc3M=',
+    'fuser',
+    'fpass',
+    '/Users/alice/private/repo/app'
+  ]) {
+    assert.equal(serialized.includes(fragment), false, `不得泄露 ${fragment}`)
+  }
+  const titles = payload.groups.A.samples.map((s) => s.title)
+  assert.ok(titles.some((t) => t.includes('[REDACTED]')))
+  assert.ok(titles.some((t) => t.includes(normalUrl)))
+  assert.ok(titles.some((t) => t.includes('repo1::[LOCAL_PATH]')))
+  assert.ok(payload.ai.summary.includes(normalUrl))
+  assert.ok(payload.ai.summary.includes('https://[REDACTED]@example.com/x'))
+  assert.ok(payload.groups.B.label.includes('repo1::/work/alpha'))
+})

@@ -238,6 +238,103 @@ function seedReportEnv(): ReportEnv | null {
   return { root, orcaDir, claudeDir, indexDir, sentinel, cli: fakeCli, gh: fakeGh }
 }
 
+function seedGapReportEnv(): ReportEnv | null {
+  const sqlite = getSqlite()
+  if (!sqlite) return null
+  const root = mkdtempSync(join(tmpdir(), 'specdag-report-gap-'))
+  const orcaDir = join(root, 'orca')
+  const claudeDir = join(root, 'claude', 'p')
+  const indexDir = join(orcaDir, 'plugins-data')
+  mkdirSync(orcaDir, { recursive: true })
+  mkdirSync(claudeDir, { recursive: true })
+  mkdirSync(indexDir, { recursive: true })
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 25, h, m) / 1000
+  const iso = (sec: number) => new Date(sec * 1000).toISOString()
+
+  const oconn = new sqlite.DatabaseSync(join(orcaDir, 'orchestration.db'))
+  oconn.exec(`
+    CREATE TABLE runs (id TEXT PRIMARY KEY, objective TEXT NOT NULL, coordinator_orca_session_id TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE tasks (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, parent_id TEXT, task_title TEXT, display_name TEXT, spec TEXT NOT NULL, status TEXT NOT NULL, deps TEXT NOT NULL, result TEXT, created_at TEXT, completed_at TEXT);
+    CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT NOT NULL, assignee_orca_session_id TEXT, creator_orca_session_id TEXT, status TEXT, dispatched_at TEXT, completed_at TEXT, retry_of_dispatch_id TEXT, follow_up_of_dispatch_id TEXT, last_failure TEXT);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, agent_terminal_handle TEXT, last_error TEXT, updated_at TEXT);
+    CREATE TABLE worker_dock_facts (dispatch_id TEXT PRIMARY KEY, model TEXT);
+    CREATE TABLE worker_bound_terminals (terminal_handle TEXT PRIMARY KEY, dispatch_id TEXT NOT NULL, pane_key TEXT NOT NULL);
+  `)
+  oconn.prepare('INSERT INTO runs VALUES (?,?,?,?,?)').run(
+    'run_gap',
+    'Gap execution run',
+    null,
+    iso(at(9, 0)),
+    iso(at(9, 30))
+  )
+  oconn
+    .prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(
+      'task_gap',
+      'run_gap',
+      null,
+      'Gap task',
+      null,
+      'Spec #100',
+      'completed',
+      '[]',
+      'ok',
+      iso(at(9, 0)),
+      iso(at(9, 30))
+    )
+  const insDisp = oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+  insDisp.run('ctx_gap1', 'run_gap', 'task_gap', 'sid-gap1', null, 'completed', iso(at(9, 0)), iso(at(9, 10)), null, null, null)
+  insDisp.run('ctx_gap2', 'run_gap', 'task_gap', 'sid-gap2', null, 'completed', iso(at(9, 20)), iso(at(9, 30)), null, null, null)
+  const insWd = oconn.prepare('INSERT INTO worker_dispatches VALUES (?,?,?,?,?)')
+  const insDock = oconn.prepare('INSERT INTO worker_dock_facts VALUES (?,?)')
+  for (const [id, start] of [
+    ['ctx_gap1', at(9, 0)],
+    ['ctx_gap2', at(9, 20)]
+  ] as const) {
+    insWd.run(id, `repo1::/work/gap-${id}`, `term-${id}`, null, iso(start))
+    insDock.run(id, 'claude-m')
+  }
+  oconn.close()
+
+  const sconn = new sqlite.DatabaseSync(join(orcaDir, 'agent-session-domain.db'))
+  sconn.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)')
+  const insSession = sconn.prepare('INSERT INTO agent_session_records VALUES (?,?)')
+  for (const sid of ['sid-gap1', 'sid-gap2']) {
+    insSession.run(
+      sid,
+      JSON.stringify({
+        provider: 'claude',
+        options: { model: 'claude-m' },
+        providerHandleChain: [{ handle: { sessionId: `csid-${sid}` } }]
+      })
+    )
+  }
+  sconn.close()
+  const claudeRows = (prefix: string, atSec: number) =>
+    JSON.stringify({
+      type: 'assistant',
+      requestId: `req-${prefix}`,
+      timestamp: iso(atSec),
+      message: {
+        id: `msg-${prefix}`,
+        model: 'claude-m',
+        usage: { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 0 }
+      }
+    }) + '\n'
+  writeFileSync(join(claudeDir, 'csid-sid-gap1.jsonl'), claudeRows('gap1', at(9, 5)), 'utf8')
+  writeFileSync(join(claudeDir, 'csid-sid-gap2.jsonl'), claudeRows('gap2', at(9, 25)), 'utf8')
+
+  return {
+    root,
+    orcaDir,
+    claudeDir,
+    indexDir,
+    sentinel: join(root, 'unused-sentinel'),
+    cli: { runJson: async <T>(): Promise<T | null> => null },
+    gh: { graphql: async (): Promise<unknown> => ({}) }
+  }
+}
+
 async function mountReportWorker(env: ReportEnv) {
   const runtime: { current: WorkerRuntimeController | null } = { current: null }
   const host = mockHost({
@@ -418,6 +515,48 @@ test('worker snapshot.report and read-only CLI report return the same traceable 
     assert.equal(initErr.error.code, 'index_not_initialized')
     assert.ok(initErr.error.hint?.includes('初始化'))
     assert.deepEqual(mounted.worker.refusals, [])
+  } finally {
+    await mounted.worker.deactivate()
+    mounted.runtime.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+test('worker snapshot.report and read-only CLI report distinguish 30m execution duration from 20m active execution', async () => {
+  const env = seedGapReportEnv()
+  if (!env) return
+  const mounted = await mountReportWorker(env)
+  try {
+    const created = await mounted.worker.request('snapshot.create', {
+      kind: 'task',
+      runId: 'run_gap',
+      taskId: 'task_gap',
+      timezone: 'UTC'
+    } satisfies SnapshotCreateInput)
+    const input = { snapshotId: created.meta.snapshotId, revision: created.meta.versions.revision }
+    const reportResp = (await mounted.worker.request('snapshot.report', input)) as SnapshotReportResponse
+    const report = reportResp.data
+    const conclusion = report.sections.conclusion.items.map((i) => i.text).join('\n')
+    assert.ok(conclusion.includes('执行历时 30 分钟'), conclusion)
+    assert.ok(conclusion.includes('活跃执行 20 分钟'), conclusion)
+    assert.equal(conclusion.includes('执行历时 20 分钟'), false, conclusion)
+    const durationText = report.sections.duration.items.map((i) => i.text).join('\n')
+    assert.ok(durationText.includes('活跃执行 20 分钟'), durationText)
+    assert.ok(durationText.includes('派发间空窗 10 分钟'), durationText)
+    assert.ok(report.markdown.includes('执行历时 30 分钟'), report.markdown)
+    assert.ok(report.markdown.includes('活跃执行 20 分钟'), report.markdown)
+
+    const cliReport = await runCli([
+      'report',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      input.snapshotId,
+      '--revision',
+      String(input.revision)
+    ])
+    assert.equal(cliReport.code, 0, cliReport.stderr || cliReport.stdout)
+    assert.deepEqual(JSON.parse(cliReport.stdout), reportResp)
   } finally {
     await mounted.worker.deactivate()
     mounted.runtime.current?.dispose()

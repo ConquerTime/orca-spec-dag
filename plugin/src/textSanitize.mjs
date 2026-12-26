@@ -1,12 +1,14 @@
 // Shared text redaction for user-visible summaries, reports, snapshots and evidence snippets.
 // Secrets and local absolute paths are redacted across POSIX/Windows, home/tilde roots and
-// file:// URIs (including spaces/Chinese in path segments). Ordinary URLs, model IDs, workspace
-// IDs such as repo1::/work/alpha and CLI selectors stay intact.
+// file:// URIs (including spaces/Chinese in path segments). Ordinary URLs (without embedded
+// credentials), model IDs, functional workspace IDs such as repo1::/work/alpha and CLI
+// selectors stay intact; local paths embedded in free text after a repo:: prefix are redacted.
 
 const SECRET_PATTERN =
-  /(bearer\s+[a-z0-9._-]{10,}|sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{12,}|gho_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|cookie:\s*[^\n\r]+|(?:api[_-]?key|secret|access[_-]?token|password|authorization)\s*[:=]\s*[^\s,;]+)/gi
+  /\b(?:proxy-)?authorization\s*[:=]\s*(?:(?:bearer|basic|digest|negotiate|token)\s+)?[^\s,;]+|bearer\s+[a-z0-9._-]{10,}|sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{12,}|gho_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|cookie:\s*[^\n\r]+|(?:api[_-]?key|secret|access[_-]?token|password)\s*[:=]\s*[^\s,;]+/gi
 
 const URL_PATTERN = /\b(?!file:\/\/)[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'`<>]+/gi
+const URL_CREDENTIAL_PATTERN = /^([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^/?#\s@]+)@/
 
 const QUOTED_PATH_PATTERN = /(["'`])((?:file:\/\/|~\/|[A-Za-z]:[\\/]|\\\\|\/)[^"'`\n\r]*)\1/gi
 
@@ -17,7 +19,7 @@ const WINDOWS_PATH_PATTERN =
   /(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^/\\\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+(?:\s+[^/\\\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)*[\\/])*(?:[^/\\\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+(?:\s+[^/\\\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)*\.[A-Za-z0-9]{1,10}|[^/\\\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)/g
 
 const POSIX_ROOT_PATH_PATTERN =
-  /(?<![A-Za-z0-9._-])(?<!::)(?:~\/|\.{1,2}\/|\/(?:Users|home|tmp|var|private|opt|etc|root|mnt|Volumes|srv|work|usr|Library|Applications|System|dev|proc|sys|bin|sbin|boot|media|run)\/)(?:[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+(?:\s+[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)*\/)*(?:[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+(?:\s+[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)*\.[A-Za-z0-9]{1,10}|[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)/g
+  /(?<![A-Za-z0-9._-])(?:~\/|\.{1,2}\/|\/(?:Users|home|tmp|var|private|opt|etc|root|mnt|Volumes|srv|usr|Library|Applications|System|dev|proc|sys|bin|sbin|boot|media|run)\/)(?:[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+(?:\s+[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)*\/)*(?:[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+(?:\s+[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)*\.[A-Za-z0-9]{1,10}|[^/\s"'`<>|*?,;)\]，。；：、！？「」『』【】《》（）]+)/g
 
 const GENERIC_ASCII_PATH_PATTERN = /(?<![A-Za-z0-9._-])(?<!::)\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+/g
 
@@ -30,11 +32,12 @@ export function redactSensitiveText(raw) {
   let text = String(raw)
   text = text.replace(SECRET_PATTERN, '[REDACTED]')
 
-  // Mask ordinary URLs before path redaction so functional links stay readable.
+  // Mask ordinary URLs before path redaction so functional links stay readable; embedded
+  // userinfo credentials are stripped from the preserved URL value.
   const urls = []
   text = text.replace(URL_PATTERN, (url) => {
     const token = `\u0000${urls.length}\u0000`
-    urls.push(url)
+    urls.push(url.replace(URL_CREDENTIAL_PATTERN, '$1[REDACTED]@'))
     return token
   })
 

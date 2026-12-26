@@ -307,3 +307,131 @@ test('report critical path reuses the execution envelope including dispatch gaps
   assert.ok(partial.criticalPath.excludedTaskIds?.includes('run_r2::task_d'))
   assert.ok(partial.sections.causes.items.some((i) => i.confidence === 'unknown' && i.text.includes('局部')))
 })
+
+test('report redacts full Authorization values, URL embedded credentials and repo::/local path fragments', () => {
+  const normalUrl = 'https://github.com/acme/alpha/issues/100'
+  const report = buildReport((fx) => {
+    const [taskA, taskB, taskC, taskD] = fx.bundle.tasksByRun.get('run_r1')!.concat(fx.bundle.tasksByRun.get('run_r2')!)
+    taskA.title = 'Authorization: Bearer fake-bearer-token-1234567890 Authorization: Basic ZmFrZXVzZXI6ZmFrZXBhc3M='
+    taskB.title = 'Proxy-Authorization: Basic ZmFrZXByb3h5OnBhc3M='
+    taskC.title = `https://fuser:fpass@example.com/x ${normalUrl}`
+    taskD.title = '工作区 repo1::/Users/alice/private/repo/app'
+  })
+  const serialized = JSON.stringify(report)
+  for (const fragment of [
+    'fake-bearer-token-1234567890',
+    'ZmFrZXVzZXI6ZmFrZXBhc3M=',
+    'ZmFrZXByb3h5OnBhc3M=',
+    'fuser',
+    'fpass',
+    '/Users/alice/private/repo/app'
+  ]) {
+    assert.equal(serialized.includes(fragment), false, `不得泄露 ${fragment}`)
+  }
+  assert.ok(serialized.includes(normalUrl))
+  assert.ok(serialized.includes('repo1::[LOCAL_PATH]'))
+  assert.ok(serialized.includes('https://[REDACTED]@example.com/x'))
+})
+
+test('report conclusion reports named execution duration and active execution separately for disjoint dispatch segments', () => {
+  const built = (() => {
+    const fx = sampleFixture()
+    return buildSnapshotData({
+      scope: { kind: 'requirement', specKey: 'acme/alpha#100', timezone: 'UTC' },
+      dashboard: fx.dashboard,
+      bundle: fx.bundle,
+      tokenResult: fx.tokenResult,
+      ghGraph: null,
+      settings: DEFAULT_SETTINGS,
+      nowSec: fx.nowSec
+    })
+  })()
+  const summary = {
+    ...built.summary,
+    durations: {
+      ...built.summary.durations,
+      durations: {
+        ...built.summary.durations.durations,
+        execution: {
+          ...built.summary.durations.durations.execution,
+          durationSec: 30 * 60,
+          state: 'complete' as const
+        }
+      }
+    },
+    execution: {
+      ...built.summary.execution,
+      totalSec: 30 * 60,
+      activeSec: 20 * 60,
+      waitSec: 10 * 60,
+      dispatchSumSec: 20 * 60,
+      dispatchPeak: 1
+    }
+  }
+  const report = buildAnalysisReport({
+    meta: makeMeta(built),
+    summary,
+    tasks: built.tasks,
+    turns: built.turns,
+    trace: { access: 'unverified', events: [], gaps: [] }
+  }) as unknown as Report
+  const conclusion = report.sections.conclusion.items.map((i) => i.text).join('\n')
+  assert.ok(conclusion.includes('执行历时 30 分钟'), conclusion)
+  assert.ok(conclusion.includes('活跃执行 20 分钟'), conclusion)
+  assert.equal(conclusion.includes('执行历时 20 分钟'), false)
+  const durationText = report.sections.duration.items.map((i) => i.text).join('\n')
+  assert.ok(durationText.includes('活跃执行 20 分钟'))
+  assert.ok(durationText.includes('派发间空窗 10 分钟'))
+})
+
+test('report does not present missing or zero execution boundaries as a known zero duration', () => {
+  const built = (() => {
+    const fx = sampleFixture()
+    return buildSnapshotData({
+      scope: { kind: 'requirement', specKey: 'acme/alpha#100', timezone: 'UTC' },
+      dashboard: fx.dashboard,
+      bundle: fx.bundle,
+      tokenResult: fx.tokenResult,
+      ghGraph: null,
+      settings: DEFAULT_SETTINGS,
+      nowSec: fx.nowSec
+    })
+  })()
+  const summary = {
+    ...built.summary,
+    durations: {
+      ...built.summary.durations,
+      durations: {
+        ...built.summary.durations.durations,
+        execution: {
+          ...built.summary.durations.durations.execution,
+          durationSec: null,
+          state: 'missing' as const,
+          reason: '终态派发缺少结束时间'
+        }
+      }
+    },
+    execution: {
+      ...built.summary.execution,
+      totalSec: null,
+      activeSec: 0,
+      waitSec: null,
+      dispatchSumSec: null,
+      dispatchPeak: 0
+    }
+  }
+  const report = buildAnalysisReport({
+    meta: makeMeta(built),
+    summary,
+    tasks: built.tasks,
+    turns: built.turns,
+    trace: { access: 'unverified', events: [], gaps: [] }
+  }) as unknown as Report
+  const conclusion = report.sections.conclusion.items.map((i) => i.text).join('\n')
+  assert.equal(conclusion.includes('执行历时 0 分钟'), false, conclusion)
+  assert.equal(conclusion.includes('活跃执行 0 分钟'), false, conclusion)
+  assert.ok(report.sections.conclusion.items.some((i) => i.confidence === 'unknown' && i.text.includes('执行历时')))
+  const durationText = report.sections.duration.items.map((i) => i.text).join('\n')
+  assert.equal(durationText.includes('活跃执行 0 分钟'), false, durationText)
+  assert.ok(durationText.includes('执行历时 缺失'))
+})

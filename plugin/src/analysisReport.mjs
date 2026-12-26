@@ -383,7 +383,28 @@ export function buildAnalysisReport(input) {
   const coordinator = summary.coordinator ?? null
   const delivery = durations.delivery ?? null
   const deliveryKnown = Boolean(delivery && delivery.durationSec !== null && delivery.state !== 'missing' && delivery.state !== 'anomalous')
-  const executionKnown = execution.activeSec !== null && execution.activeSec !== undefined
+  const executionNamed = durations.execution ?? null
+  const executionDurationSec =
+    executionNamed !== null
+      ? executionNamed.durationSec !== null &&
+        executionNamed.durationSec !== undefined &&
+        executionNamed.state !== 'missing' &&
+        executionNamed.state !== 'anomalous'
+        ? executionNamed.durationSec
+        : null
+      : typeof execution.totalSec === 'number' && execution.totalSec !== null
+        ? execution.totalSec
+        : null
+  const executionKnown = executionDurationSec !== null
+  const activeKnown = executionKnown && typeof execution.activeSec === 'number' && execution.activeSec !== null
+  const executionSuffix =
+    executionNamed?.state === 'ongoing'
+      ? '（进行中，按截止时刻）'
+      : executionNamed?.state === 'partial'
+        ? '（部分覆盖）'
+        : ''
+  const executionText = `${formatDuration(executionDurationSec)}${executionSuffix}`
+  const activeExecutionText = activeKnown ? `，活跃执行 ${formatDuration(execution.activeSec)}` : ''
   const workerKnown = workerStatus !== 'unknown' && typeof tokens.workerTotal === 'number'
   const workerTotal = typeof tokens.workerTotal === 'number' ? tokens.workerTotal : 0
   const coordinatorTotal = typeof tokens.coordinatorTotal === 'number' ? tokens.coordinatorTotal : 0
@@ -394,14 +415,14 @@ export function buildAnalysisReport(input) {
     addItem(
       'conclusion',
       'verified',
-      `${scopeLabel}：交付历时 ${formatDuration(delivery.durationSec)}，执行历时 ${formatDuration(execution.activeSec)}（活跃执行口径）。`,
+      `${scopeLabel}：交付历时 ${formatDuration(delivery.durationSec)}，执行历时 ${executionText}${activeExecutionText}。`,
       ['duration:delivery', 'duration:execution']
     )
   } else if (executionKnown) {
     addItem(
       'conclusion',
       'verified',
-      `${scopeLabel}：执行历时 ${formatDuration(execution.activeSec)}（活跃执行口径）；交付历时缺少可靠起止边界。`,
+      `${scopeLabel}：执行历时 ${executionText}${activeExecutionText}；交付历时缺少可靠起止边界。`,
       ['duration:execution']
     )
     addItem(
@@ -409,6 +430,19 @@ export function buildAnalysisReport(input) {
       'unknown',
       `数据不足：交付历时缺失（${sanitizeReportText(delivery?.reason ?? '缺少提出或验收边界', 160)}），不能用执行历时替代交付历时。`,
       ['duration:delivery']
+    )
+  } else if (deliveryKnown) {
+    addItem(
+      'conclusion',
+      'verified',
+      `${scopeLabel}：交付历时 ${formatDuration(delivery.durationSec)}。`,
+      ['duration:delivery']
+    )
+    addItem(
+      'conclusion',
+      'unknown',
+      `数据不足：执行历时缺失（${sanitizeReportText(executionNamed?.reason ?? '缺少执行起止边界', 160)}），不能按 0 分钟冒充已知。`,
+      ['duration:execution']
     )
   } else {
     addItem('conclusion', 'unknown', '数据不足：缺少可核对的执行与交付历时边界。', ['duration:execution'])
@@ -492,7 +526,7 @@ export function buildAnalysisReport(input) {
       addItem('duration', 'unknown', `数据不足：${title} 缺失（${sanitizeReportText(d.reason ?? d.state ?? '缺少起止边界', 160)}）。`, [`duration:${key}`])
     }
   }
-  if (executionKnown) {
+  if (activeKnown) {
     addItem(
       'duration',
       'verified',
