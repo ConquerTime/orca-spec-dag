@@ -286,3 +286,210 @@ test('real worker module mounts and deactivates cleanly with zero refusals', asy
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker timeline clips cross-run Worker tokens by window and keeps shared-session attribution stable across runs', async () => {
+  const sqlite = getSqlite()
+  if (!sqlite) return
+  const root = mkdtempSync(join(tmpdir(), 'specdag-tokens-'))
+  const orcaDir = join(root, 'orca')
+  const claudeDir = join(root, 'claude', 'p')
+  mkdirSync(orcaDir, { recursive: true })
+  mkdirSync(claudeDir, { recursive: true })
+  const runtimeHolder: { current: ReturnType<typeof createWorkerRuntime> | null } = { current: null }
+  try {
+    const now = Math.floor(Date.now() / 1000)
+    const iso = (sec: number) => new Date(sec * 1000).toISOString()
+    const oconn = new sqlite.DatabaseSync(join(orcaDir, 'orchestration.db'))
+    oconn.exec(`
+      CREATE TABLE runs (id TEXT PRIMARY KEY, objective TEXT NOT NULL, coordinator_orca_session_id TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, parent_id TEXT, task_title TEXT, display_name TEXT, spec TEXT NOT NULL, status TEXT NOT NULL, deps TEXT NOT NULL, result TEXT, created_at TEXT, completed_at TEXT);
+      CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT NOT NULL, assignee_orca_session_id TEXT, creator_orca_session_id TEXT, status TEXT, dispatched_at TEXT, completed_at TEXT, retry_of_dispatch_id TEXT, follow_up_of_dispatch_id TEXT, last_failure TEXT);
+      CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, agent_terminal_handle TEXT, last_error TEXT, updated_at TEXT);
+      CREATE TABLE worker_dock_facts (dispatch_id TEXT PRIMARY KEY, model TEXT);
+      CREATE TABLE worker_bound_terminals (terminal_handle TEXT PRIMARY KEY, dispatch_id TEXT NOT NULL, pane_key TEXT NOT NULL);
+    `)
+    const insRun = oconn.prepare('INSERT INTO runs VALUES (?,?,?,?,?)')
+    insRun.run('run_1', 'Alpha delivery run 1', 'sess-spec-1', iso(now - 9000), iso(now - 100))
+    insRun.run('run_2', 'Alpha delivery run 2', null, iso(now - 8000), iso(now - 100))
+    const insTask = oconn.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    const taskDefs: Array<[string, string, string]> = [
+      ['task_1', 'run_1', '#101@dev Build API'],
+      ['task_2', 'run_2', '#101@fix Repair API'],
+      ['task_o1', 'run_1', '#101@dev Overlap one'],
+      ['task_o2', 'run_2', '#101@dev Overlap two']
+    ]
+    for (const [id, runId, title] of taskDefs) {
+      insTask.run(id, runId, null, title, null, 'Spec #100', 'completed', '[]', 'ok', iso(now - 9000), iso(now - 50))
+    }
+    const insDisp = oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    // Shared session spans run_1 and run_2 with disjoint windows.
+    insDisp.run('ctx_d1', 'run_1', 'task_1', 'sid-shared', null, 'completed', iso(now - 6000), iso(now - 3000), null, null, null)
+    insDisp.run('ctx_d2', 'run_2', 'task_2', 'sid-shared', null, 'completed', iso(now - 3000), iso(now - 200), null, null, null)
+    // Overlapping windows across runs for a second shared session.
+    insDisp.run('ctx_o1', 'run_1', 'task_o1', 'sid-overlap', null, 'completed', iso(now - 9000), iso(now - 6500), null, null, null)
+    insDisp.run('ctx_o2', 'run_2', 'task_o2', 'sid-overlap', null, 'completed', iso(now - 8000), iso(now - 6000), null, null, null)
+    oconn.close()
+
+    const sconn = new sqlite.DatabaseSync(join(orcaDir, 'agent-session-domain.db'))
+    sconn.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)')
+    sconn.prepare('INSERT INTO agent_session_records VALUES (?,?)').run(
+      'sid-shared',
+      JSON.stringify({ provider: 'claude', options: { model: 'claude-m' }, providerHandleChain: [{ handle: { sessionId: 'csid-shared' } }] })
+    )
+    sconn.prepare('INSERT INTO agent_session_records VALUES (?,?)').run(
+      'sid-overlap',
+      JSON.stringify({ provider: 'claude', options: { model: 'claude-m' }, providerHandleChain: [{ handle: { sessionId: 'csid-overlap' } }] })
+    )
+    sconn.close()
+
+    const claudeRow = (id: string, reqId: string, t: number | null, input: number) =>
+      JSON.stringify({
+        type: 'assistant',
+        requestId: reqId,
+        ...(t !== null ? { timestamp: iso(t) } : {}),
+        message: { id, model: 'claude-m', usage: { input_tokens: input, output_tokens: 0, cache_read_input_tokens: 0 } }
+      })
+    writeFileSync(
+      join(claudeDir, 'csid-shared.jsonl'),
+      [
+        claudeRow('s1', 'sr1', now - 5400, 9000),
+        claudeRow('s2', 'sr2', now - 600, 1000)
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    writeFileSync(
+      join(claudeDir, 'csid-overlap.jsonl'),
+      [
+        claudeRow('o1', 'or1', now - 8800, 300),
+        claudeRow('o2', 'or2', now - 7000, 400),
+        claudeRow('o3', 'or3', now - 3000, 500),
+        claudeRow('o4', 'or4', null, 600)
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const fakeCli = {
+      async runJson<T>(args: string[]): Promise<T | null> {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return { bots: [{ id: 'b1', name: 'alpha-bot', specialty: 'Maintains acme/alpha' }] } as T
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return {
+            items: [
+              {
+                number: 1,
+                title: 'Alpha delivery（母票 #100）',
+                status: 'in_progress',
+                chat: { id: 'sess-spec-1', kind: 'chat' },
+                links: [
+                  { kind: 'url', ref: 'https://github.com/acme/alpha/issues/100' },
+                  { kind: 'dispatch', ref: 'ctx_d2' },
+                  { kind: 'dispatch', ref: 'ctx_o2' }
+                ]
+              }
+            ]
+          } as T
+        }
+        return null
+      }
+    }
+    const fakeGh = {
+      async graphql(): Promise<unknown> {
+        return {
+          repository: {
+            i_100: {
+              number: 100,
+              title: '[Epic] Alpha delivery',
+              state: 'OPEN',
+              url: 'https://github.com/acme/alpha/issues/100',
+              updatedAt: iso(now - 60),
+              subIssues: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    number: 101,
+                    title: 'Build API',
+                    state: 'OPEN',
+                    url: 'https://github.com/acme/alpha/issues/101',
+                    labels: { nodes: [] },
+                    blockedBy: { nodes: [] },
+                    closedByPullRequestsReferences: { nodes: [] }
+                  }
+                ]
+              }
+            },
+            pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+          }
+        }
+      }
+    }
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write', 'agent:read'],
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'agents.list': { agents: [] }
+      }
+    })
+    const customModule = {
+      default(orca: OrcaWorkerApi) {
+        runtimeHolder.current = createWorkerRuntime(orca, {
+          orcaAppDir: orcaDir,
+          cli: fakeCli,
+          gh: fakeGh,
+          tailerEnv: {
+            orcaAppDir: orcaDir,
+            claudeRoot: join(root, 'claude'),
+            codexBase: join(root, 'codex'),
+            agyCliRoot: join(root, 'agy'),
+            ompBase: join(root, 'omp')
+          },
+          gitRunner: async () => 'abc1234',
+          watchDebounceMs: 40,
+          idleTeardownMs: 40
+        })
+      },
+      deactivate() {
+        runtimeHolder.current?.dispose()
+      }
+    }
+    const worker = await mountWorker(customModule, { host })
+    const dispatchesOf = (tl: { tasks: Record<string, { dispatches: Array<{ id: string; tokensTotal: number }> }> }) =>
+      Object.values(tl.tasks).flatMap((t) => t.dispatches)
+    const findDisp = (tl: { tasks: Record<string, { dispatches: Array<{ id: string; tokensTotal: number }> }> }, id: string) =>
+      dispatchesOf(tl).find((d) => d.id === id)
+
+    const all = await worker.request('timeline.load', { botName: 'alpha-bot', range: 'all' })
+    assert.equal(findDisp(all, 'ctx_d1')?.tokensTotal, 9000)
+    assert.equal(findDisp(all, 'ctx_d2')?.tokensTotal, 1000)
+    assert.equal(findDisp(all, 'ctx_o1')?.tokensTotal, 300)
+    assert.equal(findDisp(all, 'ctx_o2')?.tokensTotal, 0)
+    assert.equal(all.tokens?.bucket.total, 10300)
+    assert.equal(all.tokens?.pending.total, 1500)
+    assert.equal(all.tokens?.pendingEvents, 3)
+
+    const hour = await worker.request('timeline.load', { botName: 'alpha-bot', range: '1h' })
+    assert.equal(hour.range, '1h')
+    assert.equal(hour.tokens?.bucket.total, 1000)
+    assert.ok(hour.tokens?.windowStart !== null && Math.abs((hour.tokens?.windowStart as number) - (now - 3600)) < 10)
+    assert.equal(findDisp(hour, 'ctx_d2')?.tokensTotal, 1000)
+    assert.equal(findDisp(hour, 'ctx_d1')?.tokensTotal, 0)
+
+    // Selecting a single Run must not make the shared session exclusive to that Run's dispatch.
+    const run1 = await worker.request('timeline.load', { runId: 'run_1', range: 'all' })
+    assert.equal(findDisp(run1, 'ctx_d1')?.tokensTotal, 9000)
+    assert.equal(findDisp(run1, 'ctx_o1')?.tokensTotal, 300)
+    assert.equal(run1.tokens?.bucket.total, 9300)
+    assert.equal(run1.tokens?.pending.total, 1500)
+
+    const run2 = await worker.request('timeline.load', { runId: 'run_2', range: 'all' })
+    assert.equal(findDisp(run2, 'ctx_d2')?.tokensTotal, 1000)
+    assert.equal(findDisp(run2, 'ctx_o2')?.tokensTotal, 0)
+    assert.equal(run2.tokens?.bucket.total, 1000)
+    assert.equal(run2.tokens?.pending.total, 1500)
+
+    await worker.deactivate()
+  } finally {
+    runtimeHolder.current?.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

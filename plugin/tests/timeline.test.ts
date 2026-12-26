@@ -14,7 +14,14 @@ import {
   type TimedDispatchInput
 } from '../src/timeStats.ts'
 import { DEFAULT_SETTINGS, type SyncFreshness } from '../src/protocol.ts'
-import { emptyTokenBucket, type TokenCollectionResult } from '../src/tokenTailer.ts'
+import {
+  emptyTokenBucket,
+  sumTokenEvents,
+  type PendingTokenEvent,
+  type TokenCollectionResult,
+  type TokenEvent
+} from '../src/tokenTailer.ts'
+import { computeTimelineTokenUsage } from '../src/tokenUsage.ts'
 
 const DAY = 86400
 // Use real epoch time so projection's Date.now()-based all-time metrics stay coherent;
@@ -501,4 +508,199 @@ test('projectTimeline supports single-Run scope via Run dashboard', () => {
   // Completed task nodes: t_cur (1200s), t_102 (1800s), t_slot (300s) => mean 1100s.
   assert.equal(tl.summary.completedCount, 3)
   assert.equal(tl.summary.avgCycleSec, 1100)
+})
+
+function tokenEvent(
+  key: string,
+  t: number | null,
+  input: number,
+  output = 0,
+  cacheRead = 0,
+  cacheWrite = 0
+): TokenEvent {
+  return { key, t, model: 'm1', input, output, cacheRead, cacheWrite }
+}
+
+function dispatchTokenMetric(
+  dispatchId: string,
+  sessionId: string,
+  events: TokenEvent[],
+  extra?: { provenance?: 'exact_exclusive' | 'exact_window_split'; detail?: 'events' | 'summary_only' | 'missing' }
+) {
+  return {
+    dispatchId,
+    sessionId,
+    provider: 'claude',
+    model: 'm1',
+    provenance: extra?.provenance ?? 'exact_exclusive',
+    usage: sumTokenEvents(events),
+    events,
+    detail: extra?.detail ?? 'events',
+    durationSec: 1200
+  }
+}
+
+test('projectTimeline clips deduped token usage to the window with breakdown and boundary exclusion', () => {
+  const fx = makeTimelineFixture()
+  const curEvents: TokenEvent[] = [
+    tokenEvent('c1', NOW - 90 * 60, 9000),
+    tokenEvent('c3', NOW - 10 * 60, 110, 90, 800),
+    tokenEvent('c4', null, 777)
+  ]
+  const byDispatch = new Map([['d_cur', dispatchTokenMetric('d_cur', 's-d_cur', curEvents)]])
+  const tokenResult: TokenCollectionResult = { ...fx.tokenResult, byDispatch }
+
+  const boundary = NOW - 3600
+  const hour = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: '1h',
+    nowSec: NOW
+  })
+  // [NOW-3600, NOW): only the recent 1,000-token event; 90-minute-old usage stays in the earlier window.
+  assert.equal(hour.tokens?.bucket.total, 1000)
+  assert.equal(hour.tokens?.bucket.input, 110)
+  assert.equal(hour.tokens?.bucket.output, 90)
+  assert.equal(hour.tokens?.bucket.cacheRead, 800)
+  assert.equal(hour.tokens?.bucket.cacheWrite, 0)
+  assert.equal(hour.tokens?.bucket.cacheHitRate, 87.9)
+  assert.equal(hour.tokens?.windowStart, boundary)
+  assert.equal(hour.tokens?.windowEnd, NOW)
+  assert.equal(hour.tokens?.untimed.input, 777)
+  assert.equal(hour.tokens?.untimedEvents, 1)
+
+  const dCur = hour.tasks['run_cur::t_cur'].dispatches[0]
+  assert.equal(dCur.tokensTotal, 1000)
+  assert.equal(hour.tasks['run_cur::t_cur'].tokens?.bucket.total, 1000)
+  const n101 = hour.lanes[0].nodes.find((n) => n.id === 'gh-101')!
+  assert.equal(n101.tokens?.bucket.total, 1000)
+
+  const week = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: '7d',
+    nowSec: NOW
+  })
+  assert.equal(week.tokens?.bucket.total, 10000)
+  assert.equal(week.tokens?.untimed.input, 777)
+  assert.equal(week.tokens?.status, 'partial')
+  assert.equal(week.tokens?.coverage.dispatchWithEvents, 1)
+  assert.equal(week.tokens?.coverage.dispatchMissing, 4)
+  assert.ok(week.tokens?.coverage.notes.some((n) => n.includes('Claude')))
+  assert.ok(week.tokens?.coverage.notes.some((n) => n.includes('缺少时间戳')))
+
+  const all = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    nowSec: NOW
+  })
+  assert.equal(all.tokens?.bucket.total, 10777)
+  assert.equal(all.tokens?.untimed.input, 777)
+})
+
+test('timeline token usage dedupes repeated references and keeps overlap/unmatched usage pending', () => {
+  const fx = makeTimelineFixture()
+  // d_102a [NOW-3600, NOW-1800) and d_slot [NOW-3000, NOW-2700) share one session.
+  const sharedEvents: TokenEvent[] = [
+    tokenEvent('x1', NOW - 3500, 300),
+    tokenEvent('x2', NOW - 2900, 400),
+    tokenEvent('x3', NOW - 1000, 500)
+  ]
+  const byDispatch = new Map([
+    ['d_102a', dispatchTokenMetric('d_102a', 's-shared', sharedEvents.slice(0, 1), { provenance: 'exact_window_split' })],
+    ['d_slot', dispatchTokenMetric('d_slot', 's-shared', [], { provenance: 'exact_window_split' })]
+  ])
+  const pending: PendingTokenEvent[] = [
+    { ...sharedEvents[1], sessionId: 's-shared', provider: 'claude', reason: 'overlapping_dispatches' },
+    { ...sharedEvents[2], sessionId: 's-shared', provider: 'claude', reason: 'no_matching_dispatch' }
+  ]
+  const tokenResult: TokenCollectionResult = { ...fx.tokenResult, byDispatch, pending }
+
+  const tl = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    nowSec: NOW
+  })
+  assert.equal(tl.tokens?.bucket.input, 300)
+  assert.equal(tl.tokens?.pending.input, 900)
+  assert.equal(tl.tokens?.pendingEvents, 2)
+  const overlap = tl.tokens?.pendingReasons.find((r) => r.reason === 'overlapping_dispatches')
+  assert.equal(overlap?.events, 1)
+  assert.equal(overlap?.tokens, 400)
+  const noMatch = tl.tokens?.pendingReasons.find((r) => r.reason === 'no_matching_dispatch')
+  assert.equal(noMatch?.tokens, 500)
+  assert.equal(tl.tokens?.status, 'partial')
+
+  const n102 = tl.lanes[0].nodes.find((n) => n.id === 'gh-102')!
+  assert.equal(n102.tokens?.bucket.input, 300)
+  assert.equal(n102.tokens?.pending.input, 900)
+  const d102a = tl.tasks['run_cur::t_102'].dispatches[0]
+  assert.equal(d102a.tokensTotal, 300)
+
+  // Repeated dispatch references at node/lane/summary level count once.
+  const dup = computeTimelineTokenUsage(tokenResult, {
+    dispatchIds: ['d_102a', 'd_102a', 'd_slot', 'd_slot'],
+    windowStart: null,
+    windowEnd: null
+  })
+  assert.equal(dup.bucket.input, 300)
+  assert.equal(dup.pending.input, 900)
+})
+
+test('timeline marks summary-only metrics unknown for a bounded window but keeps full-bill summary', () => {
+  const fx = makeTimelineFixture()
+  const week = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: '7d',
+    nowSec: NOW
+  })
+  assert.equal(week.tokens?.coverage.dispatchSummaryOnly, 1)
+  assert.equal(week.tokens?.bucket.total, 0)
+  assert.equal(week.tokens?.status, 'unknown')
+  assert.ok(week.tokens?.coverage.notes.some((n) => n.includes('摘要不足')))
+
+  const all = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    nowSec: NOW
+  })
+  assert.equal(all.tokens?.bucket.total, 500)
+  assert.equal(all.tokens?.status, 'partial')
+})
+
+test('window clipping is left-closed right-open so boundary events enter exactly one window', () => {
+  const fx = makeTimelineFixture()
+  const events = [tokenEvent('b1', 100, 50), tokenEvent('b2', 200, 60)]
+  const tokenResult: TokenCollectionResult = {
+    ...fx.tokenResult,
+    byDispatch: new Map([['d_cur', dispatchTokenMetric('d_cur', 's-d_cur', events)]])
+  }
+  const at = (start: number | null, end: number | null) =>
+    computeTimelineTokenUsage(tokenResult, { dispatchIds: ['d_cur'], windowStart: start, windowEnd: end })
+  assert.equal(at(0, 100).bucket.total, 0)
+  assert.equal(at(100, 200).bucket.total, 50)
+  assert.equal(at(200, 300).bucket.total, 60)
+  assert.equal(at(100, 300).bucket.total, 110)
 })

@@ -16,8 +16,11 @@ import {
 import {
   dispatchTip,
   fmtDurLong,
+  fmtTok,
   timeMetricsTip,
-  timelineRangeLabel
+  timelineRangeLabel,
+  tokenBreakdownText,
+  tokenUsageTip
 } from '../../lib/format'
 import {
   TL_BASE_W,
@@ -35,6 +38,7 @@ import {
 import { Icon, statusIcon } from '../icons/Icon'
 
 const RANGES: Array<[TimelineRange, string]> = [
+  ['1h', '1小时'],
   ['7d', '7天'],
   ['30d', '30天'],
   ['all', '全部']
@@ -329,7 +333,7 @@ export default function TimelineView() {
       visibleNodes,
       laneUnion,
       laneWait,
-      laneTip: timeMetricsTip(lane.title, lane.metrics),
+      laneTip: `${timeMetricsTip(lane.title, lane.metrics)}${lane.tokens ? `\n${tokenUsageTip(lane.tokens)}` : ''}`,
       collapsed
     })
   }
@@ -372,6 +376,29 @@ export default function TimelineView() {
           </div>
         </div>
       </div>
+      {validPay.tokens ? (
+        <div className="tl-metric" title={tokenUsageTip(validPay.tokens)}>
+          <Icon name="target" size={13} />
+          <div>
+            <div className="k">
+              窗口 Token · 覆盖 {validPay.tokens.coverage.dispatchWithEvents}/
+              {validPay.tokens.coverage.dispatchTotal}
+              {validPay.tokens.coverage.dispatchSummaryOnly
+                ? ` · 摘要不足 ${validPay.tokens.coverage.dispatchSummaryOnly}`
+                : ''}
+            </div>
+            <div className="v">
+              {validPay.tokens.status === 'unknown' && validPay.tokens.coverage.dispatchTotal > 0
+                ? '未知'
+                : fmtTok(validPay.tokens.bucket.total)}
+              {validPay.tokens.pending.total > 0 ? (
+                <span className="tl-tok-pending"> · 待定 {fmtTok(validPay.tokens.pending.total)}</span>
+              ) : null}
+            </div>
+            <div className="tl-tok-split">{tokenBreakdownText(validPay.tokens.bucket)}</div>
+          </div>
+        </div>
+      ) : null}
       <div className="tl-metric tl-metric-meta" title="所选范围内 Dispatch / 子任务 / 进行中数量">
         <div>
           <div className="k">范围口径 · {timelineRangeLabel(validPay.range)}</div>
@@ -506,7 +533,9 @@ export default function TimelineView() {
                       state.selectedKind === 'node' &&
                       state.selectedSpecKey === lane.specKey &&
                       state.selectedNodeId === n.id
-                    const nodeTip = timeMetricsTip(`${n.label} ${n.title}`, n.metrics)
+                    const nodeTip = `${timeMetricsTip(`${n.label} ${n.title}`, n.metrics)}${
+                      n.tokens ? `\n${tokenUsageTip(n.tokens)}` : ''
+                    }`
                     const nodeTasks = timelineTasksForNode(n, validPay)
                     const dispatchItems = nodeClippedDispatchList(n, validPay)
                     const mergedNode = mergeClientSpans(
@@ -552,6 +581,9 @@ export default function TimelineView() {
                                 : n.metrics.activeSec
                                   ? fmtDurLong(n.metrics.activeSec)
                                   : '无执行'}
+                              {n.tokens && n.tokens.coverage.dispatchTotal > 0
+                                ? ` · ${n.tokens.status === 'unknown' ? 'Token未知' : fmtTok(n.tokens.bucket.total)}`
+                                : ''}
                             </span>
                           </div>
                           <div className="tl-track" style={{ width: trackW }}>
@@ -598,7 +630,9 @@ export default function TimelineView() {
                             const tMerged = mergeClientSpans(tItems.map((it) => ({ s: it.sp.s, e: it.sp.e })))
                             const tWait = gapsFromMerged(tMerged)
                             const tMetrics = clientMetricsFromDispatches(t.dispatches, validPay, t.isRework)
-                            const tTip = timeMetricsTip(t.title, tMetrics)
+                            const tTip = `${timeMetricsTip(t.title, tMetrics)}${
+                              t.tokens ? `\n${tokenUsageTip(t.tokens)}` : ''
+                            }`
                             return (
                               <div key={`task-${tkey}`}>
                                 <div
@@ -633,6 +667,9 @@ export default function TimelineView() {
                                     </span>
                                     <span className="tl-row-metrics">
                                       {tMetrics.unknown ? '未知' : fmtDurLong(tMetrics.activeSec)}
+                                      {t.tokens && t.tokens.coverage.dispatchTotal > 0
+                                        ? ` · ${t.tokens.status === 'unknown' ? 'Token未知' : fmtTok(t.tokens.bucket.total)}`
+                                        : ''}
                                     </span>
                                   </div>
                                   <div className="tl-track" style={{ width: trackW }}>
@@ -691,6 +728,9 @@ export default function TimelineView() {
                                           </span>
                                           <span className="tl-row-metrics">
                                             {fmtDurLong(dur)}
+                                            {d.tokens && d.tokens.coverage.dispatchTotal > 0
+                                              ? ` · ${d.tokens.status === 'unknown' ? 'Token未知' : fmtTok(d.tokens.bucket.total)}`
+                                              : ''}
                                             {d.turns ? ` · ${d.turns}r` : ''}
                                           </span>
                                         </div>
