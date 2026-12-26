@@ -125,6 +125,16 @@ CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重�
 - **实测记录（不计模型生成时间，离线面板预览模拟项目）**：模拟项目含 2 个需求（`#100 Spec Alpha`、`#200 Beta`）、3 个 Run、2 条异常（P0 失败与 P1 待人工）。从页面导航到异常操作可点击约 **315 ms**；点击异常「专项分析」（第 1 次点击）→「确认并发起分析」（第 2 次点击）即可提交请求，从导航开始到回执「已接收发送请求」约 **740 ms**（从首次点击起约 **425 ms**），共 **2 次点击**。搜索输入无匹配词后需求列表显示 `0/2`，项目分析确认卡仍列出全部 2 个需求与 3 个 Run 及 `【纳入对象】` 摘要行。实测为预览模式自动化点击，不等于真实模型响应时间。
 - **未实测项**：受控真实 Orca 宿主中项目范围固定快照与分析对话的完整往返、真实模型生成报告与追问、原生 Chat 回看；本票以统计边界单测、模拟 Orca 宿主 Worker 公共请求响应（`overview.load` / `analysis.prepare` / `snapshot.query` / `analysis.chat.start`）与面板离线预览验证。
 
+### 回看复盘结论与跨需求改进建议（`#23`）
+
+- **按需读取指定回复**：新增 Worker 请求 `analysis.chat.read`（输入 `{ analysisId, limit? }`）。只有宿主提供本插件有效的面板/编辑器调用上下文（`PanelRequestContext.panel`）才读取；否则以 `caller_not_attested` 拒绝且不调用 CLI。获准后只调用只读 `orca agent read <orca_session_id:...> --limit <n> --json --environment local`，核对 `kind=chat`、会话 ID 与关联记录一致、最新回合非 `working` 且存在完整问答轮次，才返回 `status: "available"` 的脱敏摘要（结论、证据、事实标签与 `analysisId#turn-N` 引用）。回复正文按 `sanitizeReportText` 脱敏密钥、本机绝对路径与控制字符并截断；记录文本始终视为不可信证据。
+- **不可核对时只保留关联**：对话已清空（`agent_unavailable`）、过期或不存在（`agent_unknown`）、不可读取/回执异常（`receipt_unreadable`）、非 Chat、会话 ID 不一致、最新回合仍在进行或缺少完整回复轮次时返回 `status: "association_only"`，保留 `analysisId`、`sessionAddress`、`copyId` 与原因，不展示任何摘要或猜测正文；从未建立会话的记录直接返回 `no_session` 且不调用 CLI。
+- **跨需求共性问题**：新增 Worker 请求 `analysis.history.synthesize`（输入 `{ analysisIds? }`，省略时汇总已保存的分析关联）。只读取获准分析会话的已核对回复，将跨至少 2 个需求重复出现的「原因/建议」问题按主题归并；每个共性问题列出 `requirements`、`analysisIds` 与逐条 `evidenceRefs`（含 `analysisId#turn-N`），可直接定位到对应分析记录。`verified` 与 `inferred` 分开列出；无法读取的分析记录与回复中标注 `[数据不足]` 的条目单列在 `missing`，不混入共性问题。
+- **可验证的修改草案**：每个共性问题输出流程、提示词或 Skill 草案（`kind: "process" | "prompt" | "skill"`），附目标位置、验证指标、不可牺牲的质量条件与依据分析记录；所有草案 `autoApplied: false`、`requiresHumanReview: true`，整体 `safety` 标明 `readOnly`、`autoApplied: false`、`autoExecutes: false`、`modifiesConfig: false`。实现不写配置、不写 `storage:own`、不启动或重启会话、不发送消息、不派发或应用任何建议。
+- **需求详情面板**：分析历史每条记录新增「读取回复」按需按钮，展示脱敏结论、证据引用、回复轮次数与事实标签；不可读取时显示「仅保留关联」及原因，仍可复制会话 ID 或查看记录。卡片头新增「汇总跨需求问题」按钮，分开展示共性问题（已验证事实/合理推断/定位分析记录）、缺失与不可读取条目，以及标注「需人工评估 · 未应用」的流程/提示词/Skill 草案。
+- **验证**：统计与解析边界单测（`tests/analysisHistory.test.ts`）、模拟 Orca 宿主 Worker 公共请求响应（`tests/analysisHistoryWorker.test.ts`：授权拒绝、`agent read` 参数与 `--environment local`、清空/无会话仅保留关联、共性问题与草案、缺失分列、无写操作/无发送）、插件与面板 `tsc --noEmit`、临时目录 Vite 构建，以及离线面板预览点击。预览实测：读取 `analysis-a1` 显示脱敏结论与 `analysis-a1#turn-1`，读取已清空 `analysis-c1` 仅显示关联；跨需求汇总显示 4 项共性问题、3 项缺失与 4 份草案（覆盖流程/提示词/Skill），页面不含测试密钥/路径且无横向溢出。
+- **未实测项**：真实 Orca 1.4.323 宿主上 `orca agent read --json` 对长对话、多轮追问、`/clear` 后错误码、已关闭会话与权限变化的表现；真实模型按标准章节输出时的解析覆盖；受控真实 Chat 的报告回看与跨需求汇总。本票仅使用模拟数据与离线预览，未读取私人日志、未启动真实 Chat、未发送外部消息、未修改用户配置。
+
 ## 本地校验命令
 
 ```bash

@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import type {
+  AnalysisHistorySynthesizeResult,
+  AnalysisReplyReadResult,
   DeliveryUnitQuality,
   QualityFirstPass,
   QualityFirstResult,
@@ -8,6 +10,7 @@ import type {
   RequirementDetailAttention,
   RequirementDetailPayload
 } from '../../../../plugin/src/protocol'
+import { rpc } from '../../bridge/orcaBridge'
 import { dashboardActions, useDashboardStore, type AnalysisEntryTarget } from '../../store/useDashboardStore'
 import { fmtAbsTs, fmtDurLong, fmtTime, fmtTok, provCls, provTip, statusTip, workloadTip } from '../../lib/format'
 import { copyToClipboard } from '../../lib/clipboard'
@@ -150,10 +153,22 @@ function UnitCard({ unit }: { unit: DeliveryUnitQuality }) {
   )
 }
 
+const DRAFT_KIND_LABEL: Record<'process' | 'prompt' | 'skill', string> = {
+  process: '流程草案',
+  prompt: '提示词草案',
+  skill: 'Skill 草案'
+}
+
 export default function RequirementDetailView() {
   const state = useDashboardStore()
   const detail = state.detail
   const [copied, setCopied] = useState<string | null>(null)
+  const [readings, setReadings] = useState<Record<string, AnalysisReplyReadResult>>({})
+  const [readingId, setReadingId] = useState<string | null>(null)
+  const [readErrors, setReadErrors] = useState<Record<string, string>>({})
+  const [synthesis, setSynthesis] = useState<AnalysisHistorySynthesizeResult | null>(null)
+  const [synthesizing, setSynthesizing] = useState(false)
+  const [synthesisError, setSynthesisError] = useState<string | null>(null)
 
   if (!detail) {
     return (
@@ -209,6 +224,39 @@ export default function RequirementDetailView() {
 
   function focusAnalysis(attention: RequirementDetailAttention) {
     dashboardActions.openAnalysis(anomalyTarget(detail!, attention))
+  }
+
+  async function readAnalysisReply(analysisId: string) {
+    setReadingId(analysisId)
+    setReadErrors((prev) => {
+      const next = { ...prev }
+      delete next[analysisId]
+      return next
+    })
+    try {
+      const result = await rpc('analysis.chat.read', { analysisId })
+      setReadings((prev) => ({ ...prev, [analysisId]: result }))
+    } catch (err) {
+      setReadErrors((prev) => ({
+        ...prev,
+        [analysisId]: err instanceof Error ? err.message : '读取分析回复失败'
+      }))
+    } finally {
+      setReadingId(null)
+    }
+  }
+
+  async function loadHistorySynthesis() {
+    setSynthesizing(true)
+    setSynthesisError(null)
+    try {
+      const result = await rpc('analysis.history.synthesize', {})
+      setSynthesis(result)
+    } catch (err) {
+      setSynthesisError(err instanceof Error ? err.message : '汇总跨需求问题失败')
+    } finally {
+      setSynthesizing(false)
+    }
   }
 
   return (
@@ -572,7 +620,18 @@ export default function RequirementDetailView() {
           <h2>
             <Icon name="bot" size={13} /> 分析历史
           </h2>
-          <span className="tag tag-neutral">{detail.analyses.length} 条</span>
+          <div className="rd-analysis-head-actions">
+            <span className="tag tag-neutral">{detail.analyses.length} 条</span>
+            <button
+              className="ov-btn subtle"
+              type="button"
+              data-rd-synthesis="1"
+              disabled={synthesizing}
+              onClick={() => void loadHistorySynthesis()}
+            >
+              {synthesizing ? '汇总中…' : '汇总跨需求问题'}
+            </button>
+          </div>
         </div>
         {detail.analyses.length === 0 ? (
           <div className="ov-empty-inline">
@@ -602,6 +661,15 @@ export default function RequirementDetailView() {
                   <button
                     className="ov-btn subtle"
                     type="button"
+                    data-rd-read-analysis={item.analysisId}
+                    disabled={readingId === item.analysisId}
+                    onClick={() => void readAnalysisReply(item.analysisId)}
+                  >
+                    {readingId === item.analysisId ? '读取中…' : '读取回复'}
+                  </button>
+                  <button
+                    className="ov-btn subtle"
+                    type="button"
                     data-rd-view-analysis={item.analysisId}
                     onClick={() => dashboardActions.openAnalysis(null, item.analysisId)}
                   >
@@ -616,10 +684,120 @@ export default function RequirementDetailView() {
                     {copied === item.analysisId ? '已复制' : item.sessionAddress ? '复制会话 ID' : '复制分析 ID'}
                   </button>
                 </div>
+                {readings[item.analysisId] ? (
+                  <div className="rd-analysis-reading" data-rd-reading={item.analysisId} data-rd-reading-status={readings[item.analysisId].status}>
+                    {readings[item.analysisId].status === 'available' && readings[item.analysisId].summary ? (
+                      <>
+                        <div className="rd-analysis-reading-head">
+                          <span>脱敏结论</span>
+                          <span className="tag tag-neutral">{readings[item.analysisId].summary!.turnRef}</span>
+                          {readings[item.analysisId].summary!.truncated ? <span className="tag tag-neutral">已截断</span> : null}
+                        </div>
+                        <div className="rd-analysis-reading-text">{readings[item.analysisId].summary!.conclusion}</div>
+                        <div className="rd-sub">
+                          证据：{readings[item.analysisId].summary!.evidence.slice(0, 3).join('；')}
+                        </div>
+                        <div className="rd-sub">
+                          已核对回复轮次 {readings[item.analysisId].summary!.completedTurns} 个；事实标签：
+                          {(['已验证事实', '合理推断', '数据不足'] as const)
+                            .map(
+                              (label) =>
+                                `${label} ${readings[item.analysisId].summary!.items.filter((it) => it.label === label).length}`
+                            )
+                            .join(' · ')}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="rd-sub">
+                        仅保留关联：{readings[item.analysisId].reason?.message || '当前对话不可读取'}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+                {readErrors[item.analysisId] ? (
+                  <div className="rd-analysis-reading" data-rd-reading-error={item.analysisId}>
+                    读取失败：{readErrors[item.analysisId]}
+                  </div>
+                ) : null}
               </div>
             ))}
           </div>
         )}
+        {synthesisError ? (
+          <div className="rd-analysis-synthesis" role="alert" data-rd-synthesis-error="1">
+            汇总失败：{synthesisError}
+          </div>
+        ) : null}
+        {synthesis ? (
+          <div className="rd-analysis-synthesis" data-rd-synthesis-result="1">
+            {!synthesis.access.verified ? (
+              <div className="rd-sub">未获准读取分析历史：{synthesis.access.message}</div>
+            ) : (
+              <>
+                <div className="rd-sub">
+                  已核对 {synthesis.counts.readable} / 请求 {synthesis.counts.requested} 条分析记录；共性问题{' '}
+                  {synthesis.counts.commonIssues} 项；缺失 {synthesis.counts.missing} 项。修改草案仅供人工评估，不自动应用。
+                </div>
+                {synthesis.commonIssues.length === 0 ? (
+                  <div className="rd-sub">当前没有跨两个以上需求重复出现的问题。</div>
+                ) : (
+                  synthesis.commonIssues.map((issue) => (
+                    <div key={issue.id} className="rd-analysis-common" data-rd-common-issue={issue.id}>
+                      <div className="rd-analysis-title">
+                        {issue.title}（{issue.requirementCount} 个需求：{issue.requirements.join('、')}）
+                      </div>
+                      <div className="rd-sub">定位分析记录：{issue.analysisIds.join('、')}</div>
+                      {issue.verified.length > 0 ? (
+                        <div className="rd-sub">
+                          已验证事实：
+                          {issue.verified
+                            .slice(0, 3)
+                            .map((occ) => `${occ.text}（${occ.analysisId} · ${occ.evidenceRefs.join('、')}）`)
+                            .join('；')}
+                        </div>
+                      ) : null}
+                      {issue.inferred.length > 0 ? (
+                        <div className="rd-sub">
+                          合理推断：
+                          {issue.inferred
+                            .slice(0, 3)
+                            .map((occ) => `${occ.text}（${occ.analysisId} · ${occ.evidenceRefs.join('、')}）`)
+                            .join('；')}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))
+                )}
+                {synthesis.missing.length > 0 ? (
+                  <div className="rd-analysis-missing" data-rd-missing="1">
+                    <div className="rd-analysis-title">缺失与不可读取（{synthesis.missing.length}）</div>
+                    {synthesis.missing.map((item, idx) => (
+                      <div key={`${item.analysisId}-${idx}`} className="rd-sub">
+                        {item.requirementLabel || item.analysisId} · {item.reasonCode}：
+                        {item.text}
+                        {item.evidenceRefs.length > 0 ? `（${item.evidenceRefs.join('、')}）` : ''}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {synthesis.drafts.map((draft) => (
+                  <div key={draft.id} className="rd-analysis-draft" data-rd-draft={draft.id}>
+                    <div className="rd-analysis-title">
+                      {DRAFT_KIND_LABEL[draft.kind]} · {draft.title}
+                      <span className="tag tag-neutral">需人工评估 · 未应用</span>
+                    </div>
+                    <div className="rd-sub">目标位置：{draft.target}</div>
+                    <div className="rd-analysis-reading-text">{draft.body}</div>
+                    <div className="rd-sub">验证指标：{draft.validation.metrics.join('、')}</div>
+                    <div className="rd-sub">不可牺牲的质量条件：{draft.validation.guardrails.join('、')}</div>
+                    <div className="rd-sub">依据分析记录：{draft.basedOnAnalysisIds.join('、')}</div>
+                  </div>
+                ))}
+                <div className="rd-sub">{synthesis.safety.note}</div>
+              </>
+            )}
+          </div>
+        ) : null}
       </section>
 
       <div className="ov-footnote">

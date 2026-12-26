@@ -11,16 +11,28 @@ import { resolveOrcaBinary } from './discovery.ts'
 import { sanitizeText } from './localOrchestration.ts'
 import { analyzeComponents, ANALYSIS_SKILL_NAME, type AnalyzeComponentsOptions } from './analysisComponents.mjs'
 import {
+  buildHistorySynthesis,
+  buildReplyReadResult,
+  deniedHistorySynthesis,
+  type HistoryReadingAssociation,
+  type HistoryReadingEntry
+} from './analysisHistory.ts'
+import {
   ANALYSIS_QUESTION_TYPES,
   type AnalysisChatCapabilities,
   type AnalysisChatInput,
   type AnalysisChatListOutput,
+  type AnalysisChatReadInput,
   type AnalysisChatRecord,
   type AnalysisChatStatus,
   type AnalysisChatStep,
   type AnalysisFrozenScope,
+  type AnalysisHistorySynthesizeInput,
+  type AnalysisHistorySynthesizeResult,
   type AnalysisModelList,
   type AnalysisQuestionType,
+  type AnalysisReplyAssociation,
+  type AnalysisReplyReadResult,
   type AnalysisScopeRef,
   type AnalysisSnapshotStatus,
   type AnalysisUsageSummary,
@@ -78,6 +90,14 @@ export type AnalysisChatService = {
   replay(input: { analysisId: string }): Promise<AnalysisChatRecord>
   list(): Promise<AnalysisChatListOutput>
   sessionIds(): Promise<string[]>
+  readReply(
+    input: AnalysisChatReadInput,
+    options: { callerAttested?: boolean }
+  ): Promise<AnalysisReplyReadResult>
+  synthesizeHistory(
+    input: AnalysisHistorySynthesizeInput | undefined,
+    options: { callerAttested?: boolean }
+  ): Promise<AnalysisHistorySynthesizeResult>
 }
 
 export const ANALYSIS_LIMITATIONS = [
@@ -1664,5 +1684,177 @@ export function createAnalysisChatService(
     return [...ids]
   }
 
-  return { capabilities, start, wait, replay, list, sessionIds }
+  function replyAssociation(record: AnalysisChatRecord): AnalysisReplyAssociation {
+    const rawSessionId = normalizeSessionId(record.sessionId ?? record.sessionAddress)
+    const sessionAddress =
+      asString(record.sessionAddress) ??
+      asString(record.fallback?.sessionAddress) ??
+      (rawSessionId ? sessionAddressOf(rawSessionId) : null)
+    const scopeKey = asString(record.scope?.specKey)
+    const scopeLabel = asString(record.target?.scopeLabel) ?? asString(record.scope?.label) ?? scopeKey
+    return {
+      analysisId: record.analysisId,
+      sessionId: rawSessionId,
+      sessionAddress,
+      copyId: sessionAddress || record.analysisId,
+      statusLabel: record.statusLabel || record.status,
+      questionType: asString(record.target?.questionType),
+      scopeLabel,
+      specKey: scopeKey,
+      updatedAt: record.updatedAt
+    }
+  }
+
+  function normalizedReadLimit(raw: unknown): number {
+    const n = Number(raw)
+    if (!Number.isFinite(n)) return 100
+    return Math.max(1, Math.min(100, Math.floor(n)))
+  }
+
+  async function readRecordReply(record: AnalysisChatRecord, limit: number): Promise<AnalysisReplyReadResult> {
+    const checkedAt = nowIso()
+    const association = replyAssociation(record)
+    if (!association.sessionId && !association.sessionAddress) {
+      return buildReplyReadResult({
+        association,
+        checkedAt,
+        source: { kind: 'error', code: 'no_session', message: '该分析尚未创建可读取的原生对话，仅保留关联。' }
+      })
+    }
+    if (!cli || !cli.available) {
+      return buildReplyReadResult({
+        association,
+        checkedAt,
+        source: { kind: 'error', code: 'cli_unavailable', message: 'Orca CLI 不可用，无法读取分析回复；仅保留关联。' }
+      })
+    }
+    const address = association.sessionAddress ?? sessionAddressOf(association.sessionId!)
+    const res = await safeCliRun(
+      cli,
+      cliLocalArgs(['agent', 'read', address, '--limit', String(limit), '--json'])
+    )
+    const env = parseEnvelope(res.stdout)
+    if (!env) {
+      const message = res.stderr
+        ? `读取回执无法解析：${sanitizeText(res.stderr, 200)}`
+        : '读取回执为空或无法解析，仅保留关联。'
+      return buildReplyReadResult({ association, checkedAt, source: { kind: 'error', code: 'receipt_unreadable', message } })
+    }
+    if (!env.ok) {
+      return buildReplyReadResult({
+        association,
+        checkedAt,
+        source: {
+          kind: 'error',
+          code: env.error.code ?? 'read_failed',
+          message: sanitizeMessage(env.error.message ?? '读取分析对话失败', 220)
+        }
+      })
+    }
+    return buildReplyReadResult({ association, checkedAt, source: { kind: 'cli', result: env.result } })
+  }
+
+  function historyAssociation(record: AnalysisChatRecord): HistoryReadingAssociation {
+    const base = replyAssociation(record)
+    const requirementKey =
+      base.specKey ?? asString(record.scope?.label) ?? asString(record.scope?.runId) ?? record.analysisId
+    const requirementLabel =
+      asString(record.target?.scopeLabel) ?? base.specKey ?? asString(record.scope?.label) ?? record.analysisId
+    return { ...base, requirementKey, requirementLabel }
+  }
+
+  async function readReply(
+    input: AnalysisChatReadInput,
+    options: { callerAttested?: boolean }
+  ): Promise<AnalysisReplyReadResult> {
+    if (!options?.callerAttested) {
+      const err = new Error('宿主未提供本插件有效的面板或编辑器调用上下文；未读取分析回复。') as Error & { code: string }
+      err.code = 'caller_not_attested'
+      throw err
+    }
+    const analysisId = asString(input?.analysisId)
+    if (!analysisId) {
+      const err = new Error('缺少分析标识 analysisId') as Error & { code: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    await ensureRecordsLoaded()
+    const record = records.get(analysisId)
+    if (!record) {
+      const err = new Error('未找到该分析请求的会话关联') as Error & { code: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    return readRecordReply(record, normalizedReadLimit(input?.limit))
+  }
+
+  async function synthesizeHistory(
+    input: AnalysisHistorySynthesizeInput | undefined,
+    options: { callerAttested?: boolean }
+  ): Promise<AnalysisHistorySynthesizeResult> {
+    const generatedAt = nowIso()
+    if (!options?.callerAttested) {
+      return deniedHistorySynthesis(
+        generatedAt,
+        'caller_not_attested',
+        '宿主未提供本插件有效的面板或编辑器调用上下文；未读取分析历史。'
+      )
+    }
+    await ensureRecordsLoaded()
+    const entries: HistoryReadingEntry[] = []
+    let requestedCount = 0
+    const rawIds = input?.analysisIds
+    if (rawIds !== undefined && rawIds !== null) {
+      if (!Array.isArray(rawIds)) {
+        const err = new Error('analysisIds 必须是字符串数组') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const ids: string[] = []
+      for (const raw of rawIds) {
+        const id = asString(raw)
+        if (id && !ids.includes(id)) ids.push(id)
+      }
+      requestedCount = ids.length
+      for (const id of ids) {
+        const record = records.get(id)
+        if (!record) {
+          entries.push({
+            association: {
+              analysisId: id,
+              sessionId: null,
+              sessionAddress: null,
+              copyId: id,
+              statusLabel: '未找到关联记录',
+              questionType: null,
+              scopeLabel: null,
+              specKey: null,
+              updatedAt: '',
+              requirementKey: id,
+              requirementLabel: id
+            },
+            read: null,
+            reason: { code: 'not_found', message: '未找到该分析请求的会话关联。' }
+          })
+          continue
+        }
+        entries.push({
+          association: historyAssociation(record),
+          read: await readRecordReply(record, 100)
+        })
+      }
+    } else {
+      const sorted = [...records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      requestedCount = sorted.length
+      for (const record of sorted) {
+        entries.push({
+          association: historyAssociation(record),
+          read: await readRecordReply(record, 100)
+        })
+      }
+    }
+    return buildHistorySynthesis({ generatedAt, requestedCount, entries })
+  }
+
+  return { capabilities, start, wait, replay, list, sessionIds, readReply, synthesizeHistory }
 }

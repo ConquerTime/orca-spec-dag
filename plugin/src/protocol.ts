@@ -1765,6 +1765,148 @@ export type AnalysisChatListOutput = {
   records: AnalysisChatRecord[]
 }
 
+// ── 可核验的分析历史：按需读取指定回复、脱敏摘要与跨需求共性问题 ─────────────
+
+export type AnalysisReplyReadStatus = 'available' | 'association_only'
+
+export type AnalysisReplyReason = {
+  code: string
+  message: string
+}
+
+export type AnalysisReplyFactLabel = '已验证事实' | '合理推断' | '数据不足' | '未标注'
+
+export type AnalysisReplyItem = {
+  section: string
+  label: AnalysisReplyFactLabel
+  text: string
+  evidenceRefs: string[]
+}
+
+export type AnalysisReplySummary = {
+  /** 可定位到分析记录与回复轮次的引用，如 analysis-1#turn-1。 */
+  turnRef: string
+  turnIndex: number
+  completedTurns: number
+  conclusion: string | null
+  evidence: string[]
+  evidenceRefs: string[]
+  items: AnalysisReplyItem[]
+  truncated: boolean
+  redacted: true
+}
+
+export type AnalysisReplyAssociation = {
+  analysisId: string
+  sessionId: string | null
+  sessionAddress: string | null
+  copyId: string
+  statusLabel: string
+  questionType: string | null
+  scopeLabel: string | null
+  specKey: string | null
+  updatedAt: string
+}
+
+export type AnalysisReplyReadResult = {
+  status: AnalysisReplyReadStatus
+  reason: AnalysisReplyReason | null
+  checkedAt: string
+  association: AnalysisReplyAssociation
+  summary: AnalysisReplySummary | null
+  limitations: string[]
+}
+
+export type AnalysisChatReadInput = {
+  analysisId: string
+  limit?: number | null
+}
+
+export type AnalysisCommonIssueKind =
+  | 'critical_path'
+  | 'wait'
+  | 'rework'
+  | 'token_peak'
+  | 'test_loop'
+  | 'evidence_gap'
+  | 'repeated_statement'
+
+export type AnalysisIssueOccurrence = {
+  analysisId: string
+  requirementKey: string
+  requirementLabel: string
+  section: string
+  text: string
+  evidenceRefs: string[]
+}
+
+export type AnalysisMissingItem = {
+  kind: 'analysis' | 'item'
+  analysisId: string
+  requirementLabel: string | null
+  sessionAddress: string | null
+  reasonCode: string
+  text: string
+  evidenceRefs: string[]
+}
+
+export type AnalysisCommonIssue = {
+  id: string
+  kind: AnalysisCommonIssueKind
+  title: string
+  requirementCount: number
+  requirements: string[]
+  analysisIds: string[]
+  verified: AnalysisIssueOccurrence[]
+  inferred: AnalysisIssueOccurrence[]
+}
+
+export type AnalysisReflectionDraft = {
+  id: string
+  kind: 'process' | 'prompt' | 'skill'
+  title: string
+  target: string
+  body: string
+  issueIds: string[]
+  basedOnAnalysisIds: string[]
+  evidenceRefs: string[]
+  validation: {
+    metrics: string[]
+    guardrails: string[]
+  }
+  autoApplied: false
+  requiresHumanReview: true
+}
+
+export type AnalysisHistorySynthesizeInput = {
+  analysisIds?: string[] | null
+}
+
+export type AnalysisHistorySynthesizeResult = {
+  generatedAt: string
+  access: {
+    verified: boolean
+    reason: string | null
+    message: string | null
+  }
+  counts: {
+    requested: number
+    readable: number
+    missing: number
+    commonIssues: number
+  }
+  commonIssues: AnalysisCommonIssue[]
+  missing: AnalysisMissingItem[]
+  drafts: AnalysisReflectionDraft[]
+  safety: {
+    readOnly: true
+    autoApplied: false
+    autoExecutes: false
+    modifiesConfig: false
+    note: string
+  }
+}
+
 // ── 固定范围与只读复查：面板与只读 CLI 共用同一份私有 SQLite 索引快照 ──
 
 export const SNAPSHOT_SCHEMA_VERSION = 1
@@ -2715,6 +2857,14 @@ declare module 'orca' {
     'analysis.chat.list': {
       input: Record<string, never> | undefined
       output: AnalysisChatListOutput
+    }
+    'analysis.chat.read': {
+      input: AnalysisChatReadInput
+      output: AnalysisReplyReadResult
+    }
+    'analysis.history.synthesize': {
+      input: AnalysisHistorySynthesizeInput | undefined
+      output: AnalysisHistorySynthesizeResult
     }
     'snapshot.create': { input: SnapshotCreateInput; output: SnapshotCreateResponse }
     'snapshot.query': {
