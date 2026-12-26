@@ -1,3 +1,5 @@
+import type { AlertItem } from '../../../../plugin/src/protocol'
+import { resolveAlertJumpTarget } from '../../../../plugin/src/navigation'
 import {
   dashboardActions,
   getActiveRunId,
@@ -5,7 +7,7 @@ import {
   getEntityParams,
   useDashboardStore
 } from '../../store/useDashboardStore'
-import { fmtTok } from '../../lib/format'
+import { fmtDurLong, fmtTok, primaryDurationShort } from '../../lib/format'
 import { Icon, alertIcon } from '../icons/Icon'
 
 export default function NarrowSidebarView() {
@@ -27,6 +29,33 @@ export default function NarrowSidebarView() {
       : `bot:${state.botName || dash.botName || ''}`
   const commSessions = dash.communicationSessions || []
 
+  function jumpNarrowAlert(a: AlertItem) {
+    const target = resolveAlertJumpTarget(a, dash)
+    if (target?.specKey) {
+      void dashboardActions.openFullTab({ ...target, ...getEntityParams(state) })
+      return
+    }
+    if (a.url) {
+      dashboardActions.openExternalUrl(a.url)
+      return
+    }
+    if (a.terminalId || a.workspaceId) {
+      void dashboardActions.navOpenTarget({
+        kind: a.terminalId ? 'terminal' : 'workspace',
+        terminalId: a.terminalId || null,
+        workspaceId: a.workspaceId || null
+      })
+      return
+    }
+    if (a.itemNumber) {
+      void dashboardActions.navOpenTarget({
+        kind: 'item',
+        itemNumber: a.itemNumber,
+        botName: state.botName || undefined
+      })
+    }
+  }
+
   return (
     <section id="narrow-shell" className="narrow-view" aria-label="侧栏聚焦视图">
       <div className="narrow-hero">
@@ -39,7 +68,7 @@ export default function NarrowSidebarView() {
             <select
               id="narrow-bot-select"
               className="picker-select"
-              style={{ maxWidth: 160 }}
+              style={{ maxWidth: 160, minWidth: 0 }}
               aria-label="选择 Bot 或项目"
               value={selectedEntity}
               onChange={(e) => {
@@ -73,7 +102,19 @@ export default function NarrowSidebarView() {
               ) : null}
             </select>
           </div>
-          <span className="narrow-pct">{s.progressPct}%</span>
+          <div className="narrow-hero-actions">
+            <span className="narrow-pct">{s.progressPct}%</span>
+            <button
+              id="narrow-theme"
+              className="icon-btn"
+              type="button"
+              title={state.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+              aria-label={state.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+              onClick={() => dashboardActions.toggleTheme()}
+            >
+              <Icon name={state.theme === 'dark' ? 'sun' : 'moon'} size={12} />
+            </button>
+          </div>
         </div>
         <div className="prog-bar" style={{ height: 6 }}>
           <div
@@ -101,13 +142,15 @@ export default function NarrowSidebarView() {
             justifyContent: 'space-between',
             fontFamily: 'var(--font-mono)',
             fontSize: 10.5,
-            color: 'var(--text-dim)'
+            color: 'var(--text-dim)',
+            gap: 6,
+            flexWrap: 'wrap'
           }}
         >
-          <span>
+          <span data-narrow-progress="1">
             {s.completed}/{s.totalTasks}
           </span>
-          <span title="历史累计 Token（四端去重）">
+          <span data-narrow-total-token="1" title="历史累计 Token（四端去重）">
             <Icon name="target" size={10} /> {fmtTok(s.historicalTotalTokens)}
           </span>
           <span style={{ color: 'var(--orange)' }} title="确认返工 Token 占比（不含首次开发、复审与同步）">
@@ -121,8 +164,12 @@ export default function NarrowSidebarView() {
           onClick={() =>
             void dashboardActions.openFullTab({
               mode: getDashboardMode(state),
-              ...getEntityParams(),
-              runId: getActiveRunId(state) || undefined
+              appMode: state.mode,
+              ...getEntityParams(state),
+              runId: getActiveRunId(state) || undefined,
+              specKey: state.selectedSpecKey || undefined,
+              nodeId: state.selectedNodeId || undefined,
+              targetFrom: 'tab'
             })
           }
         >
@@ -133,7 +180,7 @@ export default function NarrowSidebarView() {
           id="narrow-analysis"
           className="narrow-cta"
           type="button"
-          onClick={() => dashboardActions.openAnalysis()}
+          onClick={() => dashboardActions.openSelectedAnalysis()}
         >
           <Icon name="bot" size={13} />
           <span>AI 分析（安全发起）</span>
@@ -147,15 +194,16 @@ export default function NarrowSidebarView() {
             <span>{commSessions.length}</span>
           </div>
           {commSessions.slice(0, 8).map((cs) => (
-            <div
+            <button
               key={cs.sessionId}
+              type="button"
               className="comm-item"
               title={`${cs.title}${cs.branch ? ` · ${cs.branch}` : ''}`}
               onClick={() => void dashboardActions.navOpenTarget({ kind: 'workspace', branch: cs.branch })}
             >
               <span className={`comm-state comm-state-${cs.state}`} />
               <span className="comm-title">{cs.title}</span>
-            </div>
+            </button>
           ))}
         </div>
       ) : null}
@@ -167,48 +215,91 @@ export default function NarrowSidebarView() {
         </div>
         {dash.specs.map((sp) => {
           const c = sp.counts
+          const isRun = sp.specKey.startsWith('run:')
+          const shortDur =
+            primaryDurationShort(sp.durationMetrics) ||
+            (sp.time
+              ? sp.time.unknown
+                ? sp.time.dispatchCount
+                  ? '时间未知'
+                  : '无执行记录'
+                : fmtDurLong(sp.time.activeSec)
+              : '—')
           return (
-            <div
-              key={sp.specKey}
-              className="roadmap-row"
-              data-n-open-spec={sp.specKey}
-              onClick={() =>
-                void dashboardActions.openFullTab({
-                  mode: 'spec',
-                  ...getEntityParams(),
-                  specKey: sp.specKey
-                })
-              }
-            >
-              <div className="roadmap-head">
-                <span className="roadmap-name">
-                  <span className="dot-sm" style={{ background: sp.color }} />
-                  {sp.shortLabel}
+            <div key={sp.specKey} className="narrow-spec-row" data-n-spec={sp.specKey}>
+              <button
+                type="button"
+                className="narrow-spec-main"
+                data-n-open-spec={sp.specKey}
+                title={sp.title}
+                aria-label={`打开需求 ${sp.shortLabel}：完成 ${c.completed}/${c.total}，${shortDur}，Token ${fmtTok(sp.tokens.historicalTotal.total)}`}
+                onClick={() =>
+                  void dashboardActions.openFullTab({
+                    mode: isRun ? 'run' : 'spec',
+                    appMode: isRun ? 'run' : 'spec',
+                    ...getEntityParams(state),
+                    ...(isRun ? { runId: sp.specKey.slice(4) } : {}),
+                    specKey: sp.specKey,
+                    targetFrom: 'narrow-spec'
+                  })
+                }
+              >
+                <span className="narrow-spec-head">
+                  <span className="roadmap-name">
+                    <span className="dot-sm" style={{ background: sp.color }} />
+                    {sp.shortLabel}
+                  </span>
+                  <span className="roadmap-cnt">
+                    {c.completed}/{c.total} · {c.progressPct}%
+                  </span>
                 </span>
-                <span className="roadmap-cnt">
-                  {c.completed}/{c.total}
+                <span className="narrow-spec-meta">
+                  <span data-n-duration={sp.specKey} title={`简短历时：${shortDur}`}>
+                    <Icon name="clock" size={9} /> {shortDur}
+                  </span>
+                  <span data-n-token={sp.specKey} title="历史累计 Token（四端去重）">
+                    <Icon name="target" size={9} /> {fmtTok(sp.tokens.historicalTotal.total)}
+                  </span>
                 </span>
-              </div>
-              <div className="prog-bar">
-                <div
-                  className="pb-done"
-                  style={{ width: `${c.total ? ((c.completed / c.total) * 100).toFixed(1) : 0}%` }}
-                />
-                <div
-                  className="pb-prog"
-                  style={{ width: `${c.total ? ((c.inProgress / c.total) * 100).toFixed(1) : 0}%` }}
-                />
-                <div
-                  className="pb-bad"
-                  style={{
-                    width: `${c.total ? (((c.failed + c.blocked) / c.total) * 100).toFixed(1) : 0}%`
-                  }}
-                />
-                <div
-                  className="pb-ready"
-                  style={{ width: `${c.total ? ((c.ready / c.total) * 100).toFixed(1) : 0}%` }}
-                />
-              </div>
+                <span className="prog-bar">
+                  <span
+                    className="pb-done"
+                    style={{ width: `${c.total ? ((c.completed / c.total) * 100).toFixed(1) : 0}%` }}
+                  />
+                  <span
+                    className="pb-prog"
+                    style={{ width: `${c.total ? ((c.inProgress / c.total) * 100).toFixed(1) : 0}%` }}
+                  />
+                  <span
+                    className="pb-bad"
+                    style={{
+                      width: `${c.total ? (((c.failed + c.blocked) / c.total) * 100).toFixed(1) : 0}%`
+                    }}
+                  />
+                  <span
+                    className="pb-ready"
+                    style={{ width: `${c.total ? ((c.ready / c.total) * 100).toFixed(1) : 0}%` }}
+                  />
+                </span>
+              </button>
+              <button
+                type="button"
+                className="narrow-analyze-btn"
+                data-n-analyze-spec={sp.specKey}
+                title={`对需求 ${sp.shortLabel} 发起 AI 分析`}
+                aria-label={`对需求 ${sp.shortLabel} 发起 AI 分析`}
+                onClick={() =>
+                  dashboardActions.openAnalysis({
+                    kind: 'requirement',
+                    specKey: sp.specKey,
+                    ...getEntityParams(state),
+                    label: sp.shortLabel || sp.title
+                  })
+                }
+              >
+                <Icon name="bot" size={11} />
+                <span>分析</span>
+              </button>
             </div>
           )
         })}
@@ -225,26 +316,21 @@ export default function NarrowSidebarView() {
           dash.alerts.slice(0, 10).map((a) => {
             const icoCls = a.severity === 'P0' ? 'failed' : a.severity === 'P1' ? 'ready' : 'pending'
             return (
-              <div
+              <button
                 key={a.id}
+                type="button"
                 className={`alert-row sev-${a.severity}`}
                 data-n-alert={a.id}
                 title={a.tooltip}
-                onClick={() =>
-                  void dashboardActions.openFullTab({
-                    mode: getDashboardMode(state),
-                    ...getEntityParams(),
-                    runId: getActiveRunId(state) || undefined,
-                    specKey: a.specKey
-                  })
-                }
+                aria-label={`${a.anchor} ${a.summary}`}
+                onClick={() => jumpNarrowAlert(a)}
               >
                 <span className={`st-ico-${icoCls}`}>
                   <Icon name={alertIcon(a.kind)} size={11} />
                 </span>
                 <span className="alert-anchor">{a.anchor}</span>
                 <span className="alert-text">{a.summary}</span>
-              </div>
+              </button>
             )
           })
         ) : (

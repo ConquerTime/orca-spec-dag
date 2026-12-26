@@ -828,6 +828,7 @@ export function buildManagerAlerts(opts: {
     for (const t of opts.bundle.tasksByRun.get(spec.currentRunId) ?? []) {
       if (t.status !== 'failed') continue
       const anchor = spec.parentIssueNumber ? `#${spec.parentIssueNumber}` : spec.shortLabel.slice(0, 8)
+      const taskNode = spec.nodes.find((n) => n.id === t.id || n.taskIds?.includes(t.id))
       push({
         id: `p0:fail:${t.runId}:${t.id}`,
         severity: 'P0',
@@ -836,6 +837,7 @@ export function buildManagerAlerts(opts: {
         summary: t.title.slice(0, 18),
         tooltip: `执行失败：${t.title}`,
         specKey: spec.specKey,
+        ...(taskNode ? { nodeId: taskNode.id } : {}),
         runId: t.runId,
         taskId: t.id
       })
@@ -912,6 +914,7 @@ export function buildManagerAlerts(opts: {
       const createdMs = t.createdAt ? Date.parse(t.createdAt.replace(' ', 'T') + (t.createdAt.includes('Z') ? '' : 'Z')) : NaN
       const aged = Number.isFinite(createdMs) && now - createdMs > danglingMs
       if (!isAccept && !aged) continue
+      const taskNode = spec.nodes.find((n) => n.id === t.id || n.taskIds?.includes(t.id))
       push({
         id: `p1:ready:${t.runId}:${t.id}`,
         severity: 'P1',
@@ -920,6 +923,7 @@ export function buildManagerAlerts(opts: {
         summary: `${isAccept ? '验收' : '悬空'} ${t.title}`.slice(0, 18),
         tooltip: `待人工/派发卡点：${t.title}`,
         specKey: spec.specKey,
+        ...(taskNode ? { nodeId: taskNode.id } : {}),
         runId: t.runId,
         taskId: t.id
       })
@@ -1370,6 +1374,7 @@ export function projectSpecDashboard(opts: {
           specKey: sp.specKey,
           issueNumber: sub.number,
           title: sub.title,
+          ...(allTs.length > 0 ? { taskIds: allTs.map((t) => t.id) } : {}),
           status: adjudicateNodeStatus({
             githubState: sub.state,
             prs,
@@ -1436,6 +1441,7 @@ export function projectSpecDashboard(opts: {
           specKey: sp.specKey,
           issueNumber: null,
           title: `集成与核查步骤 (${specLevelCurTasks.length}/${allSlotTs.length})`,
+          ...(allSlotTs.length > 0 ? { taskIds: allSlotTs.map((t) => t.id) } : {}),
           status: adjudicateNodeStatus({
             githubState: null,
             prs: [],
@@ -1497,6 +1503,7 @@ export function projectSpecDashboard(opts: {
           specKey: sp.specKey,
           issueNumber: null,
           title: t.title,
+          taskIds: [t.id],
           status: mapRawTaskStatus(t.status),
           githubState: null,
           localState: t.status,
@@ -1733,6 +1740,7 @@ export function projectRunDashboard(opts: {
       specKey: `run:${opts.runId}`,
       issueNumber: null,
       title: t.title,
+      taskIds: [t.id],
       status: mapRawTaskStatus(t.status),
       githubState: null,
       localState: t.status,

@@ -252,7 +252,7 @@ export default function Topbar() {
           type="button"
           title="AI 分析：检测能力并安全发起独立原生对话"
           aria-label="AI 分析"
-          onClick={() => dashboardActions.openAnalysis()}
+          onClick={() => dashboardActions.openSelectedAnalysis()}
         >
           <Icon name="bot" size={13} />
           <span>AI 分析</span>
@@ -319,8 +319,13 @@ export default function Topbar() {
           onClick={() =>
             void dashboardActions.openFullTab({
               mode: getDashboardMode(state),
+              appMode: state.mode,
               ...getEntityParams(),
-              runId: getActiveRunId(state) || undefined
+              runId: getActiveRunId(state) || undefined,
+              specKey: state.selectedSpecKey || undefined,
+              nodeId: state.selectedNodeId || undefined,
+              taskId: state.selectedKind === 'step' ? state.selectedStepId || undefined : undefined,
+              targetFrom: 'tab'
             })
           }
         >

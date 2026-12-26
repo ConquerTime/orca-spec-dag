@@ -222,6 +222,10 @@ export default function AnalysisChatDialog() {
 
   async function startAnalysis() {
     if (busy || preparing) return
+    if (target && !prepared) {
+      setError('当前目标尚未固定快照版本或已失效，不能发送分析')
+      return
+    }
     if (!model.trim()) {
       setError('请选择或填写模型 ID（不会静默使用默认模型）')
       return
@@ -634,7 +638,7 @@ export default function AnalysisChatDialog() {
               id="analysis-start"
               className="analysis-primary-btn"
               type="button"
-              disabled={busy || preparing || Boolean(prepareError)}
+              disabled={busy || preparing || Boolean(prepareError) || (Boolean(target) && !prepared)}
               onClick={() => void startAnalysis()}
             >
               {busy ? '处理中…' : record && record.analysisId === analysisId ? '查看同一请求（不重发）' : '确认并发起分析'}
