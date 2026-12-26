@@ -6,7 +6,9 @@ import type {
   AnalysisChatCapabilities,
   AnalysisChatInput,
   AnalysisChatRecord,
+  AnalysisHistorySynthesizeResult,
   AnalysisPrepareResult,
+  AnalysisReplyReadResult,
   ComparisonPayload,
   DashboardPayload,
   OverviewPayload,
@@ -93,6 +95,10 @@ export type PreviewData = {
   analysisPrepare?: AnalysisPrepareResult | null
   /** Offline-preview material for the optimization comparison section. */
   comparison?: ComparisonPayload | null
+  /** Offline preview material for on-demand verified reply reading, keyed by analysisId. */
+  analysisReplyReads?: Record<string, AnalysisReplyReadResult>
+  /** Offline preview material for the cross-requirement synthesis and drafts. */
+  analysisHistorySynthesis?: AnalysisHistorySynthesizeResult | null
   analysisFormDefaults?: {
     agent?: string
     model?: string
@@ -295,6 +301,29 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
       null
     if (!rec) throw new Error('预览模式无分析会话记录')
     return rec
+  }
+  if (name === 'analysis.chat.read') {
+    const inp = (input || {}) as { analysisId?: string }
+    const hit = preview.analysisReplyReads?.[inp.analysisId || '']
+    if (hit) return hit
+    throw new Error('预览模式无该分析回复的读取材料')
+  }
+  if (name === 'analysis.history.synthesize') {
+    const inp = (input || {}) as { analysisIds?: unknown; scope?: { entityKind?: unknown; botName?: unknown; projectKey?: unknown } }
+    if (!Array.isArray(inp.analysisIds) || inp.analysisIds.filter((id) => typeof id === 'string' && id.trim()).length === 0) {
+      throw new Error('预览模式必须明确选择当前项目的分析记录')
+    }
+    const scope = inp.scope
+    if (
+      !scope ||
+      (scope.entityKind !== 'bot' && scope.entityKind !== 'project') ||
+      (scope.entityKind === 'bot' && typeof scope.botName !== 'string') ||
+      (scope.entityKind === 'project' && typeof scope.projectKey !== 'string')
+    ) {
+      throw new Error('预览模式缺少当前项目范围')
+    }
+    if (preview.analysisHistorySynthesis) return preview.analysisHistorySynthesis
+    throw new Error('预览模式无跨需求汇总材料')
   }
   if (name === 'snapshot.status' || name === 'snapshot.initialize') {
     const index = preview.snapshot?.create?.index

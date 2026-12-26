@@ -2091,6 +2091,16 @@ export function createWorkerRuntime(
   disposables.push(orca.panels.handle('analysis.chat.wait', async (input) => analysisChat.wait(input)))
   disposables.push(orca.panels.handle('analysis.chat.replay', async (input) => analysisChat.replay(input)))
   disposables.push(orca.panels.handle('analysis.chat.list', async () => analysisChat.list()))
+  disposables.push(
+    orca.panels.handle('analysis.chat.read', async (input, context) =>
+      analysisChat.readReply(input, { callerAttested: Boolean(validPluginPanel(context?.panel)) })
+    )
+  )
+  disposables.push(
+    orca.panels.handle('analysis.history.synthesize', async (input, context) =>
+      analysisChat.synthesizeHistory(input, { callerAttested: Boolean(validPluginPanel(context?.panel)) })
+    )
+  )
 
   disposables.push(orca.panels.handle('settings.get', async () => readPluginSettings(orca)))
   disposables.push(
