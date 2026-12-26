@@ -66,6 +66,7 @@ import { buildSnapshotReport } from './analysisReportService.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { buildOverview } from './overview.ts'
+import { buildRequirementDetail } from './requirementDetail.ts'
 import { projectTimeline } from './timeline.ts'
 import { buildSnapshotData } from './snapshotCore.ts'
 import {
@@ -98,6 +99,7 @@ import {
   type PluginSettings,
   type ProjectEntry,
   type ProjectsListResponse,
+  type RequirementDetailPayload,
   type RunOption,
   type SnapshotAccessCaller,
   type SnapshotCreateInput,
@@ -1162,6 +1164,51 @@ export function createWorkerRuntime(
         timezone: input?.timezone ?? null,
         entityKind,
         nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      })
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('requirement.detail', async (input): Promise<RequirementDetailPayload> => {
+      const specKey = typeof input?.specKey === 'string' ? input.specKey.trim() : ''
+      if (!specKey) {
+        const err = new Error('缺少需求标识 specKey') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const settings = await readPluginSettings(orca)
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
+      const botName = input?.botName
+      const ctx =
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !botName || lastContext.botName === botName)
+          ? lastContext
+          : await buildSpecContext({
+              entityKind,
+              botName,
+              projectKey: projectKey ?? undefined,
+              allowBackgroundGh: false
+            })
+      const analyses = await analysisChat.list()
+      return buildRequirementDetail({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        specKey,
+        entityKind,
+        botName: input?.botName ?? ctx.botName,
+        projectKey: input?.projectKey ?? ctx.projectKey,
+        timezone: input?.timezone ?? null,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+        analyses: analyses.records
       })
     })
   )

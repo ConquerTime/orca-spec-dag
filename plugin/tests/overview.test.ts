@@ -3,6 +3,7 @@ import { test } from 'orca/testing'
 import { DEFAULT_SETTINGS } from '../src/protocol.ts'
 import { buildOverview } from '../src/overview.ts'
 import { sampleFixture, at } from './snapshotFixture.ts'
+import { qualityFixture } from './requirementDetailFixture.ts'
 
 test('overview summarizes project delivery, duration, tokens and rework for a window', () => {
   const fx = sampleFixture()
@@ -268,4 +269,46 @@ test('overview prioritizes pending human items and verifiable anomalies from loc
   assert.ok(ov.hints.some((h) => h.kind === 'anomaly' && h.severity !== 'info'))
   assert.ok(ov.hints.some((h) => h.kind === 'rework' && h.text.includes('返工')))
   assert.ok(ov.hints.some((h) => h.kind === 'token_top' && h.specKey === 'acme/alpha#100'))
+})
+
+test('overview exposes the same first-pass quality definition as requirement detail', () => {
+  const fx = qualityFixture()
+  const ov = buildOverview({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    timezone: 'UTC',
+    entityKind: 'bot',
+    nowSec: fx.nowSec
+  })
+  assert.equal(ov.requirements.length, 1)
+  const q = ov.requirements[0].quality
+  assert.equal(q.denominator, 3)
+  assert.equal(q.numerator, 1)
+  assert.equal(q.firstPassPct, 33.3)
+  assert.equal(q.unacceptedCount, 1)
+  assert.equal(q.missingAcceptanceCount, 1)
+  assert.equal(ov.summary.quality.denominator, 3)
+  assert.equal(ov.summary.quality.numerator, 1)
+  assert.equal(ov.summary.quality.firstPassPct, 33.3)
+
+  const base = sampleFixture()
+  const sample = buildOverview({
+    dashboard: base.dashboard,
+    bundle: base.bundle,
+    tokenResult: base.tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    timezone: 'UTC',
+    entityKind: 'bot',
+    nowSec: base.nowSec
+  })
+  assert.equal(sample.requirements[0].quality.denominator, 0)
+  assert.equal(sample.requirements[0].quality.firstPassPct, null)
+  assert.equal(sample.requirements[0].quality.missingAcceptanceCount, 1)
+  assert.equal(sample.summary.quality.denominator, 0)
 })
