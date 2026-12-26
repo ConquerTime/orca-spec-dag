@@ -2612,7 +2612,12 @@ export type SnapshotSelectionUnitPrices = {
   input: number | null
   output: number | null
   cacheRead: number | null
+  /** Null when the price depends on an unobserved condition (e.g. cache write TTL). */
   cacheWrite: number | null
+  /** Official 5-minute cache write price when the source distinguishes TTLs. */
+  cacheWrite5m?: number | null
+  /** Official 1-hour cache write price when the source distinguishes TTLs. */
+  cacheWrite1h?: number | null
 }
 
 export type SnapshotSelectionModelPrice = {
@@ -2623,7 +2628,10 @@ export type SnapshotSelectionModelPrice = {
   unitPrices: SnapshotSelectionUnitPrices | null
   source: string | null
   sourceUrl: string | null
+  basis: string | null
   effectiveFrom: string | null
+  verifiedAt: string | null
+  referenceEstimate: boolean
   catalogVersion: string | null
   cost: number | null
   reason: string | null
@@ -2635,7 +2643,10 @@ export type SnapshotSelectionPricing = {
   catalogVersion: string
   source: string
   sourceUrl: string
-  effectiveFrom: string
+  basis: string
+  effectiveFrom: string | null
+  verifiedAt: string
+  referenceEstimate: true
   models: SnapshotSelectionModelPrice[]
   pricedSubtotal: number
   pricedModels: string[]

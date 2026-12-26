@@ -105,14 +105,21 @@ export default function SelectionPanel() {
               {data.background.usage.length > 0 ? ` · 窗外背景 ${data.background.usage.length} 条单列` : ''}
             </span>
           </div>
-          <div className="tl-sel-stat" data-tl-pricing-source={pricing?.source ?? ''}>
+          <div
+            className="tl-sel-stat"
+            data-tl-pricing-source={pricing?.source ?? ''}
+            data-tl-pricing-verified-at={pricing?.verifiedAt ?? ''}
+            data-tl-pricing-reference-estimate={pricing?.referenceEstimate ? '1' : '0'}
+          >
             <span className="k">已定价小计</span>
             <span className="v" data-tl-price-subtotal={pricing?.pricedSubtotal ?? 0}>
               {pricing ? `${pricing.currency} ${pricing.pricedSubtotal}` : '—'}
             </span>
-            <span className="s" title={pricing?.sourceUrl ?? ''}>
+            <span className="s" title={`${pricing?.sourceUrl ?? ''}\n${pricing?.basis ?? ''}`}>
               {pricing
-                ? `来源：${pricing.source}（${pricing.catalogVersion}，有效 ${pricing.effectiveFrom}）${
+                ? `来源：${pricing.source}（${pricing.catalogVersion}，${
+                    pricing.effectiveFrom ? `生效 ${pricing.effectiveFrom}` : `核验 ${pricing.verifiedAt}`
+                  }${pricing.referenceEstimate ? '，参考估算' : ''}）${
                     pricing.unpricedModels.length > 0
                       ? ` · 缺价 ${pricing.unpricedModels.join('、')}（未覆盖 ${fmtTok(pricing.uncoveredTokens)} Token）`
                       : ''
@@ -159,8 +166,18 @@ export default function SelectionPanel() {
               data-tl-price-model-priced={m.priced ? '1' : '0'}
               title={
                 m.priced
-                  ? `${m.model} · 输入 ${m.tokens.input} / 输出 ${m.tokens.output} / 缓存读 ${m.tokens.cacheRead} / 缓存写 ${m.tokens.cacheWrite} · ${m.cost} ${m.currency} · ${m.source}（有效期 ${m.effectiveFrom}）`
-                  : `${m.model} · 缺价（${m.reason}），不计入已定价小计 · 未覆盖 ${m.tokens.total} Token`
+                  ? `${m.model} · 输入 ${m.tokens.input} / 输出 ${m.tokens.output} / 缓存读 ${m.tokens.cacheRead} / 缓存写 ${m.tokens.cacheWrite} · ${m.cost} ${m.currency} · ${m.source}（${m.effectiveFrom ? `生效 ${m.effectiveFrom}` : `核验 ${m.verifiedAt}`}${m.referenceEstimate ? '，参考估算' : ''}）· ${m.basis ?? ''}`
+                  : `${m.model} · 缺价（${
+                      m.reason === 'cache_write_ttl_unconfirmed'
+                        ? '缓存写期限未确认'
+                        : m.reason === 'price_incomplete'
+                          ? '分项价格不全'
+                          : '未核实价格'
+                    }），不计入已定价小计 · 未覆盖 ${m.tokens.total} Token${
+                      m.unitPrices?.cacheWrite5m != null || m.unitPrices?.cacheWrite1h != null
+                        ? ` · 5 分钟写 ${m.unitPrices.cacheWrite5m ?? '—'}/1 小时写 ${m.unitPrices.cacheWrite1h ?? '—'}（需期限）`
+                        : ''
+                    } · ${m.source ?? ''}（${m.effectiveFrom ? `生效 ${m.effectiveFrom}` : `核验 ${m.verifiedAt ?? '未知'}`}${m.referenceEstimate ? '，参考估算' : ''}）`
               }
             >
               {m.model} {fmtTok(m.tokens.total)} · {m.priced ? `${m.currency} ${m.cost}` : '缺价'}
@@ -192,6 +209,11 @@ export default function SelectionPanel() {
           {data.coordinator.events > 0 ? (
             <span>
               协调者估算 {fmtTok(data.coordinator.usage.total)} Token（{data.coordinator.events} 条，单列）
+            </span>
+          ) : null}
+          {pricing ? (
+            <span className="tl-sel-price-basis" data-tl-pricing-basis="1">
+              价格范围与依据：{pricing.basis}
             </span>
           ) : null}
           {data.gaps.map((g, i) => (

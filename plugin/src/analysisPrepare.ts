@@ -72,8 +72,9 @@ export function buildAnalysisSummaryText(input: {
       `【时间选区】[${w.start}, ${w.end}) 左闭右开 · 截止 ${cutoff}${w.clippedByAsOf ? '（已按截止截断）' : ''} · Worker ${fmtTokens(u.total)} Token（新增输入 ${fmtTokens(u.input)} · 输出 ${fmtTokens(u.output)} · 缓存读 ${fmtTokens(u.cacheRead)} · 缓存写 ${fmtTokens(u.cacheWrite)} · 命中率 ${u.cacheHitRate}% · ${u.turns} 轮）· 累计起点 ${fmtTokens(selection.cumulativeStart.total)} → 窗口后累计 ${fmtTokens(selection.cumulativeEnd.total)}`
     )
     const p = selection.pricing
+    const priceDate = p.effectiveFrom ? `生效日期 ${p.effectiveFrom}` : `核验日期 ${p.verifiedAt}`
     lines.push(
-      `【选区价格】${p.source}（${p.catalogVersion}，有效日期 ${p.effectiveFrom}）· ${p.currency} 已定价小计 ${p.pricedSubtotal}（${p.pricedModels.length > 0 ? p.pricedModels.join('、') : '无'}）· 未定价 ${p.unpricedModels.length > 0 ? p.unpricedModels.join('、') : '无'}（未覆盖 ${fmtTokens(p.uncoveredTokens)} Token）`
+      `【选区价格】${p.source}（${p.catalogVersion}，${priceDate}${p.referenceEstimate ? '，参考估算' : ''}）· 范围与依据：${p.basis} · ${p.currency} 已定价小计 ${p.pricedSubtotal}（${p.pricedModels.length > 0 ? p.pricedModels.join('、') : '无'}）· 未定价 ${p.unpricedModels.length > 0 ? p.unpricedModels.join('、') : '无'}（未覆盖 ${fmtTokens(p.uncoveredTokens)} Token）`
     )
     if (selection.background.usage.length > 0) {
       lines.push(

@@ -4,10 +4,12 @@
 // linkage (non-causal) and background evidence outside the window listed separately.
 
 import {
+  MODEL_PRICING_BASIS,
   MODEL_PRICING_CATALOG_VERSION,
   MODEL_PRICING_EFFECTIVE_FROM,
   MODEL_PRICING_SOURCE,
   MODEL_PRICING_SOURCE_URL,
+  MODEL_PRICING_VERIFIED_AT,
   lookupModelPrice
 } from './modelPricing.mjs'
 
@@ -103,14 +105,17 @@ function emptyPricing(note) {
     catalogVersion: MODEL_PRICING_CATALOG_VERSION,
     source: MODEL_PRICING_SOURCE,
     sourceUrl: MODEL_PRICING_SOURCE_URL,
+    basis: MODEL_PRICING_BASIS,
     effectiveFrom: MODEL_PRICING_EFFECTIVE_FROM,
+    verifiedAt: MODEL_PRICING_VERIFIED_AT,
+    referenceEstimate: true,
     models: [],
     pricedSubtotal: 0,
     pricedModels: [],
     unpricedModels: [],
     uncoveredTokens: 0,
     uncoveredTurns: 0,
-    note: note || '仅汇总已定价模型的小计；缺价模型不计入金额，也不按零价处理。'
+    note: note || '仅汇总已定价模型的小计；缺价、分项价格不全或缓存写期限未确认的模型不计入金额，也不按零价处理。'
   }
 }
 
@@ -154,9 +159,12 @@ function buildPricing(events) {
         priced: false,
         currency: null,
         unitPrices: null,
-        source: null,
-        sourceUrl: null,
-        effectiveFrom: null,
+        source: lookup.source,
+        sourceUrl: lookup.sourceUrl,
+        basis: lookup.basis,
+        effectiveFrom: lookup.effectiveFrom,
+        verifiedAt: lookup.verifiedAt,
+        referenceEstimate: lookup.referenceEstimate,
         catalogVersion: lookup.catalogVersion,
         cost: null,
         reason: lookup.reason || 'price_missing'
@@ -164,12 +172,13 @@ function buildPricing(events) {
       continue
     }
     const up = lookup.unitPrices
+    const ttlUnconfirmed = tokens.cacheWrite > 0 && !finite(up.cacheWrite) && lookup.cacheWriteTtlRequired
     const needsMissingPrice =
       (tokens.input > 0 && !finite(up.input)) ||
       (tokens.output > 0 && !finite(up.output)) ||
       (tokens.cacheRead > 0 && !finite(up.cacheRead)) ||
-      (tokens.cacheWrite > 0 && !finite(up.cacheWrite))
-    if (needsMissingPrice) {
+      (!ttlUnconfirmed && tokens.cacheWrite > 0 && !finite(up.cacheWrite))
+    if (ttlUnconfirmed || needsMissingPrice) {
       unpricedModels.push(tokens.model)
       uncoveredTokens += tokens.total
       uncoveredTurns += tokens.turns
@@ -177,14 +186,17 @@ function buildPricing(events) {
         model: tokens.model,
         tokens,
         priced: false,
-        currency: null,
-        unitPrices: null,
+        currency: lookup.currency,
+        unitPrices: up,
         source: lookup.source,
         sourceUrl: lookup.sourceUrl,
+        basis: lookup.basis,
         effectiveFrom: lookup.effectiveFrom,
+        verifiedAt: lookup.verifiedAt,
+        referenceEstimate: lookup.referenceEstimate,
         catalogVersion: lookup.catalogVersion,
         cost: null,
-        reason: 'price_incomplete'
+        reason: ttlUnconfirmed ? 'cache_write_ttl_unconfirmed' : 'price_incomplete'
       })
       continue
     }
@@ -192,7 +204,7 @@ function buildPricing(events) {
       (tokens.input / 1e6) * up.input +
       (tokens.output / 1e6) * up.output +
       (tokens.cacheRead / 1e6) * up.cacheRead +
-      (tokens.cacheWrite / 1e6) * (up.cacheWrite ?? 0)
+      (tokens.cacheWrite / 1e6) * up.cacheWrite
     pricedSubtotalRaw += costRaw
     pricedModels.push(tokens.model)
     models.push({
@@ -203,7 +215,10 @@ function buildPricing(events) {
       unitPrices: up,
       source: lookup.source,
       sourceUrl: lookup.sourceUrl,
+      basis: lookup.basis,
       effectiveFrom: lookup.effectiveFrom,
+      verifiedAt: lookup.verifiedAt,
+      referenceEstimate: lookup.referenceEstimate,
       catalogVersion: lookup.catalogVersion,
       cost: round6(costRaw),
       reason: null
@@ -215,7 +230,10 @@ function buildPricing(events) {
     catalogVersion: MODEL_PRICING_CATALOG_VERSION,
     source: MODEL_PRICING_SOURCE,
     sourceUrl: MODEL_PRICING_SOURCE_URL,
+    basis: MODEL_PRICING_BASIS,
     effectiveFrom: MODEL_PRICING_EFFECTIVE_FROM,
+    verifiedAt: MODEL_PRICING_VERIFIED_AT,
+    referenceEstimate: true,
     models,
     pricedSubtotal: round6(pricedSubtotalRaw),
     pricedModels,
@@ -224,8 +242,8 @@ function buildPricing(events) {
     uncoveredTurns,
     note:
       unpricedModels.length > 0
-        ? '仅汇总已定价模型的小计；缺价模型不计入金额，也不按零价处理。'
-        : '全部选区模型均有价格来源，金额为按分项单价估算的已定价小计。'
+        ? '仅汇总已定价模型的小计；缺价、分项价格不全或缓存写期限未确认的模型不计入金额，也不按零价处理。'
+        : '全部选区模型均有价格来源，金额为按分项公开单价计算的参考估算小计。'
   }
 }
 

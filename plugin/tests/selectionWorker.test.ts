@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert'
-import { rmSync } from 'node:fs'
+import { appendFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -266,6 +266,159 @@ test('selection snapshot query, read-only CLI and report agree on the same windo
     assert.equal(subReport.data.selection!.usage.total, subQuery.data.usage.total)
     // [09:15:00,09:15:30): Claude 1,100 + 540 + Codex 650 = 2,290 across the Run scope; other providers are outside.
     assert.equal(subQuery.data.usage.total, 2290)
+  } finally {
+    await mounted.worker.deactivate()
+    mounted.runtimeHolder.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+test('selection pricing stays identical across Worker, read-only CLI and report with fixed amounts and unknown suffixes', async () => {
+  const env = evidenceFixture()
+  if (!env) return
+  appendFileSync(
+    env.claudeFile,
+    [
+      {
+        type: 'assistant',
+        requestId: 'req-price-opus45',
+        timestamp: env.iso(env.at(9, 42, 0)),
+        message: {
+          id: 'm-price-opus45',
+          model: 'claude-opus-4-5',
+          role: 'assistant',
+          usage: { input_tokens: 1_000_000, output_tokens: 100_000, cache_read_input_tokens: 200_000 },
+          content: []
+        }
+      },
+      {
+        type: 'assistant',
+        requestId: 'req-price-unknown-suffix',
+        timestamp: env.iso(env.at(9, 42, 30)),
+        message: {
+          id: 'm-price-unknown-suffix',
+          model: 'claude-opus-4-5-unknown',
+          role: 'assistant',
+          usage: { input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0 },
+          content: []
+        }
+      },
+      {
+        type: 'assistant',
+        requestId: 'req-price-ttl',
+        timestamp: env.iso(env.at(9, 43, 0)),
+        message: {
+          id: 'm-price-ttl',
+          model: 'claude-sonnet-4-5',
+          role: 'assistant',
+          usage: {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 100_000
+          },
+          content: []
+        }
+      }
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+    'utf8'
+  )
+  const mounted = await mountEvidenceWorker(env)
+  try {
+    const created = await mounted.worker.request('snapshot.create', {
+      kind: 'selection',
+      runId: 'run_r1',
+      windowStart: env.at(9, 41, 30),
+      windowEnd: env.at(9, 43, 30),
+      timezone: 'Asia/Shanghai'
+    } satisfies SnapshotCreateInput)
+    const snapshotId = created.meta.snapshotId
+    const revision = created.meta.versions.revision
+    const query = (await mounted.worker.request('snapshot.query', {
+      snapshotId,
+      revision,
+      kind: 'selection',
+      dispatchId: 'ctx_claude',
+      granularity: 'events'
+    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotSelectionData>
+    assert.equal(query.data.usage.total, 3_400_000)
+    const pricing = query.data.pricing
+    assert.equal(pricing.currency, 'USD')
+    assert.equal(pricing.sourceUrl, 'https://platform.claude.com/docs/en/about-claude/pricing')
+    assert.equal(pricing.effectiveFrom, null)
+    assert.equal(pricing.verifiedAt, '2026-12-26')
+    assert.equal(pricing.referenceEstimate, true)
+    assert.ok(pricing.basis.includes('标准'))
+    // Fixed expected amount: Opus 4.5 1M input ($5) + 0.1M output ($2.5) + 0.2M cache read ($0.1) = $7.6.
+    assert.equal(pricing.pricedSubtotal, 7.6)
+    assert.deepEqual(pricing.pricedModels, ['claude-opus-4-5'])
+    assert.deepEqual(pricing.unpricedModels, ['claude-sonnet-4-5', 'claude-opus-4-5-unknown'])
+    assert.equal(pricing.uncoveredTokens, 2_100_000)
+    assert.equal(pricing.uncoveredTurns, 2)
+    const opus45 = pricing.models.find((m) => m.model === 'claude-opus-4-5')!
+    assert.equal(opus45.priced, true)
+    assert.equal(opus45.cost, 7.6)
+    assert.equal(opus45.effectiveFrom, null)
+    assert.equal(opus45.verifiedAt, '2026-12-26')
+    assert.equal(opus45.referenceEstimate, true)
+    assert.equal(opus45.unitPrices!.cacheWrite, null)
+    assert.equal(opus45.unitPrices!.cacheWrite5m, 6.25)
+    assert.equal(opus45.unitPrices!.cacheWrite1h, 10)
+    const suffix = pricing.models.find((m) => m.model === 'claude-opus-4-5-unknown')!
+    assert.equal(suffix.priced, false)
+    assert.equal(suffix.reason, 'price_missing')
+    assert.equal(suffix.unitPrices, null)
+    const ttl = pricing.models.find((m) => m.model === 'claude-sonnet-4-5')!
+    assert.equal(ttl.priced, false)
+    assert.equal(ttl.reason, 'cache_write_ttl_unconfirmed')
+    assert.equal(ttl.cost, null)
+    assert.equal(ttl.unitPrices!.cacheWrite, null)
+    assert.equal(ttl.unitPrices!.cacheWrite5m, 3.75)
+    assert.equal(ttl.unitPrices!.cacheWrite1h, 6)
+
+    // Read-only CLI returns the exact same selection envelope, pricing included.
+    const cli = await cliJson<SnapshotQueryResponse<SnapshotSelectionData>>([
+      'selection',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      snapshotId,
+      '--revision',
+      String(revision),
+      '--dispatch',
+      'ctx_claude'
+    ])
+    assert.deepEqual(cli, JSON.parse(JSON.stringify(query)))
+
+    // Report embeds the same pricing object and states source, verification date, reference estimate and missing reasons.
+    const reportResp = (await mounted.worker.request('snapshot.report', {
+      snapshotId,
+      revision,
+      questionType: 'Token'
+    })) as SnapshotReportResponse
+    assert.ok(reportResp.data.selection)
+    assert.deepEqual(reportResp.data.selection!.pricing, pricing)
+    const reportText = JSON.stringify(reportResp.data)
+    assert.ok(reportText.includes('https://platform.claude.com/docs/en/about-claude/pricing'))
+    assert.ok(reportText.includes('核验日期 2026-12-26'))
+    assert.ok(reportText.includes('参考估算'))
+    assert.ok(reportText.includes('缓存写期限未确认'))
+    assert.ok(reportResp.data.markdown.includes('7.6'))
+    assert.ok(reportResp.data.markdown.includes('USD 已定价小计 7.6'))
+    const cliReport = await cliJson<SnapshotReportResponse>([
+      'report',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      snapshotId,
+      '--revision',
+      String(revision),
+      '--question-type',
+      'Token'
+    ])
+    assert.deepEqual(cliReport, JSON.parse(JSON.stringify(reportResp)))
   } finally {
     await mounted.worker.deactivate()
     mounted.runtimeHolder.current?.dispose()

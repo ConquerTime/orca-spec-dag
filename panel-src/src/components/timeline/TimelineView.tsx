@@ -1,12 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import type {
- 	TimelineDispatch,
-	TimelineLane,
-	TimelineNode,
-	TimelinePayload,
-	TimelineRange,
-	TimelineTask
+  TimelineDispatch,
+  TimelineLane,
+  TimelineNode,
+  TimelinePayload,
+  TimelineRange,
+  TimelineTask
 } from '../../../../plugin/src/protocol'
 import {
   dashboardActions,

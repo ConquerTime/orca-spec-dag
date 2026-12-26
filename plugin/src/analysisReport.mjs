@@ -677,10 +677,26 @@ export function buildAnalysisReport(input) {
     if (pricing) {
       const pricedNames = Array.isArray(pricing.pricedModels) ? pricing.pricedModels : []
       const unpricedNames = Array.isArray(pricing.unpricedModels) ? pricing.unpricedModels : []
+      const priceDate = pricing.effectiveFrom
+        ? `生效日期 ${sanitizeReportText(pricing.effectiveFrom, 40)}`
+        : `核验日期 ${sanitizeReportText(pricing.verifiedAt ?? '未知', 40)}`
+      const estimateText = pricing.referenceEstimate ? '，参考估算' : ''
+      const unpricedDetail = (Array.isArray(pricing.models) ? pricing.models : [])
+        .filter((m) => m && m.priced === false)
+        .map((m) => {
+          const reason =
+            m.reason === 'cache_write_ttl_unconfirmed'
+              ? '缓存写期限未确认'
+              : m.reason === 'price_incomplete'
+                ? '分项价格不全'
+                : '未核实价格'
+          return `${sanitizeReportText(m.model ?? '未知模型', 60)}（${reason}，未覆盖 ${formatTokens(m.tokens?.total ?? 0)} Token）`
+        })
+        .join('、')
       addItem(
         'tokens',
         pricedNames.length > 0 || unpricedNames.length === 0 ? 'verified' : 'unknown',
-        `模型价格来源：${sanitizeReportText(pricing.source ?? '未知来源', 80)}（目录 ${sanitizeReportText(pricing.catalogVersion ?? '未知', 40)}，有效日期 ${sanitizeReportText(pricing.effectiveFrom ?? '未知', 40)}）；${pricing.currency ?? 'USD'} 已定价小计 ${pricing.pricedSubtotal ?? 0}（${pricedNames.length > 0 ? pricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}）；未定价模型 ${unpricedNames.length > 0 ? unpricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}（未覆盖 ${formatTokens(pricing.uncoveredTokens ?? 0)} Token / ${pricing.uncoveredTurns ?? 0} 轮）。${sanitizeReportText(pricing.note ?? '', 160)}`,
+        `模型价格来源：${sanitizeReportText(pricing.source ?? '未知来源', 100)}（目录 ${sanitizeReportText(pricing.catalogVersion ?? '未知', 40)}，${priceDate}${estimateText}；范围与依据：${sanitizeReportText(pricing.basis ?? '未知', 240)}）；${pricing.currency ?? 'USD'} 已定价小计 ${pricing.pricedSubtotal ?? 0}（${pricedNames.length > 0 ? pricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}）；未定价模型 ${unpricedNames.length > 0 ? unpricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}（未覆盖 ${formatTokens(pricing.uncoveredTokens ?? 0)} Token / ${pricing.uncoveredTurns ?? 0} 轮${unpricedDetail ? `：${unpricedDetail}` : ''}）。${sanitizeReportText(pricing.note ?? '', 160)}`,
         ['selection:pricing']
       )
     }

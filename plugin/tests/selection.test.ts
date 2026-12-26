@@ -212,7 +212,9 @@ test('selection lists out-of-window background separately and never counts it', 
 
 test('selection pricing exposes source, priced subtotal only, and unpriced coverage', () => {
   const turns = [
-    workerTurn('t-priced', 1050, { input: 1_000_000, output: 100_000, cacheRead: 200_000, cacheWrite: 50_000 }, 'claude-sonnet-4-5'),
+    // Sonnet 4.5 official standard price: $3 input, $15 output, $0.30 cache read per 1M tokens.
+    // 1M input + 0.1M output + 0.2M cache read = 3 + 1.5 + 0.06 = $4.56 fixed expected amount.
+    workerTurn('t-priced', 1050, { input: 1_000_000, output: 100_000, cacheRead: 200_000 }, 'claude-sonnet-4-5'),
     workerTurn('t-missing', 1100, { input: 500_000, output: 10_000 }, 'mystery-model-x')
   ]
   const data = buildSelectionData({
@@ -227,24 +229,23 @@ test('selection pricing exposes source, priced subtotal only, and unpriced cover
   assert.equal(pricing.currency, 'USD')
   assert.equal(pricing.unit, 'per_1M_tokens')
   assert.ok(pricing.source.length > 0)
-  assert.ok(pricing.sourceUrl.startsWith('http'))
-  assert.ok(pricing.effectiveFrom.length > 0)
+  assert.equal(pricing.sourceUrl, 'https://platform.claude.com/docs/en/about-claude/pricing')
+  assert.equal(pricing.effectiveFrom, null)
+  assert.equal(pricing.verifiedAt, '2026-12-26')
+  assert.equal(pricing.referenceEstimate, true)
+  assert.ok(pricing.basis.includes('标准'))
   assert.ok(pricing.catalogVersion.length > 0)
   const priced = pricing.models.find((m) => m.model === 'claude-sonnet-4-5')!
   const missing = pricing.models.find((m) => m.model === 'mystery-model-x')!
   assert.equal(priced.priced, true)
+  assert.equal(priced.cost, 4.56)
   assert.equal(missing.priced, false)
   assert.equal(missing.cost, null)
   assert.equal(missing.reason, 'price_missing')
   assert.ok(priced.unitPrices)
-  assert.ok(priced.source && priced.effectiveFrom)
-  const expectedCost =
-    (priced.tokens.input / 1e6) * priced.unitPrices!.input! +
-    (priced.tokens.output / 1e6) * priced.unitPrices!.output! +
-    (priced.tokens.cacheRead / 1e6) * priced.unitPrices!.cacheRead! +
-    (priced.tokens.cacheWrite / 1e6) * priced.unitPrices!.cacheWrite!
-  assert.equal(priced.cost, Math.round(expectedCost * 1e6) / 1e6)
-  assert.equal(pricing.pricedSubtotal, priced.cost)
+  assert.ok(priced.source && priced.basis && priced.verifiedAt === '2026-12-26')
+  assert.equal(priced.effectiveFrom, null)
+  assert.equal(pricing.pricedSubtotal, 4.56)
   assert.deepEqual(pricing.pricedModels, ['claude-sonnet-4-5'])
   assert.deepEqual(pricing.unpricedModels, ['mystery-model-x'])
   assert.equal(pricing.uncoveredTokens, 510_000)

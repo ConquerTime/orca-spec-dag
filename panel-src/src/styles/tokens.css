@@ -3075,3 +3075,4 @@ html.light .tl-sel-marker-row { background: rgba(248, 250, 252, 0.8); }
   .detail-view { padding: 12px; }
   .rd-runtime-grid { grid-template-columns: 1fr; }
 }
+.tl-sel-price-basis { color: var(--text-dim); font-size: 8.5px; line-height: 1.4; }
