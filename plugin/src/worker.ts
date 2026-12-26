@@ -96,7 +96,9 @@ import {
   type RunOption,
   type SnapshotAccessCaller,
   type SnapshotCreateInput,
+  type SnapshotEvidenceTrustDecision,
   type SnapshotEvidenceTrustPort,
+  type SnapshotEvidenceTrustRequest,
   type SpecStepsPayload,
   type SyncFreshness,
   type SyncPatchEvent,
@@ -117,6 +119,31 @@ import {
 const MAX_POST_BYTES = 200 * 1024
 const DEFAULT_WATCH_DEBOUNCE_MS = 1500
 const DEFAULT_IDLE_TEARDOWN_MS = 10_000
+const MAX_PANEL_BINDINGS = 128
+const PANEL_CONTRIBUTION_BY_SURFACE: Record<'panel' | 'editor', string> = {
+  panel: 'spec-dag',
+  editor: 'spec-dag-tab'
+}
+
+type ValidPluginPanel = { id: string; surface: 'panel' | 'editor'; contributionId: string }
+type CreatorPanelBinding = {
+  panelId: string
+  surface: 'panel' | 'editor'
+  contributionId: string
+  revision: number
+  dataVersion: string
+  scopeJson: string
+}
+
+function validPluginPanel(panel: unknown): ValidPluginPanel | null {
+  if (!panel || typeof panel !== 'object') return null
+  const candidate = panel as { id?: unknown; surface?: unknown; contributionId?: unknown }
+  if (typeof candidate.id !== 'string' || !candidate.id.trim()) return null
+  if (candidate.surface !== 'panel' && candidate.surface !== 'editor') return null
+  if (typeof candidate.contributionId !== 'string' || !candidate.contributionId.trim()) return null
+  if (PANEL_CONTRIBUTION_BY_SURFACE[candidate.surface] !== candidate.contributionId) return null
+  return { id: candidate.id, surface: candidate.surface, contributionId: candidate.contributionId }
+}
 
 export type WorkerRuntimeDeps = {
   orcaAppDir?: string
@@ -322,6 +349,134 @@ export function createWorkerRuntime(
 
   const disposables: Disposable[] = []
   const activePanels = new Map<string, { surface: 'panel' | 'editor'; lastSeenAt: number }>()
+  const panelBindings = new Map<string, CreatorPanelBinding>()
+
+  function rememberPanelBinding(
+    snapshotId: string,
+    panel: ValidPluginPanel,
+    meta: { versions: { revision: number; dataVersion: string }; scope: unknown }
+  ): void {
+    panelBindings.delete(snapshotId)
+    panelBindings.set(snapshotId, {
+      panelId: panel.id,
+      surface: panel.surface,
+      contributionId: panel.contributionId,
+      revision: meta.versions.revision,
+      dataVersion: meta.versions.dataVersion,
+      scopeJson: JSON.stringify(meta.scope)
+    })
+    while (panelBindings.size > MAX_PANEL_BINDINGS) {
+      const oldest = panelBindings.keys().next().value
+      if (oldest === undefined) break
+      panelBindings.delete(oldest)
+    }
+  }
+
+  function forgetPanelBindings(panelId?: string | null): void {
+    if (!panelId) {
+      panelBindings.clear()
+      return
+    }
+    for (const [snapshotId, binding] of panelBindings) {
+      if (binding.panelId === panelId) panelBindings.delete(snapshotId)
+    }
+  }
+
+  const creatorPanelTrust: SnapshotEvidenceTrustPort = {
+    verify(request: SnapshotEvidenceTrustRequest): SnapshotEvidenceTrustDecision {
+      const caller = validPluginPanel({
+        id: request.caller.panelId,
+        surface: request.caller.surface,
+        contributionId: request.caller.contributionId
+      })
+      if (!caller) {
+        return {
+          verified: false,
+          reason: 'caller_not_attested',
+          message: '宿主未提供本插件有效的面板或编辑器调用上下文'
+        }
+      }
+      if (
+        request.operation !== request.target.kind ||
+        (request.operation !== 'waterfall' && request.operation !== 'sequence')
+      ) {
+        return {
+          verified: false,
+          reason: 'panel_operation_not_allowed',
+          message: '创建面板绑定仅允许读取脱敏执行瀑布与通信时序，不开放追踪或证据正文'
+        }
+      }
+      const binding = panelBindings.get(request.snapshot.snapshotId)
+      if (!binding) {
+        return {
+          verified: false,
+          reason: 'panel_not_bound',
+          message: '该快照不是由当前仍打开的面板在本 Worker 生命周期内创建，请重新固定范围'
+        }
+      }
+      if (
+        binding.panelId !== caller.id ||
+        binding.surface !== caller.surface ||
+        binding.contributionId !== caller.contributionId
+      ) {
+        return {
+          verified: false,
+          reason: 'caller_not_attested',
+          message: '调用方不是创建该快照的同一面板实例'
+        }
+      }
+      let scopeJson = ''
+      try {
+        scopeJson = JSON.stringify(request.snapshot.scope)
+      } catch {
+        scopeJson = ''
+      }
+      if (
+        binding.revision !== request.snapshot.revision ||
+        binding.dataVersion !== request.snapshot.dataVersion ||
+        binding.scopeJson !== scopeJson
+      ) {
+        return {
+          verified: false,
+          reason: 'scope_binding_mismatch',
+          message: '快照版本、数据版本或范围与创建面板绑定的范围不一致'
+        }
+      }
+      const scope = request.snapshot.scope
+      const target = request.target
+      if (target.kind === 'waterfall') {
+        const dispatchId = target.filters.dispatchId
+        if (dispatchId !== null && !scope.dispatchIds.includes(dispatchId)) {
+          return {
+            verified: false,
+            reason: 'scope_binding_mismatch',
+            message: '筛选派发超出固定快照范围'
+          }
+        }
+      }
+      if (target.kind === 'sequence') {
+        const filters = target.filters
+        if (filters.dispatchId !== null && !scope.dispatchIds.includes(filters.dispatchId)) {
+          return {
+            verified: false,
+            reason: 'scope_binding_mismatch',
+            message: '筛选派发超出固定快照范围'
+          }
+        }
+        const crossWindow =
+          (filters.windowStart !== null && scope.windowStart !== null && filters.windowStart < scope.windowStart) ||
+          (filters.windowEnd !== null && scope.windowEnd !== null && filters.windowEnd > scope.windowEnd)
+        if (crossWindow) {
+          return {
+            verified: false,
+            reason: 'scope_binding_mismatch',
+            message: '查询窗口超出固定快照范围'
+          }
+        }
+      }
+      return { verified: true, method: 'creator-panel-binding' }
+    }
+  }
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
   let rev = 0
@@ -978,6 +1133,7 @@ export function createWorkerRuntime(
       const panelId = ctx?.panel?.id
       if (panelId) activePanels.delete(panelId)
       else activePanels.clear()
+      forgetPanelBindings(panelId)
       if (activePanels.size === 0) scheduleIdleTeardown()
       return { ok: true as const }
     })
@@ -1484,13 +1640,19 @@ export function createWorkerRuntime(
   }
 
   disposables.push(
-    orca.panels.handle('snapshot.create', async (input) => {
+    orca.panels.handle('snapshot.create', async (input, context) => {
       const built = await resolveSnapshotContext(input)
       // Authorization is never accepted from panel input or stored in the readable index.
-      return persistSnapshot(snapshotIndexDir, built)
+      const created = persistSnapshot(snapshotIndexDir, built)
+      const panel = validPluginPanel(context?.panel)
+      if (panel) rememberPanelBinding(created.meta.snapshotId, panel, created.meta)
+      return created
     })
   )
   const evidenceTrust = deps?.evidenceTrust ?? null
+  // An explicit host/Worker trust port is authoritative: its denial is never bypassed by the
+  // default creator-panel binding. Without one, the in-memory creator binding is the only port.
+  const queryTrust = evidenceTrust ?? creatorPanelTrust
   disposables.push(
     orca.panels.handle('snapshot.query', async (input, context) => {
       const caller: SnapshotAccessCaller = {
@@ -1501,7 +1663,7 @@ export function createWorkerRuntime(
       return querySnapshot(snapshotIndexDir, input, {
         readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds),
         caller,
-        ...(evidenceTrust ? { verifyEvidenceAccess: (request) => evidenceTrust.verify(request) } : {})
+        verifyEvidenceAccess: (request) => queryTrust.verify(request)
       })
     })
   )
@@ -1520,8 +1682,18 @@ export function createWorkerRuntime(
     })
   )
   disposables.push(orca.panels.handle('snapshot.status', async () => snapshotIndexStatus(snapshotIndexDir)))
-  disposables.push(orca.panels.handle('snapshot.initialize', async () => initializeSnapshotIndex(snapshotIndexDir)))
-  disposables.push(orca.panels.handle('snapshot.rebuild', async () => rebuildSnapshotIndex(snapshotIndexDir)))
+  disposables.push(
+    orca.panels.handle('snapshot.initialize', async () => {
+      forgetPanelBindings()
+      return initializeSnapshotIndex(snapshotIndexDir)
+    })
+  )
+  disposables.push(
+    orca.panels.handle('snapshot.rebuild', async () => {
+      forgetPanelBindings()
+      return rebuildSnapshotIndex(snapshotIndexDir)
+    })
+  )
 
   disposables.push(
     orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
@@ -1579,6 +1751,7 @@ export function createWorkerRuntime(
       clearIdleTimer()
       watcher.stop()
       activePanels.clear()
+      forgetPanelBindings()
       for (const d of disposables) {
         try {
           d.dispose()
