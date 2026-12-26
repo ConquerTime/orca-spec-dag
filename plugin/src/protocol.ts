@@ -1202,6 +1202,239 @@ export type PeerBenchmarksPayload = {
   note: string
 }
 
+// ── 优化前后对比：两组筛选、实际样本、分布与质量差异 ──────────────────────
+
+export type ComparisonStrategy = 'single_pass' | 'multi_dispatch' | 'retry_rework' | 'no_dispatch' | 'unknown'
+
+export type ComparisonGroupFilter = {
+  /** 左闭右开时段 [windowStart, windowEnd)，秒；null 表示不限。 */
+  windowStart: number | null
+  windowEnd: number | null
+  /** 空数组表示不限；多选时取交集（任务任一值命中即可）。 */
+  models: string[]
+  agents: string[]
+  strategies: ComparisonStrategy[]
+  /** 多选任务 taskKey（runId::taskId）；为空表示按其他条件筛选。 */
+  taskKeys: string[]
+  taskTypes: StepCategory[]
+}
+
+export type ComparisonGroupInput = {
+  label: string
+  filter: ComparisonGroupFilter
+}
+
+export type ComparisonLoadInput = {
+  entityKind?: EntityKind
+  botName?: string
+  projectKey?: string
+  timezone?: string | null
+  forceRefresh?: boolean
+  groupA: ComparisonGroupInput
+  groupB: ComparisonGroupInput
+}
+
+export type ComparisonSample = {
+  taskKey: string
+  runId: string
+  taskId: string
+  title: string
+  taskType: StepCategory
+  taskTypeLabel: string
+  depsCount: number
+  completionCondition: string
+  incomplete: boolean
+  included: boolean
+  exclusionReasons: string[]
+  durationSec: number | null
+  tokens: number | null
+  tokensPartial: boolean
+  models: string[]
+  agents: string[]
+  strategy: ComparisonStrategy
+  strategyLabel: string
+  failed: boolean
+  failedDispatchCount: number
+  rework: boolean
+  firstPass: boolean
+  firstPassReason: string
+  /** null 表示缺少重开事件记录（未知），不得当作未重开。 */
+  reopened: boolean | null
+  reopenNote: string
+}
+
+export type ComparisonDistribution = {
+  count: number
+  median: number | null
+  p90: number | null
+}
+
+export type ComparisonRate = {
+  numerator: number
+  denominator: number
+  pct: number | null
+  note: string | null
+}
+
+export type ComparisonGroupResult = {
+  key: 'A' | 'B'
+  label: string
+  filter: ComparisonGroupFilter
+  filterDescriptions: string[]
+  scopeLabel: string
+  windowStart: number | null
+  windowEnd: number | null
+  sampleCount: number
+  includedCount: number
+  incompleteCount: number
+  excludedCount: number
+  missingCount: number
+  durationSec: ComparisonDistribution
+  tokens: ComparisonDistribution
+  firstPass: ComparisonRate
+  failed: { count: number; rate: ComparisonRate }
+  failedDispatches: number
+  rework: { count: number; rate: ComparisonRate }
+  reopen: {
+    reopened: number | null
+    recorded: number
+    unknown: number
+    rate: ComparisonRate | null
+    note: string
+  }
+  models: string[]
+  agents: string[]
+  strategies: Array<{ strategy: ComparisonStrategy; label: string; count: number }>
+  taskTypes: Array<{ taskType: StepCategory; label: string; count: number }>
+  depsMedian: number | null
+  limits: string[]
+  missingReasons: string[]
+  samples: ComparisonSample[]
+}
+
+export type ComparisonContinuousDelta = {
+  metric: 'durationMedian' | 'durationP90' | 'tokensMedian' | 'tokensP90'
+  kind: 'pct_change'
+  unit: 'sec' | 'tokens'
+  baseline: number | null
+  candidate: number | null
+  absoluteDelta: number | null
+  /** 百分比变化 (后 − 前) ÷ 前 × 100；前值为零或缺失时为 null，仅展示绝对变化。 */
+  deltaPct: number | null
+  note: string | null
+}
+
+export type ComparisonRateDelta = {
+  metric: 'firstPass' | 'failedRate' | 'reworkRate' | 'reopenRate'
+  kind: 'pp_diff'
+  unit: 'pct'
+  baseline: number | null
+  candidate: number | null
+  /** 百分点差（后 − 前），不是百分比变化。 */
+  deltaPp: number | null
+  note: string | null
+}
+
+export type ComparisonCountDelta = {
+  metric: 'failedCount' | 'reworkCount' | 'reopenCount' | 'incompleteCount'
+  kind: 'count_diff'
+  unit: 'count'
+  baseline: number | null
+  candidate: number | null
+  delta: number | null
+  note: string | null
+}
+
+export type ComparisonDelta = ComparisonContinuousDelta | ComparisonRateDelta | ComparisonCountDelta
+
+export type ComparisonQualityGuard = {
+  fasterGroup: 'A' | 'B' | null
+  candidateFaster: boolean
+  qualityRegressions: string[]
+  efficiencyClaimAllowed: boolean
+  reasons: string[]
+  note: string
+}
+
+export type ComparisonConfounderCode =
+  | 'complexity'
+  | 'sample_selection'
+  | 'strategy_change'
+  | 'model_change'
+  | 'agent_change'
+  | 'stats_version'
+  | 'sample_size'
+  | 'incomplete_samples'
+
+export type ComparisonConfounder = {
+  code: ComparisonConfounderCode
+  detected: boolean
+  label: string
+  message: string
+}
+
+export type ComparisonReportItem = {
+  label: '已验证事实' | '合理推断' | '数据不足'
+  confidence: 'verified' | 'inferred' | 'unknown'
+  text: string
+  evidence: string[]
+}
+
+export type ComparisonReport = {
+  schemaVersion: 1
+  language: 'zh-CN'
+  title: string
+  conclusion: ComparisonReportItem[]
+  confounders: ComparisonConfounder[]
+  causalityNote: string
+  verificationSuggestions: string[]
+  markdown: string
+}
+
+export type ComparisonAiHandoff = {
+  summary: string
+  question: string
+  prompt: string
+}
+
+export type ComparisonAvailableTask = {
+  taskKey: string
+  runId: string
+  taskId: string
+  title: string
+  taskType: StepCategory
+  taskTypeLabel: string
+  status: string
+  dispatchCount: number
+}
+
+export type ComparisonAvailable = {
+  models: string[]
+  agents: string[]
+  strategies: Array<{ value: ComparisonStrategy; label: string }>
+  taskTypes: Array<{ value: StepCategory; label: string }>
+  tasks: ComparisonAvailableTask[]
+}
+
+export type ComparisonPayload = {
+  projectKey: string | null
+  statsVersion: string
+  minSamples: number
+  scopeLabel: string
+  scopeNote: string
+  filterRules: string[]
+  pendingTokens: number
+  pendingEvents: number
+  available: ComparisonAvailable
+  groups: { A: ComparisonGroupResult; B: ComparisonGroupResult }
+  deltas: ComparisonDelta[]
+  qualityGuard: ComparisonQualityGuard
+  confounders: ComparisonConfounder[]
+  report: ComparisonReport
+  ai: ComparisonAiHandoff
+  note: string
+}
+
 export type OverviewTrendPoint = {
   key: string
   startSec: number
@@ -2044,6 +2277,7 @@ export type SnapshotTaskItem = {
   label: string
   status: string
   nodeStatus: NodeStatus
+  taskType?: StepCategory
   deps: SnapshotTaskDependency[]
   parentId: string | null
   createdAt: number | null
@@ -3126,6 +3360,7 @@ declare module 'orca' {
     'dashboard.load': { input: DashboardLoadInput; output: DashboardPayload }
     'timeline.load': { input: TimelineLoadInput; output: TimelinePayload }
     'overview.load': { input: OverviewLoadInput | undefined; output: OverviewPayload }
+    'comparison.load': { input: ComparisonLoadInput; output: ComparisonPayload }
     'requirement.detail': { input: RequirementDetailLoadInput; output: RequirementDetailPayload }
     'spec.steps': { input: SpecStepsInput; output: SpecStepsPayload }
     'task.detail': { input: TaskDetailInput; output: TaskDetailPayload }

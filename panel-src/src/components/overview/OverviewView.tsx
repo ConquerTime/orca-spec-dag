@@ -15,6 +15,7 @@ import { dashboardActions, useDashboardStore, type OverviewFilter } from '../../
 import { fmtDurLong, fmtTok, timelineRangeLabel } from '../../lib/format'
 import { Icon, alertIcon } from '../icons/Icon'
 import AnalysisEntryButtons from '../analysis/AnalysisEntryButtons'
+import OverviewComparisonSection from './OverviewComparisonSection'
 
 const RANGES: Array<[TimelineRange, string]> = [
   ['1h', '1小时'],
@@ -956,6 +957,7 @@ export default function OverviewView() {
 
               {ov.rankings ? <OverviewRankingSection ov={ov} /> : null}
               {ov.peerBenchmarks ? <OverviewPeerBenchmarkSection ov={ov} /> : null}
+              <OverviewComparisonSection ov={ov} />
 
               <section id="ov-requirements" className="ov-section" aria-label="需求列表">
                 <div className="ov-section-head">

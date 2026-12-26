@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { analyzeComponents, CLI_VERSION } from '../src/analysisComponents.mjs'
 import { buildAnalysisReport } from '../src/analysisReport.mjs'
+import { buildComparison } from '../src/comparison.mjs'
 import { buildSelectionData, paginateSelectionResponse, selectionReportProjection } from '../src/selection.mjs'
 
 const EXPECTED_SCHEMA_VERSION = 1
@@ -23,7 +24,7 @@ const TRACE_KINDS = ['tool', 'error', 'compaction', 'model_activity']
 const HOST_VERIFICATION_MESSAGE =
   '当前宿主无法核验调用方会话与授权范围；仅提供已脱敏摘要、任务与逐轮用量，不开放追踪与证据正文'
 
-const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|sequence|selection|evidence|report|components> [选项]
+const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|sequence|selection|evidence|report|compare|components> [选项]
        specdag-query --version
 
 说明:
@@ -58,6 +59,22 @@ const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|sequen
   --window-end <s>    选区右边界（不含，秒）
   --ref <ref>         evidence：待回源的事件引用
   --question-type <t> report：问题类型（综合复盘 / 耗时 / Token / 编排 / 重复劳动 / 自定义）
+  --a-label <label>   compare：A 组名称（默认 A 组）
+  --b-label <label>   compare：B 组名称（默认 B 组）
+  --a-window-start <s> compare：A 组左闭右开时段起点（秒）
+  --a-window-end <s>   compare：A 组左闭右开时段终点（秒）
+  --b-window-start <s> compare：B 组左闭右开时段起点（秒）
+  --b-window-end <s>   compare：B 组左闭右开时段终点（秒）
+  --a-model <m[,m]>   compare：A 组模型筛选（多选逗号分隔）
+  --b-model <m[,m]>   compare：B 组模型筛选
+  --a-agent <a[,a]>   compare：A 组 Agent 筛选
+  --b-agent <a[,a]>   compare：B 组 Agent 筛选
+  --a-strategy <s[,s]> compare：A 组编排策略筛选（single_pass/multi_dispatch/retry_rework/no_dispatch/unknown）
+  --b-strategy <s[,s]> compare：B 组编排策略筛选
+  --a-task <k[,k]>    compare：A 组多选任务 taskKey（runId::taskId）
+  --b-task <k[,k]>    compare：B 组多选任务 taskKey
+  --a-task-type <t[,t]> compare：A 组任务类型筛选
+  --b-task-type <t[,t]> compare：B 组任务类型筛选
   --max-chars <n>     evidence：片段裁剪上限（默认 400，范围 40-2000）
   --requester <id>    兼容保留；自报身份不建立授权
   --analysis <id>     兼容保留；仅持有分析标识不建立授权
@@ -102,6 +119,22 @@ function parseArgs(argv) {
     'ref',
     'max-chars',
     'question-type',
+    'a-label',
+    'b-label',
+    'a-window-start',
+    'a-window-end',
+    'b-window-start',
+    'b-window-end',
+    'a-model',
+    'b-model',
+    'a-agent',
+    'b-agent',
+    'a-strategy',
+    'b-strategy',
+    'a-task',
+    'b-task',
+    'a-task-type',
+    'b-task-type',
     'orca-dir',
     'claude-root',
     'codex-root'
@@ -510,9 +543,10 @@ if (
   command !== 'sequence' &&
   command !== 'selection' &&
   command !== 'evidence' &&
-  command !== 'report'
+  command !== 'report' &&
+  command !== 'compare'
 ) {
-  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、waterfall、sequence、selection、evidence、report、components）`)
+  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、waterfall、sequence、selection、evidence、report、compare、components）`)
 }
 const snapshotId = (opts.flags.snapshot || '').trim()
 if (!snapshotId) fail('invalid_params', '缺少 --snapshot <id>')
@@ -531,6 +565,64 @@ if (agentId && command !== 'waterfall') {
 }
 if (command === 'report' && (opts.flags.limit !== undefined || opts.flags.cursor !== undefined)) {
   fail('invalid_params', 'report 不接受 --limit/--cursor：报告始终基于完整固定快照生成')
+}
+if (command === 'compare' && (opts.flags.limit !== undefined || opts.flags.cursor !== undefined)) {
+  fail('invalid_params', 'compare 不接受 --limit/--cursor：对比始终基于完整固定快照生成')
+}
+
+function listFlag(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  return [...new Set(raw.split(',').map((x) => x.trim()).filter(Boolean))]
+}
+
+function groupFlags(flags, p, fallbackLabel) {
+  const str = (name) => (typeof flags[`${p}-${name}`] === 'string' ? flags[`${p}-${name}`].trim() : '')
+  const label = str('label') || fallbackLabel
+  return {
+    label,
+    filter: {
+      windowStart: numFlag(flags[`${p}-window-start`]),
+      windowEnd: numFlag(flags[`${p}-window-end`]),
+      models: listFlag(flags[`${p}-model`]),
+      agents: listFlag(flags[`${p}-agent`]),
+      strategies: listFlag(flags[`${p}-strategy`]),
+      taskKeys: listFlag(flags[`${p}-task`]),
+      taskTypes: listFlag(flags[`${p}-task-type`])
+    }
+  }
+}
+
+function comparisonTasksFromSnapshot(tasks) {
+  return tasks.map((task) => ({
+    taskKey: String(task.taskKey ?? `${task.runId}::${task.taskId}`),
+    runId: String(task.runId ?? ''),
+    taskId: String(task.taskId ?? ''),
+    title: String(task.label ?? task.taskId ?? ''),
+    status: String(task.status ?? ''),
+    depsCount: Array.isArray(task.deps) ? task.deps.length : 0,
+    taskType: task.taskType || 'unclassified',
+    isRework: Boolean(task.isRework),
+    dispatches: (Array.isArray(task.dispatches) ? task.dispatches : []).map((d) => {
+      const missingReason = typeof d.missingReason === 'string' ? d.missingReason : ''
+      const noMetric = d.provenance === 'unknown_missing' || missingReason.includes('缺少可用日志') || missingReason.includes('用量未知')
+      const summaryOnly = !noMetric && missingReason.includes('汇总')
+      const rawTotal = d.tokens && typeof d.tokens.total === 'number' && Number.isFinite(d.tokens.total) ? d.tokens.total : 0
+      const tokens = noMetric || (summaryOnly && rawTotal === 0) ? null : rawTotal
+      return {
+        dispatchId: String(d.dispatchId ?? ''),
+        startTs: typeof d.startTs === 'number' && Number.isFinite(d.startTs) ? d.startTs : null,
+        endTs: typeof d.endTs === 'number' && Number.isFinite(d.endTs) ? d.endTs : null,
+        status: String(d.status ?? ''),
+        tokens,
+        tokensPartial: !noMetric && summaryOnly,
+        model: d.model && d.model !== 'unknown' ? String(d.model) : null,
+        agent: d.provider && d.provider !== 'unknown' ? String(d.provider) : null,
+        isRework: Boolean(d.isRework),
+        retryOrFollowUp: Boolean(d.retryOf || d.followUp)
+      }
+    }),
+    statsVersion: typeof task.statsVersion === 'string' && task.statsVersion.trim() ? task.statsVersion.trim() : null
+  }))
 }
 const db = openIndex(resolveDbPath(opts.flags))
 let response
@@ -599,6 +691,30 @@ try {
       .all(snapshotId, storedRevision)
     const items = rows.map((r) => JSON.parse(String(r.payload_json)))
     response = paginateItems(meta, 'tasks', items, opts.flags)
+  } else if (command === 'compare') {
+    const taskRows = db
+      .prepare('SELECT payload_json FROM snapshot_tasks WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, storedRevision)
+    const tasks = taskRows.map((r) => JSON.parse(String(r.payload_json)))
+    const scope = meta.scope || {}
+    const projectLabel =
+      scope.kind === 'project'
+        ? `项目 ${scope.projectKey || scope.botName || '当前范围'}`
+        : `固定范围 ${scope.label || scope.kind || '快照'}`
+    const data = buildComparison({
+      groupA: groupFlags(opts.flags, 'a', 'A 组'),
+      groupB: groupFlags(opts.flags, 'b', 'B 组'),
+      tasks: comparisonTasksFromSnapshot(tasks),
+      nowSec: Number(meta.asOf) || Math.round(Date.now() / 1000),
+      projectKey: scope.projectKey ?? null,
+      projectLabel,
+      timezone: meta.tz ?? null
+    })
+    const page = buildPage('compare', 1, 0, 1, 1)
+    response = finalizeBytes({ meta, kind: 'compare', page, data })
+    if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+      fail('response_too_large', '对比响应超过 500 KiB 预算，无法返回；请缩小筛选范围。')
+    }
   } else if (command === 'report') {
     const summary = JSON.parse(String(row.summary_json))
     const taskRows = db

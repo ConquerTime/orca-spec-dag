@@ -7,6 +7,7 @@ import type {
   AnalysisChatInput,
   AnalysisChatRecord,
   AnalysisPrepareResult,
+  ComparisonPayload,
   DashboardPayload,
   OverviewPayload,
   PendingFocus,
@@ -90,6 +91,8 @@ export type PreviewData = {
   analysisCapabilities?: AnalysisChatCapabilities | null
   analysisRecords?: AnalysisChatRecord[]
   analysisPrepare?: AnalysisPrepareResult | null
+  /** Offline-preview material for the optimization comparison section. */
+  comparison?: ComparisonPayload | null
   analysisFormDefaults?: {
     agent?: string
     model?: string
@@ -156,6 +159,10 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
   if (name === 'overview.load') {
     if (!preview.overview) throw new Error('预览模式未提供总览数据')
     return preview.overview
+  }
+  if (name === 'comparison.load') {
+    if (!preview.comparison) throw new Error('预览模式未提供对比数据')
+    return preview.comparison
   }
   if (name === 'requirement.detail') {
     if (!preview.detail) throw new Error('预览模式未提供需求详情数据')

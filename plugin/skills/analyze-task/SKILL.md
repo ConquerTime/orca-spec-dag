@@ -34,9 +34,14 @@ specdag-query turns --snapshot <snapshotId> --revision <n> --dispatch <dispatchI
 # 4) 追踪/证据正文：仅在宿主已核验调用方身份与范围时
 specdag-query trace --snapshot <snapshotId> --revision <n> --dispatch <dispatchId> --kind tool,error,compaction
 specdag-query evidence --snapshot <snapshotId> --revision <n> --ref <evidenceRef>
+# 5) 优化前后两组对比：同筛选条件下复核样本、中位数/P90、质量与差值
+specdag-query compare --snapshot <snapshotId> --revision <n> \
+  --a-label 优化前 --a-window-start <s> --a-window-end <s> [--a-model m] [--a-agent a] [--a-strategy s] [--a-task taskKey] \
+  --b-label 优化后 --b-window-start <s> --b-window-end <s> [--b-model m] [--b-agent a] [--b-strategy s] [--b-task taskKey]
 ```
 
 - 需要确定性报告草稿时，可调用同版只读命令 `specdag-query report --snapshot <id> --revision <n>`；它只使用已脱敏摘要与安全数值查询，并在宿主无法核验时保留 `host_verification_unavailable` 缺口。
+- 比较优化前后或多组样本时先调用 `specdag-query compare`：检查两组筛选条件、实际样本、未完成/缺失量、中位数、P90、一次通过、失败、返工与重开（缺少重开事件记录时必须写「数据不足」而非假定未重开）。连续指标用百分比变化（前值为零只给绝对变化），比例差异用百分点差；耗时更短但失败或一次通过变差时不得称为高效。报告必须说明复杂度、样本选择、模型/Agent 与策略变化等干扰因素，明确只描述相关差异、不把相关性写成因果，并给出控制变量与质量护栏的验证建议。
 - `trace` / `evidence` 返回 `access: "unverified"`、`status: "denied"` 或 `host_verification_unavailable` 时，只能写「数据不足」，不得编造工具、失败、压缩或证据正文。`--requester`、`--analysis` 或任意自报 ID 不构成授权。
 - 不可猜测引用、对象或时间窗口；跨窗口背景必须明确标注「背景」，不计入本次消耗。
 

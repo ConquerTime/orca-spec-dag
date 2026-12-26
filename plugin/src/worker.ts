@@ -67,6 +67,7 @@ import { selectionReportProjection } from './selection.mjs'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { buildOverview } from './overview.ts'
+import { buildComparison, type ComparisonTaskInput } from './comparison.mjs'
 import { buildRequirementDetail } from './requirementDetail.ts'
 import { projectTimeline } from './timeline.ts'
 import { buildSnapshotData } from './snapshotCore.ts'
@@ -92,6 +93,7 @@ import {
   type AnalysisPrepareResult,
   type AnalysisUsageSummary,
   type CommunicationSession,
+  type ComparisonPayload,
   type CoordinationItem,
   type DashboardPayload,
   type EntityKind,
@@ -128,6 +130,7 @@ import {
   type TailerEnv,
   type TokenCollectionResult
 } from './tokenTailer.ts'
+import { computeTimelineTokenUsage } from './tokenUsage.ts'
 
 const MAX_POST_BYTES = 200 * 1024
 const DEFAULT_WATCH_DEBOUNCE_MS = 1500
@@ -1373,6 +1376,132 @@ export function createWorkerRuntime(
         timezone: input?.timezone ?? null,
         entityKind,
         nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      })
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('comparison.load', async (input): Promise<ComparisonPayload> => {
+      const settings = await readPluginSettings(orca)
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
+      const botName = input?.botName
+      const ctx =
+        !input?.forceRefresh &&
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !botName || lastContext.botName === botName)
+          ? lastContext
+          : await buildSpecContext({
+              entityKind,
+              botName,
+              projectKey: projectKey ?? undefined,
+              forceRefresh: Boolean(input?.forceRefresh),
+              allowBackgroundGh: false
+            })
+      const reworkRegex = compileReworkRegex(settings.reworkPattern)
+      const nowSec = ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      const tasks: ComparisonTaskInput[] = []
+      const seenTasks = new Set<string>()
+      const scopeSessionIds = new Set<string>()
+      for (const spec of ctx.dashboard.specs) {
+        const runIds = [spec.currentRunId, ...spec.historicalRunIds].filter((x): x is string => Boolean(x))
+        for (const rid of runIds) {
+          for (const task of ctx.bundle.tasksByRun.get(rid) ?? []) {
+            if (!task.id) continue
+            const taskKey = `${rid}::${task.id}`
+            if (seenTasks.has(taskKey)) continue
+            seenTasks.add(taskKey)
+            const ds = (ctx.bundle.dispatchesByTask.get(task.id) ?? []).filter(
+              (d) => Boolean(d.dispatchId) && (!d.runId || d.runId === rid)
+            )
+            const turnsByDispatch = new Map<string, number>()
+            let turns = 0
+            for (const d of ds) {
+              const metric = ctx.tokenResult.byDispatch.get(d.dispatchId)
+              if (!metric) continue
+              turnsByDispatch.set(d.dispatchId, metric.usage.turns)
+              turns += metric.usage.turns
+            }
+            const cls = classifyStep({
+              title: task.title,
+              status: task.status,
+              dispatches: ds,
+              turns,
+              turnsByDispatch,
+              reworkRegex,
+              highTurnsThreshold: settings.highTurnsThreshold
+            })
+            const dispatchClassById = new Map(cls.dispatchClasses.map((c) => [c.dispatchId, c]))
+            const dispatches = ds.map((d) => {
+              const metric = ctx.tokenResult.byDispatch.get(d.dispatchId)
+              if (metric?.sessionId) scopeSessionIds.add(metric.sessionId)
+              const usage = computeTimelineTokenUsage(ctx.tokenResult, {
+                dispatchIds: [d.dispatchId],
+                windowStart: null,
+                windowEnd: null
+              })
+              const noMetric = !metric || metric.detail === 'missing' || metric.provenance === 'unknown_missing'
+              const summaryOnly = !noMetric && (metric?.detail === 'summary_only' || !metric?.events)
+              const tokensMissing = noMetric || usage.status === 'unknown'
+              const tokens = tokensMissing ? null : usage.bucket.total
+              return {
+                dispatchId: d.dispatchId,
+                startTs: d.startTs,
+                endTs: d.endTs,
+                status: d.status,
+                tokens,
+                tokensPartial: !tokensMissing && Boolean(summaryOnly),
+                model: metric?.model || usage.bucket.primaryModel || d.dockModel || null,
+                agent: metric?.provider || 'unknown',
+                isRework: Boolean(dispatchClassById.get(d.dispatchId)?.isRework),
+                retryOrFollowUp: Boolean(d.retryOfDispatchId || d.followUpOfDispatchId)
+              }
+            })
+            tasks.push({
+              taskKey,
+              runId: rid,
+              taskId: task.id,
+              title: task.title || task.id,
+              status: task.status,
+              depsCount: task.deps.length,
+              taskType: cls.category,
+              isRework: cls.isRework,
+              dispatches,
+              statsVersion: task.statsVersion ?? null
+            })
+          }
+        }
+      }
+      let pendingTokens = 0
+      let pendingEvents = 0
+      const seenPending = new Set<string>()
+      for (const ev of ctx.tokenResult.pending ?? []) {
+        if (!scopeSessionIds.has(ev.sessionId)) continue
+        const key = `${ev.sessionId}:${ev.key ?? ''}`
+        if (seenPending.has(key)) continue
+        seenPending.add(key)
+        pendingTokens += ev.input + ev.output + ev.cacheRead + ev.cacheWrite
+        pendingEvents++
+      }
+      const entityName =
+        entityKind === 'project'
+          ? ctx.dashboard.projectKey || ctx.projectKey || '当前项目'
+          : ctx.dashboard.botName || ctx.botName || '当前 Bot'
+      return buildComparison({
+        groupA: input.groupA,
+        groupB: input.groupB,
+        tasks,
+        nowSec,
+        projectKey: ctx.dashboard.projectKey ?? ctx.projectKey ?? null,
+        projectLabel: `${entityKind === 'project' ? '项目' : 'Bot'} ${entityName}`,
+        timezone: input?.timezone ?? null,
+        pendingTokens,
+        pendingEvents
       })
     })
   )

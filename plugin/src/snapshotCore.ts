@@ -802,6 +802,7 @@ export function buildSnapshotData(opts: BuildContext): {
       label: safeId(task.title || task.id, 80),
       status: safeToken(task.status, 'unknown', 40),
       nodeStatus: nodeStatusOf(task.status),
+      taskType: cls.category,
       deps,
       parentId: task.parentId ? safeId(task.parentId) : null,
       createdAt: parseTsSec(task.createdAt),

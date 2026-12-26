@@ -3193,5 +3193,58 @@ html.light .tl-sel-marker-row { background: rgba(248, 250, 252, 0.8); }
 .ov-peer-sample.excluded { border-left: 2px solid var(--orange); }
 .ov-peer-sample-title { font-weight: 700; color: var(--text-strong); }
 .ov-peer-sample-tokens { font-family: var(--font-mono); color: var(--cyan); }
+.ov-compare-editors { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; margin: 5px 0; }
+.ov-compare-editor { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); }
+.ov-compare-editor-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ov-compare-label { width: 110px; font-size: 11px; padding: 3px 6px; }
+.ov-compare-select { font-size: 10.5px; padding: 3px 5px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--bg-elev); color: var(--text-strong); }
+.ov-compare-custom { display: flex; flex-wrap: wrap; gap: 6px; font-size: 10px; color: var(--text-muted); }
+.ov-compare-custom label { display: flex; flex-direction: column; gap: 2px; }
+.ov-compare-custom input { font-size: 10px; padding: 2px 4px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--bg-elev); color: var(--text-strong); }
+.ov-compare-facets { display: flex; flex-direction: column; gap: 4px; }
+.ov-compare-facet { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 10px; }
+.ov-compare-facet-k { color: var(--text-dim); min-width: 52px; }
+.ov-compare-chips { display: flex; flex-wrap: wrap; gap: 3px; }
+.ov-chip { font-size: 10px; padding: 1px 6px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-elev); color: var(--text-dim); cursor: pointer; }
+.ov-chip:hover { border-color: var(--cyan); color: var(--text-strong); }
+.ov-chip.active { border-color: var(--cyan); background: color-mix(in srgb, var(--cyan) 18%, transparent); color: var(--text-strong); font-weight: 700; }
+.ov-compare-task-picker { font-size: 10px; color: var(--text-muted); }
+.ov-compare-task-picker summary { cursor: pointer; color: var(--text-dim); }
+.ov-compare-task-list { max-height: 140px; overflow: auto; margin-top: 4px; padding: 4px; border: 1px dashed var(--border-strong); border-radius: 5px; background: var(--bg-elev); display: flex; flex-direction: column; gap: 2px; }
+.ov-compare-task-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 10px; }
+.ov-compare-task-title { font-weight: 700; color: var(--text-strong); }
+.ov-compare-apply-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0; font-size: 10.5px; }
+.ov-compare-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px; margin: 5px 0; }
+.ov-compare-card { display: flex; flex-direction: column; gap: 4px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); font-size: 10.5px; }
+.ov-compare-card-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ov-compare-filters { margin: 0; padding-left: 14px; font-size: 10px; color: var(--text-muted); display: flex; flex-direction: column; gap: 1px; }
+.ov-compare-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.ov-compare-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.ov-compare-metric { display: flex; flex-direction: column; gap: 1px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-elev); }
+.ov-compare-metric .k { font-size: 9.5px; color: var(--text-muted); }
+.ov-compare-metric .v { font-size: 12px; font-weight: 700; color: var(--text-strong); font-family: var(--font-mono); }
+.ov-compare-metric .s { font-size: 9.5px; color: var(--text-dim); }
+.ov-compare-muted { font-size: 10px; color: var(--text-muted); }
+.ov-compare-delta-wrap { overflow-x: auto; margin: 5px 0; }
+.ov-compare-delta-table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
+.ov-compare-delta-table th, .ov-compare-delta-table td { padding: 4px 6px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+.ov-compare-delta-table th { background: var(--bg-elev); color: var(--text-dim); font-weight: 700; }
+.ov-compare-guard { margin: 5px 0; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-elev); font-size: 10.5px; color: var(--text-dim); }
+.ov-compare-guard.blocked { border-color: var(--orange); color: var(--text-strong); }
+.ov-compare-guard ul { margin: 3px 0 0; padding-left: 16px; color: var(--orange); }
+.ov-compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; margin: 5px 0; }
+.ov-compare-subtitle { margin: 2px 0 4px; font-size: 11px; color: var(--text-strong); }
+.ov-compare-confounders { margin: 0; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: var(--text-muted); }
+.ov-compare-causality { margin-top: 5px; padding: 6px 8px; border-left: 3px solid var(--cyan); background: var(--bg-elev); font-size: 10.5px; color: var(--text-dim); }
+.ov-compare-suggestions { margin: 0; padding-left: 16px; font-size: 10px; color: var(--text-muted); display: flex; flex-direction: column; gap: 2px; }
+.ov-compare-ai-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
+.ov-compare-report { font-size: 10px; color: var(--text-muted); margin: 4px 0; }
+.ov-compare-report summary { cursor: pointer; color: var(--text-dim); }
+.ov-compare-report pre { white-space: pre-wrap; max-height: 220px; overflow: auto; padding: 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-elev); font-size: 9.5px; margin: 4px 0 0; }
+.ov-compare-sample-list { display: flex; flex-direction: column; gap: 3px; max-height: 240px; overflow: auto; margin-top: 4px; padding: 5px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--bg-elev); }
+.ov-compare-sample { display: flex; flex-direction: column; gap: 1px; padding: 4px 6px; border-radius: 4px; background: var(--bg-card); font-size: 10px; color: var(--text-muted); }
+.ov-compare-sample.excluded { border-left: 2px solid var(--orange); }
+.ov-compare-sample-title { font-weight: 700; color: var(--text-strong); }
+.ov-compare-sample-flags { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 2px; }
 .tl-sel-price-basis { color: var(--text-dim); font-size: 8.5px; line-height: 1.4; }
 .tl-sel-model.partial { color: var(--amber); border-color: var(--amber); border-style: dashed; }
