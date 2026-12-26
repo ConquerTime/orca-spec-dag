@@ -1022,4 +1022,3 @@ export function buildSnapshotData(opts: BuildContext): {
     turns
   }
 }
-
