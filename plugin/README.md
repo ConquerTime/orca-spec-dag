@@ -38,41 +38,41 @@
 ### 脱敏工具与压缩证据（trace / evidence）
 
 - `snapshot.query` 新增 `kind: "trace"`：按调用 ID（Claude `tool_use.id` ↔ `tool_result.tool_use_id`，Codex `call_id`）配对往返时间；只有存在返回时给出事件点，未闭合调用只保留起点并标记缺口与 `missing`；错误与上下文压缩保留已知数值；模型活动仅在相邻记录且未跨越用户空闲时按估算生成并带 `confidence: "estimated"` 与 `basis`。工具只有在同一记录携带用量时才关联 `usageTurnId`，不按时间猜测。
-- **授权边界（修正后）**：`snapshot.create` 不再接受/保存调用方声明的授权身份；可读私有索引中不保存任何明文授权 ID（旧的 `snapshot_grants` 表会在可写打开或重建时删除）。`trace` / `evidence` 是否可读只能由可信宿主或 Worker 侧注入的 `SnapshotEvidenceTrustPort` 核验：输入是宿主提供的调用上下文（`PanelRequestContext` 的 `panel.id/surface/contributionId`，来自面板输入字段不算）、快照 `snapshotId/revision/dataVersion/scope` 及查询目标；面板不能自行创建授权，索引中的引用/ID、`--requester`、`--analysis` 或任意来源日志根都不能建立信任。宿主无法核验（默认真实宿主、独立 CLI）时：`summary`/`tasks`/`turns` 继续可用；`trace` 返回 `access: "unverified"` 的空集合与 `host_verification_unavailable` 缺口；`evidence` 返回 `status: "denied"`、`snippet: null` 和同名缺口，不读取来源日志。
+- **授权边界（修正后）**：`snapshot.create` 不再接受/保存调用方声明的授权身份；可读私有索引中不保存任何明文授权 ID（旧的 `snapshot_grants` 表会在可写打开或重建时删除）。`summary`/`tasks`/`turns` 保持安全数值可读。`waterfall` / `sequence` 可由 Worker 内存中的「创建面板绑定」核验：仅当宿主 `PanelRequestContext.panel` 提供非空 `id` 且 `surface` 与 `contributionId` 是本插件 manifest 的合法组合（`panel/spec-dag` 或 `editor/spec-dag-tab`）时，`snapshot.create` 把该面板实例绑定到本次快照的 `snapshotId + revision + dataVersion + 范围`，不写索引或 `storage:own`；查询必须来自同一仍打开的面板实例，版本/范围一致且筛选派发与时间窗不越界，否则分别以 `caller_not_attested`、`panel_not_bound`、`scope_binding_mismatch` 或既有 `snapshot_version_mismatch` 拒绝。绑定在 `panel.bye`、`snapshot.rebuild`/`snapshot.initialize`、`dispose` 或 Worker 重启后失效。`trace` / `evidence` 不由该绑定放行（`panel_operation_not_allowed`），仍只能由可信宿主或 Worker 侧注入的 `SnapshotEvidenceTrustPort` 核验：输入是宿主面板上下文（来自面板输入字段不算）、快照 `snapshotId/revision/dataVersion/scope` 及查询目标；索引中的引用/ID、`--requester`、`--analysis` 或任意来源日志根都不能建立信任。显式注入 `evidenceTrust` 时该端口独占授权，其拒绝不会被默认创建面板绑定覆盖。无可用端口（独立 CLI、未注入信任端口的报告路径等）时：`trace` 返回 `access: "unverified"` 的空集合与 `host_verification_unavailable` 缺口；`evidence` 返回 `status: "denied"`、`snippet: null` 和同名缺口，不读取来源日志。
 - 每条追踪事件携带不透明引用 `evidenceRef`，绑定快照版本、获准会话、对象、选区（派发/轮次/窗口）与来源版本（内容指纹）。通过宿主信任核验的 `evidence` 请求还需校验快照范围、会话、选区与来源版本，才只读回源读取必要的原始行，先脱敏（密钥、授权头、本机绝对路径）再裁剪到 `maxChars` 返回；索引本身不保存原始正文。
 - 伪造引用、跨快照/跨范围、选区不匹配或身份未核验时明确拒绝且不返回片段；来源被追加、替换或删除后旧引用标记为失效/不可读，但已知事件数值、缺口与固定快照的摘要/任务/逐轮统计保持不变。
 - 追踪明细覆盖 Claude、Codex、Antigravity 与 OMP；每端在查询结果的 `coverage[]` 中记录 `logVersion`（声明版本或按字段推断）、`versionBasis`、`recognizedFields`、`observedFields`、覆盖范围（会话/文件/事件/用量点数与已知 Token）及各能力状态与缺失原因。Claude/Codex 按可靠相邻记录估算模型活动；Antigravity/OMP 没有可靠请求边界，`model_activity` 标为 `unsupported`（`no_reliable_request_boundary`），不编造区间。
 - Antigravity/OMP 的工具、压缩、委派、错误与子 Agent 记录按脱敏样例解析：Antigravity 识别 `step_index` 覆盖用量、`tool_call_id`/`tool_name`/`status`/`error_code`、`pre_tokens`/`post_tokens` 与 `agent_id`；OMP 识别 `message.id`/`message.usage`/`model_change`、`toolCall`/`tool_result`/`toolCallId`/`toolName`、`tokensBefore`/`tokensAfter` 与 `agent_id`。缺少边界时保留单点、未闭合起点或未知，不补造时长。缺失的工具/压缩/委派能力在 `provider_trace_partial` 缺口里列出，并保留派发、状态与已知用量。
 - 重复导入相同日志行或切换 trace / waterfall / sequence 视角不会重复记账：非工具事件按原生记录 ID 或语义指纹去重，工具往返按调用 ID 配对并忽略重复调用与重复返回，用量按原生键去重；日志本身同时保留 `duplicate_records_ignored` / `duplicate_call_id` 缺口说明被忽略的重复记录。
 - 不属于四端格式的来源（如未知 provider）保留任务、状态、派发与已知用量，在 `trace.gaps` 与 `sequence.gaps` 中标注 `provider_trace_unsupported`，`coverage[]` 列出不支持的字段与能力；瀑布图仍显示会话行与已知用量点，时序图仍显示派发事件，不以空图表示没有活动。
-- 只读 CLI 提供同结构的 `trace` 与 `evidence` 命令，支持 `--dispatch`、`--session`、`--turn`、`--kind`、`--around`、`--radius`、`--window-start`、`--window-end`、`--ref`、`--max-chars`；`--requester`、`--analysis`、`--orca-dir`、`--claude-root`、`--codex-root` 仅为兼容保留，不建立信任也不读取来源日志。独立 CLI 与未注入信任端口的 Worker 返回一致的未核验/拒绝结构；受控可信模拟绑定下（测试注入 `evidenceTrust` 端口并由宿主测试调用者绑定面板）Worker 正例仍返回脱敏片段，其他面板被拒绝为 `caller_not_attested`。
+- 只读 CLI 提供同结构的 `trace` 与 `evidence` 命令，支持 `--dispatch`、`--session`、`--turn`、`--kind`、`--around`、`--radius`、`--window-start`、`--window-end`、`--ref`、`--max-chars`；`--requester`、`--analysis`、`--orca-dir`、`--claude-root`、`--codex-root` 仅为兼容保留，不建立信任也不读取来源日志。独立 CLI 始终返回未核验/拒绝结构；Worker 面板请求缺少有效宿主上下文时为 `caller_not_attested`，上下文有效但请求 `trace`/`evidence` 时为 `panel_operation_not_allowed`；受控可信模拟绑定下（测试注入 `evidenceTrust` 端口并由宿主测试调用者绑定面板）Worker 正例仍返回脱敏片段，其他面板被拒绝为 `caller_not_attested`。
 
 ### 执行瀑布图与自身/子树用量（#18）
 
-- 时间轴展开到 Dispatch 后新增「执行瀑布」展开：在固定快照范围内通过 `snapshot.query` 的 `kind: "waterfall"` 返回会话、Agent、模型、工具、测试、委派等待、错误与压缩行；面板通过 `snapshot.create` 固定单个派发后按页读取，未核验宿主时仅展示派发安全用量与 `host_verification_unavailable` 缺口，不展示工具/模型明细。
+- 时间轴展开到 Dispatch 后新增「执行瀑布」展开：在固定快照范围内通过 `snapshot.query` 的 `kind: "waterfall"` 返回会话、Agent、模型、工具、测试、委派等待、错误与压缩行；本插件有效 panel/editor 实例通过 `snapshot.create` 固定单个派发后，同一仍打开的实例按页读取时显示经 Worker 脱敏的执行图（不含消息正文、命令参数、密钥或绝对路径）；跨面板、缺失/不合法宿主上下文、旧版本、越界或 Worker 重启后返回未核验空行与对应缺口，仅展示派发安全用量。
 - **时间几何**：`interval` 行的 `start/end` 决定像素宽度，`durationSec = end - start`；`point` 单点（错误、压缩、逐轮用量）只有 `at`，`durationSec` 为 `null`，界面画固定尺寸圆点；`open` 未闭合调用保留已知起点、不补造结束时间。`model_activity` 保持 `confidence: "estimated"` 与 `basis` 标记。
 - **并行与去重**：同一 Agent 的工具/测试区间按半开区间 `[start, end)` 贪心分配 `lane`，重叠区间永不同 lane；汇总 `activeSec` 取所有非等待区间并集，测试与工具重叠只计一次。同一事件被多处引用时按 `eventId` / `turnId` 去重，活跃时间取并集，用量按事件 ID 只计一次。
 - **自身 / 委派等待 / 子树**：`agents[]` 中 `selfTokens`/`selfActiveSec` 只计该 Agent 自身去重事件，`delegationWaitSec` 单列委派调用往返等待（不计入自身活跃），`subtreeTokens`/`subtreeActiveSec` 对自身与所有后代事件取并集并按 Agent 自身活跃并集求和（与 `METRICS.md` 累计 Agent 时长口径一致）。模型活动区间保持 `confidence: "estimated"` 标记，不与观测区间混淆。面板聚焦任一 Agent 会重新查询其自身与子树口径并只显示该子树行。
 - **分页与缩放**：`waterfall` 查询复用统一 `limit/cursor` 分页与 500 KiB 响应预算，分页只切 `rows`，`summary`、`agents`、`focus` 始终按完整筛选集合计算，因此翻页与缩放不改变用量；前端缩放只改变像素几何，不重算数值。
 - **子 Agent 来源**：Claude 同文件 `isSidechain`/`agentId` 记录与主会话旁的独立子 Agent 日志（`<sessionId>/subagents/agent-*.jsonl`）在瀑布中归入对应子 Agent；独立文件用量只进入瀑布自身/子树汇总，不回写会话基础保单，避免重复记账。
-- **只读 CLI**：`specdag-query waterfall --snapshot <id> --revision <n> [--dispatch <id>] [--agent <id>] [--limit <n>] [--cursor <o:n>]`；独立 CLI 无宿主信任，返回 `access: "unverified"` 的空行与 `host_verification_unavailable` 缺口，结构与 Worker 无信任端口时一致。
+- **只读 CLI**：`specdag-query waterfall --snapshot <id> --revision <n> [--dispatch <id>] [--agent <id>] [--limit <n>] [--cursor <o:n>]`；独立 CLI 无宿主信任，返回 `access: "unverified"` 的空行与 `host_verification_unavailable` 缺口，不因快照曾由本地面板创建而获得授权。
 - **典型长会话样本记录**（`plugin/tests/waterfallWorker.test.ts` 的 `waterfall-long-session`，本机 Node 25 / macOS 实测，运行时与内存为单次样本非硬门槛）：120 对工具往返、382 行瀑布、分页大小 20。索引文件 1,003,520 字节；完整分页遍历 20 页累计传输 272,160 字节，单页最大 14,143 字节（均低于 500 KiB 预算）；分页遍历耗时 43 ms，堆内存增量约 628 KiB（643,328 字节；以 `NODE_OPTIONS=--expose-gc` 在分页前后显式 gc 的单次样本，未 gc 时波动更大）。耗时与内存随机器和会话长度变化，索引大小、传输预算与分页无重复/遗漏由测试守住。
 
 ### 协作通信时序（sequence）
 
 - 面板顶栏新增「时序」视角：按参与者（人工、协调者、Worker、子 Agent、未知）分列展示派发、提问、回复、委派、返回与并行区间，支持按参与者、会话与时段筛选，并可把事件或筛选时段定位回原时间轴（高亮同一时段并展开对应派发节点）。
-- `snapshot.query` 新增 `kind: "sequence"`：读取快照时与 `trace`/`evidence` 使用同一宿主信任端口、固定版本与范围校验；未核验时返回 `access: "unverified"` 的空集合与缺口，不返回通信明细。可按 `participantId`、`sessionId`、`dispatchId`、`toolFamily`、`sequenceKinds`、`windowStart`/`windowEnd` 筛选并分页，单次响应受 500 KiB 预算约束。
+- `snapshot.query` 新增 `kind: "sequence"`：读取快照时与 `trace`/`evidence` 使用同一宿主信任端口、固定版本与范围校验；本插件有效 panel/editor 实例创建快照后，同一仍打开的实例读取自身快照得到脱敏通信时序投影；跨面板、缺失/不合法上下文、旧版本、越界、面板关闭、重建或 Worker 重启后返回 `access: "unverified"` 的空集合与对应缺口，不返回通信明细。可按 `participantId`、`sessionId`、`dispatchId`、`toolFamily`、`sequenceKinds`、`windowStart`/`windowEnd` 筛选并分页，单次响应受 500 KiB 预算约束。
 - 对端确认优先使用编排记录（Run 协调者、派发创建人与接收人）、显式消息 ID/回复 ID、派发 ID 与明确的子 Agent 标识；无法确认时显示「未知」并标注「对端未知」，不按时间接近猜测。同一原生消息 ID 的重复记录合并，两个独立消息即使时间相近也分别保留。
 - 默认隐藏工具明细：连续同一参与者、同一工具类别的已成功调用折叠为一组，可逐个或按类别（含 MCP 服务）展开/折叠；失败、缺失与进行中的工具调用以及错误、压缩事件在「失败与进行中」单列，不参与折叠。重试仅在 `retry_of_dispatch_id` 等明确关系上标记，测试失败后的另一条 Shell 命令不标重试。
 - 回复间隔只记录实测 `replyDelaySec` 并标记 `reply_interval_only`，不生成停工区间；并行区间来自派发窗口的真实交叠（`overlapping_dispatch_windows`），附带双方派发与时段依据。索引仍只保存结构化元数据，不保存消息正文、工具输出、密钥或本机路径。
-- 只读 CLI 新增 `sequence` 命令（支持 `--participant`、`--session`、`--dispatch`、`--tool-family`、`--kind`、`--window-start`/`--window-end`、`--limit`/`--cursor`）；独立 CLI 无法核验宿主身份，因此与未核验 Worker 一样返回空集合与 `host_verification_unavailable` 缺口。
+- 只读 CLI 新增 `sequence` 命令（支持 `--participant`、`--session`、`--dispatch`、`--tool-family`、`--kind`、`--window-start`/`--window-end`、`--limit`/`--cursor`）；独立 CLI 无法核验宿主身份，因此不因快照曾由本地面板创建而获得授权，返回空集合与 `host_verification_unavailable` 缺口。
 
 ### 可复用范围与接口边界（供 #11 / #12 / #18 执行瀑布图 / #20 通信时序图）
 
-- **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览（#13）、历史回看（#23）与报告 Skill 可以直接复用，不应为它们扩大证据权限；未核验宿主时也只有这三类查询可用。
-- **受限追踪/证据**：统一通过 `snapshot.query` 的 `trace` / `waterfall` / `evidence` 读取；范围先由快照固定（需求/Run/任务/派发 + 时间窗），再在范围内按派发、轮次、时间半径或选区收窄。证据引用不携带访问凭证，只绑定定位与版本；每次读取都重新校验宿主信任、快照版本、范围、选区与来源版本。
-- **宿主信任端口**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口，由 `WorkerRuntimeDeps.evidenceTrust` 在 Worker/宿主侧注入；面板载荷、`--requester`、`--analysis`、索引明文或日志根不得成为授权依据。真实 Orca 宿主尚无法证明调用方会话身份时保持未注入状态：`trace` 返回 `access: "unverified"` 的空集合与 `host_verification_unavailable` 缺口，`evidence` 拒绝正文并展示缺口，不新增自造密码协议。
-- **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 执行瀑布图在宿主核验通过的快照范围内使用受限 `trace` / `evidence` 取证，未核验时仅展示安全数值查询与缺口；#20 通信时序图遵循同一范围与版本校验，同样不通过可读索引导出证据正文。
+- **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览（#13）、历史回看（#23）与报告 Skill 可以直接复用，不应为它们扩大证据权限。
+- **受限追踪/证据**：`trace` / `evidence` 正文仍严格受限；`waterfall` / `sequence` 的脱敏投影可由创建面板绑定在同一本地面板实例内读取，但仍受固定快照、版本与范围校验。范围先由快照固定（需求/Run/任务/派发 + 时间窗），再在范围内按派发、轮次、时间半径或选区收窄。证据引用不携带访问凭证，只绑定定位与版本；每次读取都重新校验宿主信任、快照版本、范围、选区与来源版本。
+- **宿主信任端口与创建面板绑定**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口。默认（未注入 `WorkerRuntimeDeps.evidenceTrust`）由 Worker 使用内存中的创建面板绑定，仅对 `waterfall` / `sequence` 放行创建该快照的同一有效本地面板/编辑器实例；绑定不落索引、不写 `storage:own`。面板实例鉴别只证明「同一仍打开的本地面板实例」，不是会话、用户或手势证明，不能用于放行 `trace`、`evidence`、`snapshot.report`、CLI 或分析会话。显式注入 `evidenceTrust` 时该端口独占授权，其拒绝结果原样保留，不叠加默认绑定绕过。拒绝均 fail-closed：面板上下文缺失/不合法或跨面板为 `caller_not_attested`，无绑定（含面板关闭、重建、Worker 重启）为 `panel_not_bound`，索引范围/数据版本被改宽或筛选派发/窗口越界为 `scope_binding_mismatch`，旧版本为 `snapshot_version_mismatch`，面板请求 `trace`/`evidence` 为 `panel_operation_not_allowed`；`snapshot.report` 与独立 CLI 不接入创建面板绑定，保持安全数值与 `host_verification_unavailable` 缺口。任何可显示字段均由 Worker 脱敏，不含消息正文、命令参数、任意文本、密钥或绝对路径。
+- **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 执行瀑布图与 #20 通信时序图已由创建面板绑定在同一本地面板实例内开放脱敏投影，仍不开放 `trace` / `evidence` 正文，也不通过可读索引导出证据；真实宿主受控正例与面板实例 `id` 跨重载/多窗口语义仍以官方类型与后续实测为准。
 
 ### 可追溯中文复盘与分析 Skill（`$analyze-task`）
 
@@ -98,6 +98,16 @@ node plugin/bin/specdag-query.mjs --version
 ```
 
 CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` / `waterfall` / `sequence` 返回未核验空集合与缺口、`evidence` 拒绝正文，`report` 保留同类缺口且只输出脱敏结论、耗时、Token、原因、建议与证据；摘要、任务、逐轮用量保持可用。`components` 与 `--version` 用于干净环境核对插件、CLI 与随附/已安装 Skill 是否同版，并给出缺组件的初始化或复制入口。
+
+### 从需求、Run、任务与派发详情发起独立 AI 复盘（`#12`）
+
+- 在需求、Run、任务和派发详情的「只读复查 · 固定范围与版本」卡片提供「AI 分析」主入口与「专项分析 ▾」下拉：可选择耗时、Token、编排、重复劳动、自定义问题；下拉菜单可用键盘 Esc 关闭，深浅主题沿用现有面板样式。
+- 首次打开先进入「首次使用确认」，显示范围、目标 Agent、模型、工作区、问题类型、点击时固定版本、脱敏摘要与可能消耗；点「取消」只关闭对话框，不创建会话、不发送消息。确认后才固定快照并只提交一次。
+- 模型不硬编码：`analysis.chat.capabilities` 通过 `orca agent models --agent <id> --worktree <selector> --json` 读取所选 Agent 的可用模型 ID 列表，对话框允许从列表选择或手填。`analysis.chat.start` 必须显式提供模型 ID；缺失时阻止启动并提示，不会静默改用默认模型。
+- 点击时由 `analysis.prepare` 固定快照（`snapshotId + revision + rulesVersion + dataVersion + asOf`）并生成脱敏摘要与默认分析提示；关联记录保存 `scope`。运行中的 `wait` / `list` 始终沿用点击时版本，新快照不会改写旧记录。私有索引被 `snapshot.rebuild` 清空后，分析关联、会话 ID、请求 ID 与独立用量仍保留，旧版本标记为「不可用」并给出重新分析提示；重复点击或状态未确认时不重新启动、不重发消息。
+- 新对话通过独立参数显式传递所选 `--agent`、`--model` 与 `--worktree id:<工作区>`、`--surface chat`，启动后先 `agent show` 核对 `kind=chat` 与会话 ID，再仅发送一次；启动/发送回执待确认时保留可复制脱敏摘要与提示词，会话关闭或从宿主列表消失后仍保留 `orca_session_id:...` 标识。
+- 分析会话用量独立核算：Worker 仅用分析记录中的会话 ID 读取该会话自身日志，在记录中单列 `analysisUsage`（Token、轮次、模型），不并入原任务、项目「沟通中」列表或项目总览基准。模拟样例新增 4,000 分析 Token 时，原任务 Worker 170,000 / 协调者 30,000 与固定快照账单保持不变。
+- 未实测项：受控真实 Orca 环境中的独立 Chat 报告与追问、真实 `--model` 在目标 Agent 上生效、会话关闭后按 ID 重新聚焦/回看以及原生对话聚焦。本票仅以模拟 Orca 宿主 Worker 公共请求响应与面板预览验证，未启动真实 Chat、未发送外部消息。
 
 ## 本地校验命令
 

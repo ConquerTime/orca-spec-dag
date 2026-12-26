@@ -11,6 +11,7 @@ import type {
 } from '../../../../plugin/src/protocol'
 import { getPreviewData, rpc } from '../../bridge/orcaBridge'
 import { fmtAbsTs, fmtDurLong, fmtTok } from '../../lib/format'
+import AnalysisEntryButtons from '../analysis/AnalysisEntryButtons'
 
 type Props = {
   entityKind: EntityKind
@@ -143,6 +144,14 @@ export default function SnapshotReviewCard({ entityKind, botName, projectKey, sc
   }
 
   const selectedDispatch = activeScope.kind === 'dispatch' ? activeScope.dispatchId : null
+  const entryLabel =
+    activeScope.kind === 'requirement'
+      ? `需求 ${activeScope.specKey || ''}`.trim()
+      : activeScope.kind === 'run'
+        ? `Run ${activeScope.runId || ''}`.trim()
+        : activeScope.kind === 'task'
+          ? `任务 ${activeScope.taskId || ''}`.trim()
+          : `派发 ${activeScope.dispatchId || ''}`.trim()
   return (
     <div className="pane-section snapshot-card" data-snapshot-kind={activeScope.kind} data-snapshot-dispatch={selectedDispatch || ''}>
       <div className="section-title">
@@ -169,6 +178,9 @@ export default function SnapshotReviewCard({ entityKind, botName, projectKey, sc
             派发 {d.label}
           </button>
         ))}
+      </div>
+      <div className="meta-row" style={{ marginTop: 6 }} data-analysis-detail={activeScope.kind}>
+        <AnalysisEntryButtons scope={withEntityContext(activeScope)} label={entryLabel} />
       </div>
       <div className="meta-row" style={{ marginTop: 6 }}>
         <button

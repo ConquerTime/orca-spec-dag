@@ -147,6 +147,17 @@ export type SessionTraceSource = {
   files: SessionTraceSourceFile[]
 }
 
+/** Independent usage for a standalone session (e.g. an AI analysis chat), never attributed to tasks. */
+export type SessionUsageSummary = {
+  sessionId: string
+  status: 'known' | 'missing'
+  provider: string
+  model: string | null
+  bucket: TokenBucket
+  turns: number
+  reason: 'missing_session_record' | 'missing_source_file' | 'read_error' | null
+}
+
 export type TokenCollectionResult = {
   byDispatch: Map<string, DispatchTokenMetric>
   byCoordinatorSessionRun: Map<string, CoordinatorTokenMetric> // key: `${runId}:${sessionId}`
@@ -762,6 +773,65 @@ export class TokenTailer {
         .digest('hex')
         .slice(0, 16)
       out.set(sessionId, { sessionId, provider, available: true, reason: null, version, files })
+    }
+    return out
+  }
+
+  /**
+   * Sum one session's own log usage without adding it to any dispatch, coordinator window or
+   * project baseline. Used only for analysis-chat accounting; never writes the L2 cache.
+   */
+  collectSessionUsage(sessionIds: string[]): Map<string, SessionUsageSummary> {
+    const out = new Map<string, SessionUsageSummary>()
+    const unique = [...new Set(sessionIds.filter(Boolean))]
+    if (unique.length === 0) return out
+    const records = this.lookupSessionRecords(unique)
+    for (const sessionId of unique) {
+      const rec = records.get(sessionId)
+      if (!rec) {
+        out.set(sessionId, {
+          sessionId,
+          status: 'missing',
+          provider: 'unknown',
+          model: null,
+          bucket: sumTokenEvents([]),
+          turns: 0,
+          reason: 'missing_session_record'
+        })
+        continue
+      }
+      const resolved = this.resolveSessionFiles(rec, true)
+      if (resolved.paths.length === 0) {
+        out.set(sessionId, {
+          sessionId,
+          status: 'missing',
+          provider: resolved.provider,
+          model: resolved.optModel,
+          bucket: sumTokenEvents([]),
+          turns: 0,
+          reason: 'missing_source_file'
+        })
+        continue
+      }
+      const rawEvents: TokenEvent[] = []
+      let readFailed = false
+      for (const p of resolved.paths) {
+        const read = this.fileTailer.readFileEvents(resolved.provider, p)
+        if (read) rawEvents.push(...read.events)
+        else readFailed = true
+      }
+      const events = dedupeSessionEvents(rawEvents)
+      const bucket = sumTokenEvents(events)
+      const known = !readFailed || events.length > 0
+      out.set(sessionId, {
+        sessionId,
+        status: known ? 'known' : 'missing',
+        provider: resolved.provider,
+        model: bucket.primaryModel ?? resolved.optModel,
+        bucket,
+        turns: events.length,
+        reason: known ? null : 'read_error'
+      })
     }
     return out
   }

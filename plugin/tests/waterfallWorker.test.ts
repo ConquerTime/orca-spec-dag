@@ -321,7 +321,7 @@ function round3(v: number): number {
   return Math.round(v * 1000) / 1000
 }
 
-test('waterfall stays unverified without trusted host binding while safe numeric queries keep working', async () => {
+test('unverified client and read-only CLI refuse waterfall while safe numeric queries keep working', async () => {
   const env = evidenceFixture()
   if (!env) return
   appendClaudeScenario(env)
@@ -344,9 +344,9 @@ test('waterfall stays unverified without trusted host binding while safe numeric
     assert.equal(waterfall.data.rows.length, 0)
     assert.equal(waterfall.data.agents.length, 0)
     assert.equal(waterfall.data.focus, null)
-    assert.ok(waterfall.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    assert.ok(waterfall.data.gaps.some((g) => g.code === 'caller_not_attested'))
 
-    // Read-only CLI returns the exact same unverified envelope and never reads trace body.
+    // Read-only CLI stays unverified (no host trust in a standalone process) and never reads trace body.
     const cli = await runCli([
       'waterfall',
       '--index-dir',
@@ -359,7 +359,10 @@ test('waterfall stays unverified without trusted host binding while safe numeric
       'ctx_claude'
     ])
     assert.equal(cli.code, 0, cli.stderr || cli.stdout)
-    assert.deepEqual(JSON.parse(cli.stdout), waterfall)
+    const cliJson = JSON.parse(cli.stdout) as SnapshotQueryResponse<SnapshotWaterfallData>
+    assert.equal(cliJson.data.access, 'unverified')
+    assert.equal(cliJson.data.rows.length, 0)
+    assert.ok(cliJson.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
 
     // Safe numeric summary remains available and unchanged by the denied waterfall query.
     const summary = (await mounted.worker.request('snapshot.query', {

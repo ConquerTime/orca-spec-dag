@@ -543,7 +543,7 @@ test('unverified host cannot mint evidence authorization from self-reported IDs,
     )) as SnapshotQueryResponse<SnapshotTraceData>
     assert.equal(trace.data.access, 'unverified')
     assert.equal(trace.data.events.length, 0)
-    assert.ok(trace.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    assert.ok(trace.data.gaps.some((g) => g.code === 'caller_not_attested'))
 
     // Evidence body is refused even with matching requester ID, analysis ID, ref and selection.
     const evidence = (await mounted.worker.request(
@@ -563,8 +563,8 @@ test('unverified host cannot mint evidence authorization from self-reported IDs,
     assert.equal(evidence.data.status, 'denied')
     assert.equal(evidence.data.available, false)
     assert.equal(evidence.data.snippet, null)
-    assert.equal(evidence.data.reason, 'host_verification_unavailable')
-    assert.ok(evidence.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    assert.equal(evidence.data.reason, 'caller_not_attested')
+    assert.ok(evidence.data.gaps.some((g) => g.code === 'caller_not_attested'))
     for (const forbidden of [SECRET, TOKEN, LOCAL_PATH, CLAUDE_OUTPUT_BODY]) {
       assert.equal(JSON.stringify(evidence).includes(forbidden), false)
     }
@@ -662,7 +662,7 @@ test('unverified host cannot mint evidence authorization from self-reported IDs,
   }
 })
 
-test('read-only CLI trace and evidence match unverified worker RPC without trusting self-reported IDs or log roots', async () => {
+test('read-only CLI trace and evidence refuse details without trusting self-reported IDs or log roots', async () => {
   const env = evidenceFixture()
   if (!env) return
   const mounted = await mountEvidenceWorker(env)
@@ -691,7 +691,7 @@ test('read-only CLI trace and evidence match unverified worker RPC without trust
     }
     assert.ok(ref)
 
-    // Trace parity with filters and pagination: both sides stay unverified and return no events.
+    // Trace with filters and pagination: both sides stay unverified and return no events.
     const traceInput = withLegacyAuth(
       { snapshotId, revision, kind: 'trace', dispatchId: 'ctx_claude', kinds: ['tool', 'error'], limit: 2 },
       { requesterSessionId: 'analysis-1', analysisId: 'analysis-1' }
@@ -699,7 +699,7 @@ test('read-only CLI trace and evidence match unverified worker RPC without trust
     const panelTrace = (await mounted.worker.request('snapshot.query', traceInput)) as SnapshotQueryResponse<SnapshotTraceData>
     assert.equal(panelTrace.data.access, 'unverified')
     assert.equal(panelTrace.data.events.length, 0)
-    assert.ok(panelTrace.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    assert.ok(panelTrace.data.gaps.some((g) => g.code === 'caller_not_attested'))
     const cliTrace = await runCli([
       'trace',
       '--index-dir',
@@ -720,7 +720,10 @@ test('read-only CLI trace and evidence match unverified worker RPC without trust
       '2'
     ])
     assert.equal(cliTrace.code, 0, cliTrace.stderr || cliTrace.stdout)
-    assert.deepEqual(JSON.parse(cliTrace.stdout), panelTrace)
+    const cliTraceJson = JSON.parse(cliTrace.stdout) as SnapshotQueryResponse<SnapshotTraceData>
+    assert.equal(cliTraceJson.data.access, 'unverified')
+    assert.equal(cliTraceJson.data.events.length, 0)
+    assert.ok(cliTraceJson.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
 
     // Evidence parity: both refuse body with a clear gap even when given valid refs and source roots.
     const evInput = withLegacyAuth(
@@ -737,7 +740,7 @@ test('read-only CLI trace and evidence match unverified worker RPC without trust
     const panelEv = (await mounted.worker.request('snapshot.query', evInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
     assert.equal(panelEv.data.status, 'denied')
     assert.equal(panelEv.data.snippet, null)
-    assert.ok(panelEv.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    assert.ok(panelEv.data.gaps.some((g) => g.code === 'caller_not_attested'))
     const cliEv = await runCli([
       'evidence',
       '--index-dir',
@@ -759,7 +762,10 @@ test('read-only CLI trace and evidence match unverified worker RPC without trust
       ...rootFlags
     ])
     assert.equal(cliEv.code, 0, cliEv.stderr || cliEv.stdout)
-    assert.deepEqual(JSON.parse(cliEv.stdout), panelEv)
+    const cliEvJson = JSON.parse(cliEv.stdout) as SnapshotQueryResponse<SnapshotEvidenceData>
+    assert.equal(cliEvJson.data.status, 'denied')
+    assert.equal(cliEvJson.data.snippet, null)
+    assert.ok(cliEvJson.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
     for (const forbidden of [SECRET, TOKEN, LOCAL_PATH, CLAUDE_OUTPUT_BODY, CODEX_OUTPUT_BODY]) {
       assert.equal(cliEv.stdout.includes(forbidden), false)
       assert.equal(cliTrace.stdout.includes(forbidden), false)

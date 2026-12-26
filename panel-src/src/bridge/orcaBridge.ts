@@ -6,6 +6,7 @@ import type {
   AnalysisChatCapabilities,
   AnalysisChatInput,
   AnalysisChatRecord,
+  AnalysisPrepareResult,
   DashboardPayload,
   OverviewPayload,
   PendingFocus,
@@ -13,6 +14,7 @@ import type {
   ProjectsListResponse,
   SnapshotCreateResponse,
   SnapshotQueryResponse,
+  SnapshotScopeRequest,
   SnapshotSequenceData,
   SnapshotSummaryData,
   SnapshotTasksData,
@@ -51,11 +53,14 @@ export type PreviewData = {
   centerView?: 'swimlane' | 'flow'
   /** Optional offline-preview helper so screenshots can open the safe native-Chat dialog directly. */
   analysisOpen?: boolean
+  analysisTarget?: (SnapshotScopeRequest & { label?: string | null; questionType?: string | null }) | null
   /** Offline preview material for the safe native-Chat dialog. */
   analysisCapabilities?: AnalysisChatCapabilities | null
   analysisRecords?: AnalysisChatRecord[]
+  analysisPrepare?: AnalysisPrepareResult | null
   analysisFormDefaults?: {
     agent?: string
+    model?: string
     workspaceId?: string
     prompt?: string
     summary?: string
@@ -170,6 +175,22 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
   if (name === 'settings.get') return preview.settings || {}
   if (name === 'analysis.chat.capabilities') return preview.analysisCapabilities || null
   if (name === 'analysis.chat.list') return { records: preview.analysisRecords || [] }
+  if (name === 'analysis.prepare') {
+    if (preview.analysisPrepare) {
+      const inp = (input || {}) as { questionType?: string; question?: string | null }
+      const allowed = ['综合复盘', '耗时', 'Token', '编排', '重复劳动', '自定义问题']
+      const questionType =
+        inp.questionType && allowed.includes(inp.questionType)
+          ? inp.questionType
+          : preview.analysisPrepare.questionType
+      return {
+        ...preview.analysisPrepare,
+        questionType,
+        question: inp.question || preview.analysisPrepare.question
+      }
+    }
+    throw new Error('预览模式未提供固定快照，无法准备分析摘要')
+  }
   if (name === 'analysis.chat.start') {
     const inp = (input || {}) as Partial<AnalysisChatInput>
     const rec =
