@@ -18,8 +18,10 @@ import {
   workloadTip
 } from '../../lib/format'
 import { timeMetricsFromDetail } from '../../lib/timelineMath'
+import { criticalEntry, criticalRole } from '../../lib/criticalPathUi'
 import { Icon, categoryIcon, provenanceIcon, statusIcon } from '../icons/Icon'
 import { MiniBadges } from '../MiniBadges'
+import CriticalPathCard from './CriticalPathCard'
 import RequirementTimeCard from './RequirementTimeCard'
 import SnapshotReviewCard from './SnapshotReviewCard'
 import TimeMetricsCard from './TimeMetricsCard'
@@ -294,6 +296,8 @@ export default function LeftInspectorRail() {
     const tlNode = state.mode === 'timeline' ? findTimelineNode(state.timeline, sp.specKey, node.id) : null
     const timeMetrics = tlNode?.metrics || node.time || null
     const timeScopeLabel = state.mode === 'timeline' ? timelineRangeLabel(state.timelineRange) : '全部'
+    const cpEntry = criticalEntry(sp.criticalPath, node.id)
+    const cpRole = criticalRole(sp.criticalPath, node.id)
     return (
       <>
         <div className="pane-section">
@@ -393,6 +397,55 @@ export default function LeftInspectorRail() {
           </div>
           <TimeMetricsCard m={timeMetrics} />
         </div>
+        {sp.criticalPath && cpRole ? (
+          <div className="pane-section" data-critical-node-role={cpRole}>
+            <div className="section-title">
+              <span>关键路径影响</span>
+              <span>
+                {cpEntry?.critical ? '关键路径 · 零余量' : cpRole === 'slack' ? '有余量分支' : '未参与'}
+              </span>
+            </div>
+            {cpEntry ? (
+              <div className="token-card cp-node-card">
+                <div className="tok-grid">
+                  <div className="kv" title="在不推迟路径长度的前提下可延迟的时间">
+                    <div className="k">可延迟时间</div>
+                    <div
+                      className="v"
+                      style={{ color: cpEntry.critical ? 'var(--amber)' : 'var(--emerald)' }}
+                    >
+                      {fmtDurLong(cpEntry.slackSec)}
+                    </div>
+                  </div>
+                  <div className="kv" title="本任务权重归零后路径长度的最大缩短量">
+                    <div className="k">归零影响</div>
+                    <div className="v">{fmtDurLong(cpEntry.impactSec)}</div>
+                  </div>
+                  <div className="kv">
+                    <div className="k">自身历时</div>
+                    <div className="v">{fmtDurLong(cpEntry.durationSec)}</div>
+                  </div>
+                  <div className="kv" title="最早开始 → 最早结束（相对路径起点）">
+                    <div className="k">最早窗口</div>
+                    <div className="v">
+                      {fmtDurLong(cpEntry.earliestStartSec)} → {fmtDurLong(cpEntry.earliestFinishSec)}
+                    </div>
+                  </div>
+                  <div className="kv" title="最晚开始 → 最晚结束（相对路径起点）">
+                    <div className="k">最晚窗口</div>
+                    <div className="v">
+                      {fmtDurLong(cpEntry.latestStartSec)} → {fmtDurLong(cpEntry.latestFinishSec)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="cp-empty">
+                未参与关键路径：数据缺口、时间冲突或环路；详见 Spec 概览中的缺口说明。
+              </div>
+            )}
+          </div>
+        ) : null}
         <div className="pane-section">
           <div className="section-title">
             <span>双账单 Token 归因</span>
@@ -547,6 +600,13 @@ export default function LeftInspectorRail() {
           <span>{specDurations?.scope === 'run' ? '单 Run' : '需求'} · {specTimeScope}</span>
         </div>
         {specDurations ? <RequirementTimeCard m={specDurations} /> : <TimeMetricsCard m={specTimeMetrics} />}
+      </div>
+      <div className="pane-section">
+        <div className="section-title">
+          <span>关键路径与余量</span>
+          <span>{sp.criticalPath ? (sp.criticalPath.provisional ? '暂估' : '路径影响') : '—'}</span>
+        </div>
+        <CriticalPathCard cp={sp.criticalPath} specKey={sp.specKey} />
       </div>
       <div className="pane-section">
         <div className="section-title">

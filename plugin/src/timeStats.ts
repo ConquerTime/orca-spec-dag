@@ -254,6 +254,7 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
   const firstStart = knownStarts.length > 0 ? Math.min(...knownStarts) : null
   const lastEnd = knownEnds.length > 0 ? Math.max(...knownEnds) : null
   const ongoing = normalized.some((n) => n.ongoing)
+  const anomalous = normalized.some((n) => n.anomalous)
 
   const valid = normalized.filter(
     (n): n is NormalizedDispatchTime & { start: number; end: number } =>
@@ -291,7 +292,8 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
         lastEnd: null,
         asOf: nowSec,
         ongoing: false,
-        unknown: true
+        unknown: true,
+        anomalous
       }
     }
     return {
@@ -312,7 +314,8 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
       lastEnd,
       asOf: nowSec,
       ongoing,
-      unknown: false
+      unknown: false,
+      anomalous
     }
   }
 
@@ -340,7 +343,8 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
       lastEnd,
       asOf: nowSec,
       ongoing,
-      unknown: false
+      unknown: false,
+      anomalous
     }
   }
 
@@ -374,7 +378,8 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
     lastEnd,
     asOf: nowSec,
     ongoing,
-    unknown: false
+    unknown: false,
+    anomalous
   }
 }
 

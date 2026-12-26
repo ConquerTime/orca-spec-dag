@@ -16,6 +16,7 @@ import {
   type AlertItem,
   type CoordinationItem,
   type CoordinatorApproxSummary,
+  type CriticalPathAnalysis,
   type CrossSpecEdge,
   type CrossSpecLink,
   type DashboardPayload,
@@ -50,6 +51,7 @@ import {
   type DispatchTokenMetric,
   type TokenCollectionResult
 } from './tokenTailer.ts'
+import { computeCriticalPath } from './criticalPath.ts'
 import { computeRequirementDurations, computeTimeMetrics, toTimedDispatchInput } from './timeStats.ts'
 
 const SPEC_COLORS = [
@@ -76,6 +78,35 @@ function timeMetricsForDispatches(
     }),
     { nowSec }
   )
+}
+
+function criticalPathForNodes(
+  nodes: SubTaskNode[],
+  missingDepsByNode: Map<string, string[]>,
+  externalDepsByNode: Map<string, string[]>,
+  nowSec: number
+): CriticalPathAnalysis {
+  return computeCriticalPath({
+    nodes: nodes.map((n) => {
+      const t = n.time
+      const total = t?.totalSec
+      const durationSec = typeof total === 'number' && Number.isFinite(total) ? total : null
+      return {
+        id: n.id,
+        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '集成' : n.id.slice(0, 6),
+        title: n.title,
+        deps: n.deps,
+        missingDeps: missingDepsByNode.get(n.id) ?? [],
+        externalDeps: externalDepsByNode.get(n.id) ?? [],
+        durationSec,
+        startSec: t?.firstStart ?? null,
+        endSec: t?.lastEnd ?? null,
+        ongoing: Boolean(t?.ongoing),
+        anomalous: Boolean(t?.anomalous && durationSec !== null)
+      }
+    }),
+    asOf: nowSec
+  })
 }
 
 export type TopoResult = {
@@ -1198,6 +1229,8 @@ export function projectSpecDashboard(opts: {
 
     const nodes: SubTaskNode[] = []
     const intraEdgesRaw: Array<[string, string]> = []
+    const missingDepsByNode = new Map<string, string[]>()
+    const externalDepsByNode = new Map<string, string[]>()
 
     if (parentGraph && parentGraph.subIssues.length > 0) {
       const subIssueNums = new Set(parentGraph.subIssues.map((s) => s.number))
@@ -1260,6 +1293,8 @@ export function projectSpecDashboard(opts: {
 
         const intraDeps: string[] = []
         const crossDepsIn: CrossSpecLink[] = []
+        const missingDepsForNode: string[] = []
+        const externalDepsForNode: string[] = []
         for (const b of sub.blockedBy) {
           const sameRepo = !sp.repo || b.repo.toLowerCase() === sp.repo.toLowerCase()
           if (sameRepo && subIssueNums.has(b.number)) {
@@ -1268,6 +1303,8 @@ export function projectSpecDashboard(opts: {
             intraEdgesRaw.push([depNodeId, nodeId])
           } else {
             const peerSpecKey = sameRepo ? (issueToSpecKey.get(b.number) ?? null) : null
+            if (sameRepo && peerSpecKey) externalDepsForNode.push(`#${b.number}`)
+            else missingDepsForNode.push(sameRepo ? `#${b.number}` : `${b.repo}#${b.number}`)
             const peerNodeId = `gh-${b.number}`
             const active = b.state !== 'CLOSED' && sub.state !== 'CLOSED'
             const link: CrossSpecLink = {
@@ -1325,6 +1362,8 @@ export function projectSpecDashboard(opts: {
           (b) => (!sp.repo || b.repo.toLowerCase() === sp.repo.toLowerCase()) && subIssueNums.has(b.number) && b.state !== 'CLOSED'
         )
         const latestCur = curTs.length > 0 ? curTs[curTs.length - 1] : null
+        if (missingDepsForNode.length > 0) missingDepsByNode.set(nodeId, missingDepsForNode)
+        if (externalDepsForNode.length > 0) externalDepsByNode.set(nodeId, externalDepsForNode)
 
         nodes.push({
           id: nodeId,
@@ -1450,6 +1489,8 @@ export function projectSpecDashboard(opts: {
         const cls = taskClassMap.get(t.id)
         const turns = taskMaxTurns.get(t.id) ?? 0
         const deps = t.deps.filter((d) => idSet.has(d))
+        const missingDeps = t.deps.filter((d) => !idSet.has(d))
+        if (missingDeps.length > 0) missingDepsByNode.set(t.id, missingDeps)
         for (const dep of deps) intraEdgesRaw.push([dep, t.id])
         nodes.push({
           id: t.id,
@@ -1509,6 +1550,7 @@ export function projectSpecDashboard(opts: {
       }
     }
 
+    const criticalPath = criticalPathForNodes(nodes, missingDepsByNode, externalDepsByNode, nowSec)
     const counts = summarizeCounts(nodes)
     const specLedger = aggregateLedgerFromDispatches({
       currentDispatches: currentRunDispatches,
@@ -1581,7 +1623,8 @@ export function projectSpecDashboard(opts: {
       hasCycle: topo.hasCycle,
       time: timeMetricsForDispatches(allSpecDispatches, globalDispatchWorkloads, nowSec),
       ...(sp.timeEvidence !== undefined ? { timeEvidence: sp.timeEvidence } : {}),
-      durationMetrics
+      durationMetrics,
+      criticalPath
     })
   })
 
@@ -1652,6 +1695,8 @@ export function projectRunDashboard(opts: {
   const nodes: SubTaskNode[] = []
   const taskIds = new Set(tasks.map((t) => t.id))
   const intraEdgesRaw: Array<[string, string]> = []
+  const missingDepsByNode = new Map<string, string[]>()
+  const externalDepsByNode = new Map<string, string[]>()
 
   for (const t of tasks) {
     const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
@@ -1679,6 +1724,8 @@ export function projectRunDashboard(opts: {
     if (cls.isRework) reworkTaskKeys.add(`${t.runId}:${t.id}`)
     const hostMatch = matchWorkspaceAndAgent([], ds, opts.host, opts.bundle.boundTerminalByDispatch)
     const deps = t.deps.filter((d) => taskIds.has(d))
+    const missingDeps = t.deps.filter((d) => !taskIds.has(d))
+    if (missingDeps.length > 0) missingDepsByNode.set(t.id, missingDeps)
     for (const dep of deps) intraEdgesRaw.push([dep, t.id])
 
     nodes.push({
@@ -1737,6 +1784,7 @@ export function projectRunDashboard(opts: {
     to,
     ...(topo.cycleEdges.has(`${from}->${to}`) ? { isCycle: true } : {})
   }))
+  const criticalPath = criticalPathForNodes(nodes, missingDepsByNode, externalDepsByNode, nowSec)
 
   let coordinatorApprox: CoordinatorApproxSummary | null = null
   if (run?.coordinatorSessionId) {
@@ -1804,7 +1852,8 @@ export function projectRunDashboard(opts: {
             return toTimedDispatchInput(d, workload === 'rework', workload)
           }),
           nowSec
-        })
+        }),
+        criticalPath
       }
     : null
 
