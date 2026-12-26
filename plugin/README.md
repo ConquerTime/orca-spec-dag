@@ -105,9 +105,11 @@ CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重�
 - 首次打开先进入「首次使用确认」，显示范围、目标 Agent、模型、工作区、问题类型、点击时固定版本、脱敏摘要与可能消耗；点「取消」只关闭对话框，不创建会话、不发送消息。确认后才固定快照并只提交一次。
 - 模型不硬编码：`analysis.chat.capabilities` 通过 `orca agent models --agent <id> --worktree <selector> --json` 读取所选 Agent 的可用模型 ID 列表，对话框允许从列表选择或手填。`analysis.chat.start` 必须显式提供模型 ID；缺失时阻止启动并提示，不会静默改用默认模型。
 - 点击时由 `analysis.prepare` 固定快照（`snapshotId + revision + rulesVersion + dataVersion + asOf`）并生成脱敏摘要与默认分析提示；关联记录保存 `scope`。运行中的 `wait` / `list` 始终沿用点击时版本，新快照不会改写旧记录。私有索引被 `snapshot.rebuild` 清空后，分析关联、会话 ID、请求 ID 与独立用量仍保留，旧版本标记为「不可用」并给出重新分析提示；重复点击或状态未确认时不重新启动、不重发消息。
-- 新对话通过独立参数显式传递所选 `--agent`、`--model` 与 `--worktree id:<工作区>`、`--surface chat`，启动后先 `agent show` 核对 `kind=chat` 与会话 ID，再仅发送一次；启动/发送回执待确认时保留可复制脱敏摘要与提示词，会话关闭或从宿主列表消失后仍保留 `orca_session_id:...` 标识。
+- 新对话通过独立参数显式传递所选 `--agent`、`--model` 与 `--worktree <selector>`、`--surface chat`，启动后先解析目标物理 `worktreeId`，再核对启动顶层 `worktreeId` 与 `agent show places[].worktreeId`/`hostId`，最后仅发送一次；启动/发送回执待确认时保留可复制脱敏摘要与提示词，会话关闭或从宿主列表消失后仍保留 `orca_session_id:...` 标识。
+- **空白原生 Chat 平台限制（Orca 1.4.323）**：空白 Chat 在首条消息（首个 turn）前没有公开 status 行，`agent show` 即使 `kind=chat`、会话 ID 与启动 `worktreeId` 正确仍持续返回 `places: []`，`agent list` 也无该会话。插件保持未核验零发送、不自动重放，不把空 `places`、工作区同名或启动回执当作通过条件；失败记录保留 `sessionId`/`sessionAddress`/`operationId`/物理工作区 ID 与可复制脱敏摘要、提示词，供人工核对后复制到核对后的新对话，并禁止按原 ID 恢复与重复新建以避免重复创建。
+- **独立身份原因码与通俗文案**：`identity_places_unpublished`（空白无位置：对话已创建但位置未发布，重试/等待不会解决）、`identity_place_conflict`（位置冲突：物理 `worktreeId`/`hostId` 不匹配，含显示名同名）、`identity_not_chat`（`agent show` 或位置不是原生对话）、`identity_missing`（缺少 `kind`、`orcaSessionId` 或 `places` 列表）、`identity_mismatch`（会话 ID 与启动回执不一致）分别写入记录 `error.code`、`identity.code` 与面板错误/回退提示；这些状态均为 `launch_unconfirmed`、`retrySafe:false`、`retryKind:none`，目标可核验时仍只投递一次，已确认过的正常降级（启动拒绝、意外终端、发送拒绝/待确认等）保持原行为。
 - 分析会话用量独立核算：Worker 仅用分析记录中的会话 ID 读取该会话自身日志，在记录中单列 `analysisUsage`（Token、轮次、模型），不并入原任务、项目「沟通中」列表或项目总览基准。模拟样例新增 4,000 分析 Token 时，原任务 Worker 170,000 / 协调者 30,000 与固定快照账单保持不变。
-- 未实测项：受控真实 Orca 环境中的独立 Chat 报告与追问、真实 `--model` 在目标 Agent 上生效、会话关闭后按 ID 重新聚焦/回看以及原生对话聚焦。本票仅以模拟 Orca 宿主 Worker 公共请求响应与面板预览验证，未启动真实 Chat、未发送外部消息。
+- 未实测项：受控真实 Orca 环境中的独立 Chat 报告与追问、真实 `--model` 在目标 Agent 上生效、空白 Chat 在用户手动发送首条消息后的位置出现与回看、会话关闭后按 ID 重新聚焦/回看以及原生对话聚焦。本票仅以模拟 Orca 宿主 Worker 公共请求响应（`analysisBlankChatWorker.test.ts` 等）与面板预览验证，未启动真实 Chat、未发送外部消息，也未读取真实会话、日志或数据库。
 
 ### 项目排行、异常直达与项目综合分析（`#16`）
 

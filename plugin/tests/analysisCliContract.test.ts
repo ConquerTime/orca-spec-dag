@@ -332,16 +332,25 @@ test('selector mapping keeps identity:/folder: prefixes and launch receipt must 
 })
 
 test('workspace identity requires exact launch worktreeId and agent show place worktreeId; same display name never passes', async () => {
-  const cases: Array<{ name: string; launch?: CliHandler; show?: CliHandler; code: string; sendBlocked?: boolean }> = [
+  const cases: Array<{
+    name: string
+    launch?: CliHandler
+    show?: CliHandler
+    code: string
+    sendBlocked?: boolean
+    sessionId?: string | null
+  }> = [
     {
       name: 'launch worktreeId differs from resolved target',
       launch: () => jsonResult({ outcome: { kind: 'structured', sessionId: CHAT_ID }, worktreeId: 'wt-other', receipt: { detail: 'other' } }),
-      code: 'launch_workspace_mismatch'
+      code: 'launch_workspace_mismatch',
+      sessionId: null
     },
     {
       name: 'launch worktreeId missing',
       launch: () => jsonResult({ outcome: { kind: 'structured', sessionId: CHAT_ID }, receipt: { detail: 'missing' } }),
-      code: 'launch_workspace_missing'
+      code: 'launch_workspace_missing',
+      sessionId: null
     },
     {
       name: 'show place has same workspace name but different physical worktreeId',
@@ -351,7 +360,7 @@ test('workspace identity requires exact launch worktreeId and agent show place w
           kind: 'chat',
           places: [{ kind: 'chat', worktreeId: 'wt-other', workspace: 'safe-wt', hostId: 'local', orcaSessionId: CHAT_ID }]
         }),
-      code: 'identity_unverified'
+      code: 'identity_place_conflict'
     },
     {
       name: 'show place has expected worktreeId but wrong host',
@@ -361,12 +370,12 @@ test('workspace identity requires exact launch worktreeId and agent show place w
           kind: 'chat',
           places: [{ kind: 'chat', worktreeId: PHYSICAL_WORKTREE, workspace: 'safe-wt', hostId: 'remote', orcaSessionId: CHAT_ID }]
         }),
-      code: 'identity_unverified'
+      code: 'identity_place_conflict'
     },
     {
       name: 'show places empty',
       show: () => jsonResult({ orcaSessionId: CHAT_ID, kind: 'chat', places: [] }),
-      code: 'identity_unverified'
+      code: 'identity_places_unpublished'
     },
     {
       name: 'show place is terminal',
@@ -376,7 +385,7 @@ test('workspace identity requires exact launch worktreeId and agent show place w
           kind: 'chat',
           places: [{ kind: 'terminal', worktreeId: PHYSICAL_WORKTREE, workspace: 'safe-wt', hostId: 'local' }]
         }),
-      code: 'identity_unverified'
+      code: 'identity_not_chat'
     }
   ]
   for (const c of cases) {
@@ -394,7 +403,7 @@ test('workspace identity requires exact launch worktreeId and agent show place w
       })
       assert.equal(record.status, 'launch_unconfirmed', c.name)
       assert.equal(record.error?.code, c.code, c.name)
-      assert.equal(record.sessionId, null, c.name)
+      assert.equal(record.sessionId, c.sessionId === undefined ? CHAT_ID : c.sessionId, c.name)
       assert.equal(record.accepted, false, c.name)
       assert.equal(cli.calls.filter((x) => x.args[0] === 'agent' && x.args[1] === 'send').length, 0, c.name)
     } finally {

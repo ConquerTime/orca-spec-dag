@@ -1363,6 +1363,7 @@ html, body {
   line-height: 1.5;
 }
 .analysis-alert.bad { color: var(--rose); background: var(--rose-bg); border: 1px solid rgba(244, 63, 94, 0.35); }
+.analysis-alert.warn { color: var(--amber); background: var(--amber-bg); border: 1px solid rgba(245, 158, 11, 0.36); }
 .analysis-steps { font-size: 10px; color: var(--text-dim); }
 .analysis-steps summary { cursor: pointer; font-weight: 700; color: var(--text-dim); }
 .analysis-steps ul { list-style: none; margin: 5px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }

@@ -1726,7 +1726,15 @@ export type AnalysisChatRecord = {
   operationId: string | null
   retrySafe: boolean
   retryKind: 'launch' | 'send' | 'none'
-  identity: { verified: boolean; method: string; detail: string } | null
+  identity: {
+    verified: boolean
+    method: string
+    detail: string
+    /** 未验证时的独立原因码（空白无位置/位置冲突/非 Chat/身份缺失或不一致/其他）。 */
+    code?: string | null
+    kindMatched?: boolean | null
+    placeVerified?: boolean | null
+  } | null
   usage: { note: string }
   error: { code: string; message: string } | null
   result: {
