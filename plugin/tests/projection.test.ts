@@ -649,3 +649,93 @@ test('projectSpecDashboard deduplicates cross-Run tokens and isolates coordinato
   assert.equal(patch.changedNodes?.length, 1)
   assert.equal(patch.changedNodes?.[0].status, 'ready')
 })
+
+test('task alerts carry the concrete requirement nodeId and nodes expose linked taskIds for narrow jump targets', () => {
+  const specs: DiscoveredSpec[] = [
+    {
+      specKey: 'acme/alpha#100',
+      parentIssueNumber: 100,
+      repo: 'acme/alpha',
+      itemNumber: 10,
+      itemTitle: 'Spec Alpha',
+      itemStatus: 'in_progress',
+      itemWaitText: null,
+      itemQuestion: null,
+      itemUpdatedAt: null,
+      ownerName: 'alpha-bot',
+      chatId: 'c1',
+      currentRunId: 'run_cur',
+      historicalRunIds: [],
+      source: 'github_parent'
+    }
+  ]
+  const ghGraph: GhRepoGraph = {
+    repo: 'acme/alpha',
+    syncedAt: '2026-12-25T10:00:00Z',
+    parents: {
+      '100': {
+        number: 100,
+        title: 'Spec Alpha',
+        state: 'OPEN',
+        url: 'https://github.com/acme/alpha/issues/100',
+        updatedAt: '2026-12-25T10:00:00Z',
+        subIssues: [
+          {
+            number: 101,
+            title: 'Build API',
+            state: 'OPEN',
+            url: 'https://github.com/acme/alpha/issues/101',
+            labels: [],
+            blockedBy: [],
+            linkedPrs: []
+          }
+        ]
+      }
+    },
+    openPrs: []
+  }
+  const tFail = makeTask({ id: 't_fail', runId: 'run_cur', title: '#101@dev Build API', status: 'failed' })
+  const bundle: LocalRunsBundle = {
+    available: true,
+    note: 'ok',
+    runs: new Map([
+      ['run_cur', { id: 'run_cur', objective: 'Active', coordinatorSessionId: null, createdAt: '2026-12-25 08:00:00', updatedAt: '2026-12-25 09:00:00' }]
+    ]),
+    tasksByRun: new Map([['run_cur', [tFail]]]),
+    dispatchesByRun: new Map([['run_cur', []]]),
+    dispatchesByTask: new Map([['t_fail', []]]),
+    allDispatches: [],
+    boundTerminalByDispatch: new Map()
+  }
+  const tokenResult: TokenCollectionResult = {
+    byDispatch: new Map(),
+    byCoordinatorSessionRun: new Map(),
+    coveragePct: 100,
+    cacheHits: 0,
+    totalSessions: 0,
+    collectedAt: '2026-12-25T10:00:00Z'
+  }
+  const host: HostSnapshot = { workspaces: [], agents: [], workspaceAvailable: true, agentAvailable: true, note: '' }
+  const dash = projectSpecDashboard({
+    botName: 'alpha-bot',
+    repo: 'acme/alpha',
+    specs,
+    coordinationItems: [],
+    ghGraph,
+    bundle,
+    tokenResult,
+    host,
+    localHeadShas: new Map(),
+    availableRuns: [],
+    settings: DEFAULT_SETTINGS,
+    freshness: makeFreshness()
+  })
+  const node = dash.specs[0].nodes.find((n) => n.id === 'gh-101')
+  assert.ok(node)
+  assert.deepEqual(node!.taskIds, ['t_fail'])
+  const failed = dash.alerts.find((a) => a.kind === 'task_failed')
+  assert.ok(failed)
+  assert.equal(failed!.nodeId, 'gh-101')
+  assert.equal(failed!.specKey, 'acme/alpha#100')
+  assert.equal(failed!.taskId, 't_fail')
+})

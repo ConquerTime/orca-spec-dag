@@ -128,6 +128,13 @@ node plugin/bin/specdag-query.mjs selection --index-dir "<orcaAppData>/plugins-d
 node plugin/bin/specdag-query.mjs report    --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --window-start 1766620000 --window-end 1766623600 --question-type Token
 ```
 
+### 窄栏直达任务与跨视角选择保留（`#15`）
+
+- 440px 窄栏展示整体与各需求进度、简短历时、历史累计 Token 和逐需求「分析」按钮；需求行、主题切换、会话与告警均使用可聚焦按钮，支持键盘 Enter/Space 与深浅主题，无横向溢出。
+- 窄栏告警跳转携带 `specKey + nodeId + taskId + runId`（Worker 投影为执行任务告警补齐具体 `nodeId`，节点补充 `taskIds`），经 `nav.openTab` 写入待处理目标并由主标签页 `panel.hello` 消费一次；仅含 `specKey` / `issueNumber` 的旧入口继续按需求或 `gh-<issue>` 节点打开。
+- 面板偏好保存视角、选中对象、筛选/搜索、中心视图、时间轴范围与缩放、DAG 滚动、时间轴滚动、Flow 视口和展开层级；跨视角切换、刷新和重新打开保留仍有效的目标。显式跳转优先于上次偏好；目标失效时停在最近可识别上级并提示原因，不自动改用其他需求或任务。分析入口与 Worker 快照范围均拒绝失效目标，且不在分析弹窗未固定快照版本时发送。
+- 验证：纯解析单测、模拟 Orca 宿主 Worker 公共请求响应（`nav.openTab` → `panel.hello` 往返、失效范围拒绝）、受影响统计/投影测试，以及面板 typecheck、临时目录构建与 440px/主标签页浏览器预览。未实测项：真实 Orca 应用内窄栏与主标签页跨窗口跳转、真实宿主刷新时机与原生可访问性屏幕阅读器；本票未启动真实 Orca 会话、未发送外部消息。
+
 ### 项目排行、异常直达与项目综合分析（`#16`）
 
 - **排行指标切换**：总览新增「项目排行」，可即时切换历时、Token、返工、等待、协调开销与重复调用六种指标，不触发模型请求。排行只统计当前项目关联需求及其当前/历史 Run，临时 Run 不纳入；每个指标明示统计范围、口径与「未知 N」计数。未知项（缺交付与执行边界、缺日志/未派发、缺协调者时段、无执行记录等）排在末尾且不按 0 计；Token 部分覆盖、协调者估算缺口和重复调用候选标为「部分 / 线索」。

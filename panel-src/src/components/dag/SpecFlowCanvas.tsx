@@ -12,7 +12,7 @@ import type {
   SpecSwimlane,
   SubTaskNode
 } from '../../../../plugin/src/protocol'
-import { nodeMatchesFilter, useDashboardStore } from '../../store/useDashboardStore'
+import { dashboardActions, nodeMatchesFilter, useDashboardStore } from '../../store/useDashboardStore'
 import { isCriticalEdge } from '../../lib/criticalPathUi'
 import {
   layoutSpecFlowGraph,
@@ -365,8 +365,10 @@ function SpecFlowInner({ models, crossSpecEdges }: FlowCanvasProps) {
           zoomOnPinch
           minZoom={0.2}
           maxZoom={1.8}
-          fitView
+          defaultViewport={state.flowViewport ?? undefined}
+          fitView={!state.flowViewport}
           fitViewOptions={{ padding: 0.15, maxZoom: 1 }}
+          onMoveEnd={(_event, viewport) => dashboardActions.setFlowViewport(viewport)}
           proOptions={{ hideAttribution: true }}
           colorMode={state.theme === 'light' ? 'light' : 'dark'}
         >

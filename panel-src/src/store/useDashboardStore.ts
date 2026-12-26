@@ -10,7 +10,8 @@ import {
   openExternal,
   rpc,
   savePrefs,
-  subscribeSyncPatch
+  subscribeSyncPatch,
+  type UiPrefs
 } from '../bridge/orcaBridge'
 import { timelineTasksForNode } from '../lib/timelineMath'
 import type {
@@ -44,6 +45,14 @@ import type {
   TimelineRange,
   ViewMode
 } from '../../../plugin/src/protocol'
+import {
+  hasExplicitTarget,
+  resolveAlertJumpTarget,
+  resolveEntryTarget,
+  resolveSelectionAnalysisScope,
+  resolveTargetSelection,
+  type ResolvedSelection
+} from '../../../plugin/src/navigation'
 
 export type FilterId = 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
 export type AppMode = 'overview' | 'detail' | 'spec' | 'run' | 'timeline' | 'sequence'
@@ -192,6 +201,12 @@ export type DashboardState = {
   toast: string | null
   focusRequest: FocusRequest | null
   flashNode: FlashNode | null
+  /** 最近一次跳转/恢复目标的失效或降级说明；有值时禁止改用其他任务发起分析。 */
+  targetNotice: string | null
+  dagScrollTop: number
+  timelineScrollLeft: number
+  timelineScrollTop: number
+  flowViewport: { x: number; y: number; zoom: number } | null
 }
 
 const initialState: DashboardState = {
@@ -273,7 +288,12 @@ const initialState: DashboardState = {
   refreshing: false,
   toast: null,
   focusRequest: null,
-  flashNode: null
+  flashNode: null,
+  targetNotice: null,
+  dagScrollTop: 0,
+  timelineScrollLeft: 0,
+  timelineScrollTop: 0,
+  flowViewport: null
 }
 
 let state: DashboardState = initialState
@@ -439,6 +459,8 @@ function applyThemeClass(theme: Theme) {
   document.documentElement.classList.toggle('light', theme === 'light')
 }
 
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+
 function persistPrefs() {
   void savePrefs({
     theme: state.theme,
@@ -446,8 +468,128 @@ function persistPrefs() {
     rightCollapsed: state.rightCollapsed,
     entityKind: state.entityKind,
     botName: state.botName || undefined,
-    projectKey: state.projectKey || undefined
+    projectKey: state.projectKey || undefined,
+    mode: state.mode === 'detail' ? 'overview' : state.mode,
+    runId: state.runId || undefined,
+    timelineRunId: state.timelineRunId || undefined,
+    selectedKind: state.selectedKind || undefined,
+    selectedSpecKey: state.selectedSpecKey || undefined,
+    selectedNodeId: state.selectedNodeId || undefined,
+    selectedStepId: state.selectedStepId || undefined,
+    filter: state.filter,
+    search: state.search,
+    specFilter: state.specFilter,
+    onlyAnom: state.onlyAnom,
+    centerView: state.centerView,
+    timelineRange: state.timelineRange,
+    timelineZoom: state.timelineZoom,
+    timelineScrollLeft: state.timelineScrollLeft,
+    timelineScrollTop: state.timelineScrollTop,
+    dagScrollTop: state.dagScrollTop,
+    flowViewport: state.flowViewport || undefined,
+    collapsedSpecs: state.collapsedSpecs,
+    unfoldedSpecs: state.unfoldedSpecs,
+    allUnfolded: state.allUnfolded,
+    timelineExpandedNodes: state.timelineExpandedNodes,
+    timelineExpandedTasks: state.timelineExpandedTasks,
+    timelineCollapsedSpecs: state.timelineCollapsedSpecs,
+    timelineExpandedDispatches: state.timelineExpandedDispatches,
+    stepPaneOpen: state.stepPaneOpen
   })
+}
+
+function schedulePersistPrefs() {
+  if (persistTimer) clearTimeout(persistTimer)
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    persistPrefs()
+  }, 160)
+}
+
+function isAppMode(value: unknown): value is AppMode {
+  return (
+    value === 'overview' ||
+    value === 'spec' ||
+    value === 'run' ||
+    value === 'timeline' ||
+    value === 'sequence'
+  )
+}
+
+function focusAppMode(focus: PendingFocus): AppMode | null {
+  if (focus.appMode && isAppMode(focus.appMode)) return focus.appMode
+  if (focus.mode) return focus.mode
+  if (focus.specKey) return focus.specKey.startsWith('run:') ? 'run' : 'spec'
+  if (focus.runId) return 'run'
+  return null
+}
+
+function selectionPatch(res: ResolvedSelection): Partial<DashboardState> {
+  const degraded = Boolean(res.degraded) || !res.valid
+  return {
+    selectedKind: res.selectedKind,
+    selectedSpecKey: res.selectedSpecKey,
+    selectedNodeId: res.selectedNodeId,
+    selectedStepId: null,
+    targetNotice: res.notice,
+    ...(degraded
+      ? {
+          stepPaneOpen: false,
+          stepScope: 'current' as StepScope,
+          stepHistoryRunId: null,
+          stepsPayload: null
+        }
+      : {})
+  }
+}
+
+function reconcileSelection(notify: boolean): void {
+  const dash = state.dashboard
+  if (!dash) return
+  if (!state.selectedSpecKey && !state.selectedNodeId) return
+  const prevNotice = state.targetNotice
+  const res = resolveTargetSelection(dash, {
+    specKey: state.selectedSpecKey,
+    nodeId: state.selectedNodeId
+  })
+  const wasStep = state.selectedKind === 'step' && Boolean(state.selectedStepId)
+  let keepStep = wasStep && res.valid && !res.degraded
+  if (keepStep && state.stepsPayload) {
+    keepStep = state.stepsPayload.nodes.some((n) => n.id === state.selectedStepId)
+  }
+  if (!keepStep && wasStep && res.valid && !res.degraded) {
+    // The step disappeared while its parent task still exists: stop at the node with a reason.
+    const patch: Partial<DashboardState> = {
+      selectedKind: res.selectedKind,
+      selectedSpecKey: res.selectedSpecKey,
+      selectedNodeId: res.selectedNodeId,
+      selectedStepId: null,
+      targetNotice: '目标执行任务已失效，已停在上级子任务，不会改用其他任务'
+    }
+    setState(patch)
+    if (notify) showToast(patch.targetNotice || '')
+    return
+  }
+  const nextNotice = res.notice ?? (res.valid && !res.degraded ? state.targetNotice : null)
+  const patch: Partial<DashboardState> = {
+    selectedKind: keepStep ? 'step' : res.selectedKind,
+    selectedSpecKey: res.selectedSpecKey,
+    selectedNodeId: res.selectedNodeId,
+    targetNotice: nextNotice
+  }
+  if (!keepStep) {
+    if (state.selectedStepId) patch.selectedStepId = null
+    if (res.degraded || !res.valid) {
+      patch.stepPaneOpen = false
+      patch.stepScope = 'current'
+      patch.stepHistoryRunId = null
+      patch.stepsPayload = null
+    }
+  }
+  const changed = (Object.keys(patch) as Array<keyof DashboardState>).some((key) => state[key] !== patch[key])
+  if (!changed) return
+  setState(patch)
+  if (res.notice && notify && res.notice !== prevNotice) showToast(res.notice)
 }
 
 function showToast(msg: string) {
@@ -487,7 +629,7 @@ async function openFullTab(focus: PendingFocus) {
 
 // ── Data loading ──────────────────────────────────────────────────────────
 
-async function loadDashboard(forceRefresh?: boolean): Promise<void> {
+async function loadDashboard(forceRefresh?: boolean, options?: { skipDefaultSelection?: boolean }): Promise<void> {
   try {
     const reqMode = getDashboardMode()
     const reqRunId = reqMode === 'run' ? getActiveRunId() : null
@@ -497,12 +639,22 @@ async function loadDashboard(forceRefresh?: boolean): Promise<void> {
       runId: reqRunId || undefined,
       forceRefresh: Boolean(forceRefresh)
     })
-    const patch: Partial<DashboardState> = { dashboard: dash }
-    if (!state.selectedSpecKey && dash.specs.length > 0) {
-      patch.selectedKind = 'spec'
-      patch.selectedSpecKey = dash.specs[0].specKey
+    setState({ dashboard: dash })
+    reconcileSelection(false)
+    // Only pick a default when there is no requested target at all. An invalid
+    // explicit target keeps its own key + notice instead of swapping to another spec.
+    if (
+      !options?.skipDefaultSelection &&
+      !state.selectedSpecKey &&
+      !state.targetNotice &&
+      dash.specs.length > 0
+    ) {
+      setState({
+        selectedKind: 'spec',
+        selectedSpecKey: dash.specs[0].specKey,
+        selectedNodeId: null
+      })
     }
-    setState(patch)
     if (state.mode === 'timeline') {
       await loadTimeline()
     }
@@ -1074,24 +1226,40 @@ async function openSpecGraph(specKey: string, nodeId?: string | null): Promise<v
     selectedSpecKey: specKey,
     selectedNodeId: null,
     selectedStepId: null,
-    stepPaneOpen: false
+    stepPaneOpen: false,
+    targetNotice: null
   })
-  await loadDashboard(false)
-  if (!state.dashboard || !findSpec(state.dashboard, specKey)) return
+  await loadDashboard(false, { skipDefaultSelection: true })
+  if (!state.dashboard || !findSpec(state.dashboard, specKey)) {
+    const msg = state.targetNotice || `目标需求「${specKey}」已失效，已停留在当前项目`
+    setState({ targetNotice: msg })
+    showToast(msg)
+    persistPrefs()
+    return
+  }
   if (nodeId) {
-    await selectSubTask(specKey, nodeId)
-    setState({
-      focusRequest: { specKey, nodeId, nonce: nextNonce() },
-      flashNode: { specKey, nodeId, nonce: nextNonce() }
-    })
+    const res = resolveTargetSelection(state.dashboard, { specKey, nodeId })
+    if (res.selectedKind === 'node' && res.valid && !res.degraded) {
+      await selectSubTask(specKey, res.selectedNodeId!)
+      setState({
+        targetNotice: null,
+        focusRequest: { specKey, nodeId: res.selectedNodeId!, nonce: nextNonce() },
+        flashNode: { specKey, nodeId: res.selectedNodeId!, nonce: nextNonce() }
+      })
+    } else {
+      setState(selectionPatch(res))
+      if (res.notice) showToast(res.notice)
+    }
   } else {
     setState({
       selectedKind: 'spec',
       selectedSpecKey: specKey,
       selectedNodeId: null,
+      targetNotice: null,
       focusRequest: { specKey, nonce: nextNonce() }
     })
   }
+  persistPrefs()
 }
 
 async function handleOverviewAttention(item: OverviewAttention): Promise<void> {
@@ -1178,9 +1346,11 @@ async function selectSubTask(specKey: string, nodeId: string): Promise<void> {
     selectedStepId: null,
     stepPaneOpen: true,
     stepScope: 'current',
-    stepHistoryRunId: null
+    stepHistoryRunId: null,
+    targetNotice: null
   })
   await loadSteps()
+  persistPrefs()
 }
 
 async function selectStep(runId: string, taskId: string): Promise<void> {
@@ -1190,6 +1360,7 @@ async function selectStep(runId: string, taskId: string): Promise<void> {
     selectedKind: 'step',
     selectedStepId: taskId
   })
+  persistPrefs()
   if (state.taskDetailCache[key] || alreadyLoading) return
   setState({ loadingDetailKey: key })
   try {
@@ -1204,50 +1375,69 @@ async function selectStep(runId: string, taskId: string): Promise<void> {
   }
 }
 
-async function jumpToNode(specKey: string, nodeId: string): Promise<void> {
+async function jumpToTarget(target: PendingFocus): Promise<void> {
+  const desired = focusAppMode(target)
+  const runId = target.runId || (target.specKey?.startsWith('run:') ? target.specKey.slice(4) : null)
+  if ((desired === 'run' || runId) && (state.mode !== 'run' || (runId && state.runId !== runId))) {
+    setState({
+      mode: 'run',
+      runId: runId || state.runId,
+      timelineRunId: null,
+      timeline: null
+    })
+    await loadDashboard(false, { skipDefaultSelection: true })
+  } else if (state.mode === 'timeline' && desired && desired !== 'timeline') {
+    setState({
+      mode: desired === 'run' ? 'run' : 'spec',
+      ...(desired === 'run' && runId ? { runId } : {}),
+      timelineRunId: null,
+      timeline: null
+    })
+    await loadDashboard(false, { skipDefaultSelection: true })
+  }
   setState((s) => ({
     filter: 'all',
     specFilter: 'all',
     onlyAnom: false,
     search: '',
-    collapsedSpecs: { ...s.collapsedSpecs, [specKey]: false },
-    unfoldedSpecs: { ...s.unfoldedSpecs, [specKey]: true }
+    ...(target.specKey
+      ? {
+          collapsedSpecs: { ...s.collapsedSpecs, [target.specKey]: false },
+          unfoldedSpecs: { ...s.unfoldedSpecs, [target.specKey]: true }
+        }
+      : {})
   }))
-  if (state.mode === 'timeline') {
-    const nextMode: ViewMode = specKey.startsWith('run:') ? 'run' : 'spec'
-    setState({
-      mode: nextMode,
-      runId: nextMode === 'run' ? specKey.slice(4) : state.runId,
-      timelineRunId: null,
-      timeline: null
-    })
-    await loadDashboard(false)
+  const res = resolveTargetSelection(state.dashboard, target)
+  if (res.selectedKind === 'node' && res.valid && !res.degraded && res.selectedSpecKey && res.selectedNodeId) {
+    const specKey = res.selectedSpecKey
+    const nodeId = res.selectedNodeId
     await selectSubTask(specKey, nodeId)
     setState({
+      targetNotice: null,
       focusRequest: { specKey, nodeId, nonce: nextNonce() },
       flashNode: { specKey, nodeId, nonce: nextNonce() }
     })
-    return
+  } else {
+    setState(selectionPatch(res))
+    if (res.selectedKind === 'spec' && res.valid && res.selectedSpecKey) {
+      setState({ focusRequest: { specKey: res.selectedSpecKey, nonce: nextNonce() } })
+    }
+    if (res.notice) showToast(res.notice)
   }
-  await selectSubTask(specKey, nodeId)
-  setState({
-    focusRequest: { specKey, nodeId, nonce: nextNonce() },
-    flashNode: { specKey, nodeId, nonce: nextNonce() }
-  })
+  persistPrefs()
+}
+
+async function jumpToNode(specKey: string, nodeId: string): Promise<void> {
+  await jumpToTarget({ specKey, nodeId })
 }
 
 function handleAlertClick(a: AlertItem): void {
-  if (a.specKey && a.nodeId) {
-    void jumpToNode(a.specKey, a.nodeId)
-  } else if (a.specKey) {
-    setState({
-      specFilter: a.specKey,
-      selectedKind: 'spec',
-      selectedSpecKey: a.specKey,
-      selectedNodeId: null,
-      focusRequest: { specKey: a.specKey, nonce: nextNonce() }
-    })
-  } else if (a.url) {
+  const target = resolveAlertJumpTarget(a, state.dashboard)
+  if (target?.specKey) {
+    void jumpToTarget(target)
+    return
+  }
+  if (a.url) {
     openExternalUrl(a.url)
   } else if (a.terminalId || a.workspaceId) {
     rpc('nav.openTarget', {
@@ -1312,6 +1502,7 @@ function applySyncPatch(patch: SyncPatchEvent): void {
     next = applyPatchNodes(next, patch.changedNodes)
   }
   setState({ dashboard: next })
+  reconcileSelection(true)
   if (state.mode === 'timeline') {
     void loadTimeline()
   } else if (state.mode === 'overview') {
@@ -1322,6 +1513,51 @@ function applySyncPatch(patch: SyncPatchEvent): void {
 }
 
 // ── Boot / dispose ────────────────────────────────────────────────────────
+
+function prefsStatePatch(prefs: UiPrefs): Partial<DashboardState> {
+  const patch: Partial<DashboardState> = {}
+  if (prefs.theme === 'light' || prefs.theme === 'dark') patch.theme = prefs.theme
+  if (typeof prefs.leftCollapsed === 'boolean') patch.leftCollapsed = prefs.leftCollapsed
+  if (typeof prefs.rightCollapsed === 'boolean') patch.rightCollapsed = prefs.rightCollapsed
+  if (prefs.mode && isAppMode(prefs.mode)) patch.mode = prefs.mode
+  if (prefs.runId) patch.runId = prefs.runId
+  if (prefs.timelineRunId) patch.timelineRunId = prefs.timelineRunId
+  if (prefs.filter) patch.filter = prefs.filter
+  if (typeof prefs.search === 'string') patch.search = prefs.search
+  if (prefs.specFilter) patch.specFilter = prefs.specFilter
+  if (typeof prefs.onlyAnom === 'boolean') patch.onlyAnom = prefs.onlyAnom
+  if (prefs.centerView) patch.centerView = prefs.centerView
+  if (prefs.timelineRange) patch.timelineRange = prefs.timelineRange
+  if (typeof prefs.timelineZoom === 'number' && Number.isFinite(prefs.timelineZoom)) {
+    patch.timelineZoom = Math.min(16, Math.max(0.5, prefs.timelineZoom))
+  }
+  if (typeof prefs.timelineScrollLeft === 'number' && prefs.timelineScrollLeft >= 0) {
+    patch.timelineScrollLeft = prefs.timelineScrollLeft
+  }
+  if (typeof prefs.timelineScrollTop === 'number' && prefs.timelineScrollTop >= 0) {
+    patch.timelineScrollTop = prefs.timelineScrollTop
+  }
+  if (typeof prefs.dagScrollTop === 'number' && prefs.dagScrollTop >= 0) {
+    patch.dagScrollTop = prefs.dagScrollTop
+  }
+  if (prefs.flowViewport) patch.flowViewport = { ...prefs.flowViewport }
+  if (prefs.collapsedSpecs) patch.collapsedSpecs = { ...prefs.collapsedSpecs }
+  if (prefs.unfoldedSpecs) patch.unfoldedSpecs = { ...prefs.unfoldedSpecs }
+  if (typeof prefs.allUnfolded === 'boolean') patch.allUnfolded = prefs.allUnfolded
+  if (prefs.timelineExpandedNodes) patch.timelineExpandedNodes = { ...prefs.timelineExpandedNodes }
+  if (prefs.timelineExpandedTasks) patch.timelineExpandedTasks = { ...prefs.timelineExpandedTasks }
+  if (prefs.timelineCollapsedSpecs) patch.timelineCollapsedSpecs = { ...prefs.timelineCollapsedSpecs }
+  if (prefs.timelineExpandedDispatches) patch.timelineExpandedDispatches = { ...prefs.timelineExpandedDispatches }
+  if (typeof prefs.stepPaneOpen === 'boolean') patch.stepPaneOpen = prefs.stepPaneOpen
+  if (prefs.selectedSpecKey) {
+    patch.selectedKind =
+      prefs.selectedKind === 'node' ? 'node' : prefs.selectedKind === 'step' ? 'step' : 'spec'
+    patch.selectedSpecKey = prefs.selectedSpecKey
+    patch.selectedNodeId = prefs.selectedNodeId || null
+    patch.selectedStepId = prefs.selectedStepId || null
+  }
+  return patch
+}
 
 async function boot(): Promise<void> {
   if (bootStarted) return
@@ -1339,16 +1575,21 @@ async function boot(): Promise<void> {
         ? 'sequence'
         : previewData.timeline
           ? 'timeline'
-          : previewData.overview && !previewData.steps
-            ? 'overview'
-            : previewData.detail
-              ? 'detail'
-              : 'spec'
+          : previewData.steps
+            ? 'spec'
+            : previewData.overview
+              ? 'overview'
+              : previewData.detail
+                ? 'detail'
+                : prefs.mode && isAppMode(prefs.mode)
+                  ? prefs.mode
+                  : 'spec'
     const patch: Partial<DashboardState> = {
+      ...prefsStatePatch(prefs),
       theme: prefs.theme === 'light' ? 'light' : prefs.theme === 'dark' ? 'dark' : 'dark',
       leftCollapsed: typeof prefs.leftCollapsed === 'boolean' ? prefs.leftCollapsed : false,
       rightCollapsed: typeof prefs.rightCollapsed === 'boolean' ? prefs.rightCollapsed : false,
-      centerView: previewData.centerView === 'flow' ? 'flow' : 'swimlane',
+      centerView: previewData.centerView === 'flow' ? 'flow' : prefs.centerView || 'swimlane',
       projects: previewData.projects || null,
       dashboard,
       mode: previewMode,
@@ -1370,14 +1611,49 @@ async function boot(): Promise<void> {
       patch.selectedNodeId =
         previewData.focusNodeId ||
         (previewData.steps.issueNumber ? `gh-${previewData.steps.issueNumber}` : null)
-    } else if (dashboard?.specs?.[0]) {
-      patch.selectedKind = 'spec'
-      patch.selectedSpecKey = dashboard.specs[0].specKey
+      patch.targetNotice = null
+    } else {
+      const previewFocus: PendingFocus | null =
+        previewData.focusSpecKey || previewData.focusNodeId
+          ? { specKey: previewData.focusSpecKey, nodeId: previewData.focusNodeId }
+          : null
+      const entry = resolveEntryTarget({
+        dashboard,
+        pendingFocus: previewFocus,
+        prefs: prefs.selectedSpecKey
+          ? {
+              selectedKind: prefs.selectedKind,
+              selectedSpecKey: prefs.selectedSpecKey,
+              selectedNodeId: prefs.selectedNodeId ?? null
+            }
+          : null
+      })
+      if (entry.source !== 'none') {
+        Object.assign(patch, selectionPatch(entry.selection))
+        if (entry.selection.valid && !entry.selection.degraded && entry.selection.selectedKind === 'node' && entry.selection.selectedSpecKey && entry.selection.selectedNodeId) {
+          patch.stepPaneOpen = true
+          patch.focusRequest = {
+            specKey: entry.selection.selectedSpecKey,
+            nodeId: entry.selection.selectedNodeId,
+            nonce: nextNonce()
+          }
+          patch.flashNode = {
+            specKey: entry.selection.selectedSpecKey,
+            nodeId: entry.selection.selectedNodeId,
+            nonce: nextNonce()
+          }
+        }
+      } else if (dashboard?.specs?.[0]) {
+        patch.selectedKind = 'spec'
+        patch.selectedSpecKey = dashboard.specs[0].specKey
+        patch.selectedNodeId = null
+        patch.targetNotice = null
+      }
     }
     if (previewData.timeline) {
       patch.timeline = previewData.timeline
       if (!previewData.sequenceOpen) patch.mode = 'timeline'
-      patch.timelineRange = previewData.timeline.range || 'all'
+      patch.timelineRange = previewData.timeline.range || prefs.timelineRange || 'all'
     }
     if (previewData.timelineSelectionWindow) {
       const win = previewData.timelineSelectionWindow
@@ -1403,9 +1679,11 @@ async function boot(): Promise<void> {
 
   // 1. UI preferences from orca.storage (memory-only offline preview already returned)
   const prefs = await loadPrefs()
-  if (prefs.theme) applyThemeClass(prefs.theme === 'light' ? 'light' : 'dark')
+  const theme: Theme = prefs.theme === 'light' ? 'light' : 'dark'
+  applyThemeClass(theme)
   setState({
-    theme: prefs.theme === 'light' ? 'light' : 'dark',
+    ...prefsStatePatch(prefs),
+    theme,
     leftCollapsed: Boolean(prefs.leftCollapsed),
     rightCollapsed: Boolean(prefs.rightCollapsed)
   })
@@ -1468,24 +1746,89 @@ async function boot(): Promise<void> {
       projectKey = null
     }
     setState({ projects, entityKind, botName, projectKey })
-    if (pendingFocus?.mode) {
-      setState({ mode: pendingFocus.mode })
-    } else if (pendingFocus?.specKey) {
-      setState({ mode: pendingFocus.specKey.startsWith('run:') ? 'run' : 'spec' })
-    } else if (pendingFocus?.runId) {
-      setState({ mode: 'run' })
+    if (pendingFocus && hasExplicitTarget(pendingFocus)) {
+      const desired = focusAppMode(pendingFocus)
+      const runId = pendingFocus.runId || (pendingFocus.specKey?.startsWith('run:') ? pendingFocus.specKey.slice(4) : null)
+      const requestedNodeId =
+        pendingFocus.nodeId ??
+        (typeof pendingFocus.issueNumber === 'number' ? `gh-${pendingFocus.issueNumber}` : null)
+      setState({
+        mode: desired ?? (runId ? 'run' : state.mode),
+        ...(runId ? { runId } : {}),
+        timelineRunId: null,
+        timeline: null,
+        filter: 'all',
+        search: '',
+        specFilter: 'all',
+        onlyAnom: false,
+        collapsedSpecs: {},
+        dagScrollTop: 0,
+        timelineScrollLeft: 0,
+        timelineScrollTop: 0,
+        flowViewport: null,
+        targetNotice: null,
+        selectedStepId: null,
+        stepPaneOpen: false,
+        ...(pendingFocus.specKey
+          ? {
+              selectedKind: requestedNodeId || pendingFocus.taskId ? 'node' : 'spec',
+              selectedSpecKey: pendingFocus.specKey,
+              selectedNodeId: requestedNodeId
+            }
+          : { selectedKind: null, selectedSpecKey: null, selectedNodeId: null })
+      })
+    } else if (pendingFocus) {
+      const desired = focusAppMode(pendingFocus)
+      if (desired || pendingFocus.runId) {
+        setState({
+          ...(desired ? { mode: desired } : {}),
+          ...(pendingFocus.runId ? { runId: pendingFocus.runId } : {})
+        })
+      }
     }
-    if (pendingFocus?.runId) setState({ runId: pendingFocus.runId })
   } catch {
     // continue with default
   }
 
   // 7. dashboard.load
-  await loadDashboard(false)
-  if (pendingFocus?.specKey && pendingFocus?.issueNumber) {
-    void jumpToNode(pendingFocus.specKey, `gh-${pendingFocus.issueNumber}`)
-  } else if (pendingFocus?.specKey) {
-    setState({ selectedKind: 'spec', selectedSpecKey: pendingFocus.specKey, selectedNodeId: null })
+  const explicitTarget = Boolean(pendingFocus && hasExplicitTarget(pendingFocus))
+  await loadDashboard(false, { skipDefaultSelection: explicitTarget })
+  if (explicitTarget && pendingFocus) {
+    const entry = resolveEntryTarget({ dashboard: state.dashboard, pendingFocus, prefs: null })
+    setState(selectionPatch(entry.selection))
+    if (
+      entry.selection.valid &&
+      !entry.selection.degraded &&
+      entry.selection.selectedKind === 'node' &&
+      entry.selection.selectedSpecKey &&
+      entry.selection.selectedNodeId
+    ) {
+      const specKey = entry.selection.selectedSpecKey
+      const nodeId = entry.selection.selectedNodeId
+      setState((s) => ({
+        targetNotice: null,
+        stepPaneOpen: true,
+        stepScope: 'current',
+        stepHistoryRunId: null,
+        collapsedSpecs: { ...s.collapsedSpecs, [specKey]: false },
+        unfoldedSpecs: { ...s.unfoldedSpecs, [specKey]: true },
+        focusRequest: { specKey, nodeId, nonce: nextNonce() },
+        flashNode: { specKey, nodeId, nonce: nextNonce() }
+      }))
+      await loadSteps()
+    } else if (entry.selection.selectedSpecKey) {
+      if (entry.selection.valid) {
+        setState({ focusRequest: { specKey: entry.selection.selectedSpecKey, nonce: nextNonce() } })
+      }
+      if (entry.selection.notice) showToast(entry.selection.notice)
+    }
+    persistPrefs()
+  } else if (state.selectedSpecKey && state.selectedNodeId && (state.stepPaneOpen || state.selectedKind === 'step')) {
+    await loadSteps()
+    reconcileSelection(false)
+    if (state.targetNotice) showToast(state.targetNotice)
+  } else if (state.targetNotice) {
+    showToast(state.targetNotice)
   }
 
   // pagehide → panel.bye
@@ -1511,6 +1854,10 @@ function dispose(): void {
     }
   }
   disposables.length = 0
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
   if (toastTimer) {
     clearTimeout(toastTimer)
     toastTimer = null
@@ -1545,33 +1892,16 @@ export const dashboardActions = {
 
   setMode(mode: AppMode) {
     if (state.mode === mode) return
-    const patch: Partial<DashboardState> = {
-      mode,
-      timelineRunId: null,
-      selectedSpecKey: null,
-      selectedNodeId: null,
-      selectedStepId: null,
-      stepPaneOpen: false,
-      timelineSelectMode: false,
-      timelineSelection: null,
-      timelineSelectionData: null,
-      timelineSelectionLoading: false,
-      timelineSelectionError: null,
-      timelineSelectionSnapshot: null,
-      timelineSelectionKey: null,
-      timelineSelectionFocusRow: null
-    }
+    // View switches keep the valid target, filters, zoom and scroll; only the
+    // active view's transient focus is cleared.
+    const patch: Partial<DashboardState> = { mode, timelineSelectMode: false }
     if (mode === 'timeline') {
       patch.timeline = null
-      patch.specFilter = 'all'
     }
     if (mode !== 'timeline') patch.timelineFocus = null
     if (mode === 'overview') {
       patch.overview = null
       patch.overviewError = null
-      patch.specFilter = 'all'
-      patch.filter = 'all'
-      patch.search = ''
     }
     if (mode !== 'detail') {
       patch.detailSpecKey = null
@@ -1580,6 +1910,7 @@ export const dashboardActions = {
       patch.detailLoading = false
     }
     setState(patch)
+    persistPrefs()
     void loadDashboard(false)
   },
 
@@ -1595,6 +1926,11 @@ export const dashboardActions = {
       stepScope: 'current',
       stepHistoryRunId: null,
       stepsPayload: null,
+      targetNotice: null,
+      dagScrollTop: 0,
+      timelineScrollLeft: 0,
+      timelineScrollTop: 0,
+      flowViewport: null,
       overview: null,
       overviewError: null,
       detailSpecKey: null,
@@ -1606,7 +1942,6 @@ export const dashboardActions = {
     if (state.mode === 'timeline') {
       patch.timelineRunId = null
       patch.timeline = null
-      patch.specFilter = 'all'
     }
     patch.timelineSelectMode = false
     patch.timelineSelection = null
@@ -1639,72 +1974,80 @@ export const dashboardActions = {
       setState({
         timelineRunId: value || null,
         timeline: null,
-        selectedSpecKey: null,
-        selectedNodeId: null,
         stepPaneOpen: false
       })
+      persistPrefs()
       void loadDashboard(false)
       return
     }
-    setState({
-      runId: value,
-      selectedSpecKey: null,
-      selectedNodeId: null,
-      stepPaneOpen: false
-    })
+    setState({ runId: value, stepPaneOpen: false })
+    persistPrefs()
     void loadDashboard(false)
   },
 
   setFilter(filter: FilterId) {
     setState({ filter })
+    persistPrefs()
   },
 
   setSearch(search: string) {
     setState({ search })
+    persistPrefs()
   },
 
   setSpecFilter(specFilter: string) {
     setState({ specFilter })
+    persistPrefs()
   },
 
   setCenterView(centerView: CenterView) {
     setState({ centerView })
+    persistPrefs()
   },
 
   toggleOnlyAnom() {
     setState({ onlyAnom: !state.onlyAnom })
+    persistPrefs()
   },
 
   toggleAllUnfolded() {
     const next = !state.allUnfolded
     setState(next ? { allUnfolded: true } : { allUnfolded: false, unfoldedSpecs: {} })
+    persistPrefs()
   },
 
   toggleSpecCollapsed(specKey: string) {
     setState((s) => ({
       collapsedSpecs: { ...s.collapsedSpecs, [specKey]: !s.collapsedSpecs[specKey] }
     }))
+    persistPrefs()
   },
 
   unfoldSpec(specKey: string) {
     setState((s) => ({ unfoldedSpecs: { ...s.unfoldedSpecs, [specKey]: true } }))
+    persistPrefs()
   },
 
   selectSpec(specKey: string) {
     setState({
       selectedKind: 'spec',
       selectedSpecKey: specKey,
-      selectedNodeId: null
+      selectedNodeId: null,
+      selectedStepId: null,
+      targetNotice: null
     })
+    persistPrefs()
   },
 
   toggleStepsPane() {
     if (state.stepPaneOpen) {
       setState({ stepPaneOpen: false })
+      persistPrefs()
       return
     }
     if (state.selectedSpecKey && state.selectedNodeId) {
       setState({ stepPaneOpen: true })
+      persistPrefs()
       return
     }
     const sp = findSpec(state.dashboard, state.selectedSpecKey) || state.dashboard?.specs?.[0] || null
@@ -1717,6 +2060,7 @@ export const dashboardActions = {
 
   closeStepPane() {
     setState({ stepPaneOpen: false })
+    persistPrefs()
   },
 
   setStepScope(scope: StepScope) {
@@ -1771,7 +2115,8 @@ export const dashboardActions = {
         runId: getActiveRunId() || undefined
       })
       await loadDashboard(false)
-      showToast('已完成本地与 GitHub 全量同步')
+      reconcileSelection(true)
+      showToast(state.targetNotice || '已完成本地与 GitHub 全量同步')
     } catch {
       showToast('刷新失败')
     } finally {
@@ -1794,7 +2139,63 @@ export const dashboardActions = {
   },
 
   openAnalysis(target?: AnalysisEntryTarget | null, focusId?: string | null) {
+    if (target && target.kind === 'requirement' && state.dashboard) {
+      const sp = target.specKey ? findSpec(state.dashboard, target.specKey) : null
+      if (!sp) {
+        const msg = target.specKey
+          ? `目标需求「${target.specKey}」已失效，未发起分析`
+          : '未指定明确需求目标，未发起分析'
+        setState({ targetNotice: msg })
+        showToast(msg)
+        return
+      }
+    }
     setState({ analysisOpen: true, analysisTarget: target || null, analysisFocusId: focusId || null })
+  },
+
+  openSelectedAnalysis() {
+    const dash = state.dashboard
+    if (state.selectedKind === 'step' && state.selectedStepId && state.stepsPayload) {
+      const st = state.stepsPayload.nodes.find((n) => n.id === state.selectedStepId)
+      if (st) {
+        dashboardActions.openAnalysis({
+          kind: 'task',
+          runId: st.runId,
+          taskId: st.id,
+          ...getEntityParams(),
+          label: st.title
+        })
+        return
+      }
+      const msg = '目标执行任务已失效，未发起分析'
+      showToast(msg)
+      return
+    }
+    const scope = resolveSelectionAnalysisScope(dash, state)
+    if (scope && scope.specKey) {
+      const sp = findSpec(dash, scope.specKey)
+      dashboardActions.openAnalysis({
+        ...scope,
+        ...getEntityParams(),
+        label: sp?.shortLabel || sp?.title || scope.specKey
+      })
+      return
+    }
+    if (state.selectedSpecKey && !findSpec(dash, state.selectedSpecKey)) {
+      const msg = state.targetNotice || '目标需求已失效，未发起分析'
+      showToast(msg)
+      return
+    }
+    if (state.selectedKind === 'node') {
+      const msg = state.targetNotice || '目标子任务已失效，未发起分析'
+      showToast(msg)
+      return
+    }
+    if (state.targetNotice && !state.selectedSpecKey) {
+      showToast(state.targetNotice)
+      return
+    }
+    dashboardActions.openAnalysis(null)
   },
 
   closeAnalysis() {
@@ -1861,11 +2262,31 @@ export const dashboardActions = {
       timelineSelectionKey: null,
       timelineSelectionFocusRow: null
     })
+    persistPrefs()
     await loadTimeline()
   },
 
   setTimelineZoom(z: number) {
-    setState({ timelineZoom: z })
+    setState({ timelineZoom: Math.min(16, Math.max(0.5, z)) })
+    schedulePersistPrefs()
+  },
+
+  setTimelineScroll(left: number, top: number) {
+    setState({
+      timelineScrollLeft: Math.max(0, left),
+      timelineScrollTop: Math.max(0, top)
+    })
+    schedulePersistPrefs()
+  },
+
+  setDagScrollTop(top: number) {
+    setState({ dagScrollTop: Math.max(0, top) })
+    schedulePersistPrefs()
+  },
+
+  setFlowViewport(viewport: { x: number; y: number; zoom: number }) {
+    setState({ flowViewport: { ...viewport } })
+    schedulePersistPrefs()
   },
 
   setTimelineSelectMode(on: boolean) {
@@ -1924,18 +2345,14 @@ export const dashboardActions = {
     }
     const patch: Partial<DashboardState> = {
       mode: 'timeline',
-      timelineFocus: next,
-      selectedSpecKey: null,
-      selectedNodeId: null,
-      selectedStepId: null,
-      stepPaneOpen: false
+      timelineFocus: next
     }
     if (!alreadyTimeline) {
       patch.timelineRunId = null
       patch.timeline = null
-      patch.specFilter = 'all'
     }
     setState(patch)
+    persistPrefs()
     if (!alreadyTimeline || !state.timeline) {
       await loadDashboard(false)
     }
@@ -1948,6 +2365,7 @@ export const dashboardActions = {
         [specKey]: !s.timelineCollapsedSpecs[specKey]
       }
     }))
+    persistPrefs()
   },
 
   toggleTimelineNode(key: string) {
@@ -1957,6 +2375,7 @@ export const dashboardActions = {
         [key]: !s.timelineExpandedNodes[key]
       }
     }))
+    persistPrefs()
   },
 
   toggleTimelineTask(key: string) {
@@ -1966,6 +2385,7 @@ export const dashboardActions = {
         [key]: !s.timelineExpandedTasks[key]
       }
     }))
+    persistPrefs()
   },
 
   toggleTimelineDispatch(dispatchId: string, runId: string) {
@@ -1976,6 +2396,7 @@ export const dashboardActions = {
         [dispatchId]: nextExpanded
       }
     }))
+    persistPrefs()
     if (nextExpanded) void loadTimelineWaterfall(dispatchId, runId)
   },
 
@@ -1987,8 +2408,10 @@ export const dashboardActions = {
       selectedKind: 'node',
       selectedSpecKey: specKey,
       selectedNodeId: nodeId,
-      selectedStepId: null
+      selectedStepId: null,
+      targetNotice: null
     })
+    persistPrefs()
   },
 
   selectTimelineSpec(specKey: string) {
@@ -1996,8 +2419,10 @@ export const dashboardActions = {
       selectedKind: 'spec',
       selectedSpecKey: specKey,
       selectedNodeId: null,
-      selectedStepId: null
+      selectedStepId: null,
+      targetNotice: null
     })
+    persistPrefs()
   },
 
   /** Select the spec via right-rail roadmap click (toggles spec filter). */
@@ -2006,7 +2431,10 @@ export const dashboardActions = {
       specFilter: state.specFilter === specKey ? 'all' : specKey,
       selectedKind: 'spec',
       selectedSpecKey: specKey,
-      selectedNodeId: null
+      selectedNodeId: null,
+      selectedStepId: null,
+      targetNotice: null
     })
+    persistPrefs()
   }
 }

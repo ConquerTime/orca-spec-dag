@@ -264,6 +264,8 @@ export default function TimelineView() {
   const draggedRef = useRef(false)
   const dragResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const appliedFocusRef = useRef<number>(0)
+  const restoredScrollRef = useRef(false)
+  const scrollSaveRaf = useRef<number | null>(null)
   const focus = state.timelineFocus
   const selection = state.timelineSelection
   const selectionData = state.timelineSelectionData
@@ -287,6 +289,7 @@ export default function TimelineView() {
   useEffect(() => {
     return () => {
       if (dragResetTimer.current) clearTimeout(dragResetTimer.current)
+      if (scrollSaveRaf.current !== null) cancelAnimationFrame(scrollSaveRaf.current)
     }
   }, [])
 
@@ -307,6 +310,15 @@ export default function TimelineView() {
     // 缩放变化时只重算粒度（事件/桶），用量口径不变
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zoom, selection?.nonce, state.timelineSelectionLoading, state.timelineSelectionSnapshot?.snapshotId])
+
+  const onTimelineScroll = () => {
+    if (scrollSaveRaf.current !== null) return
+    scrollSaveRaf.current = requestAnimationFrame(() => {
+      scrollSaveRaf.current = null
+      const vp = vpRef.current
+      if (vp) dashboardActions.setTimelineScroll(vp.scrollLeft, vp.scrollTop)
+    })
+  }
 
   const validPay =
     pay && pay.startSec !== null && pay.endSec !== null && pay.endSec > pay.startSec ? pay : null
@@ -340,6 +352,16 @@ export default function TimelineView() {
     vp.addEventListener('wheel', onWheel, { passive: false })
     return () => vp.removeEventListener('wheel', onWheel)
   }, [validPay, trackW, baseW, zoom])
+
+  useEffect(() => {
+    const vp = vpRef.current
+    if (!vp || !validPay || restoredScrollRef.current) return
+    restoredScrollRef.current = true
+    vp.scrollLeft = state.timelineScrollLeft
+    vp.scrollTop = state.timelineScrollTop
+    // Restore only once per mount; subsequent scroll changes are stored by onScroll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [validPay])
 
   useEffect(() => {
     if (!focus || !validPay) return
@@ -756,6 +778,7 @@ export default function TimelineView() {
           className="tl-viewport"
           id="tl-viewport"
           ref={vpRef}
+          onScroll={onTimelineScroll}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={(e) => {
