@@ -83,8 +83,8 @@ export function classifyToolFamily(name: string | null | undefined): string {
   return 'other'
 }
 
-type ParsedRecord = {
-  kind: 'tool_use' | 'tool_result' | 'error' | 'compaction' | 'usage' | 'boundary'
+export type ParsedRecord = {
+  kind: 'tool_use' | 'tool_result' | 'error' | 'compaction' | 'usage' | 'boundary' | 'message'
   t: number | null
   fileIndex: number
   line: number
@@ -100,8 +100,36 @@ type ParsedRecord = {
   output?: number
   cacheRead?: number
   cacheWrite?: number
+  /** Subagent identity carried by sidechain/nested records; never raw content. */
   agentId?: string | null
   parentAgentId?: string | null
+  /** Safe delegate target hint (e.g. Claude Task subagent_type); never raw prompt text. */
+  delegateType?: string | null
+  message?: {
+    messageId: string
+    replyTo: string | null
+    role: 'user' | 'assistant'
+    explicitFrom: string | null
+    explicitTo: string | null
+    retryOf: string | null
+  }
+}
+
+function textContents(raw: unknown): string[] {
+  if (typeof raw === 'string') return raw.trim() ? [raw] : []
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const value of raw) {
+    const item = asRecord(value)
+    if (!item) continue
+    if (item.type !== 'text' && item.type !== 'input_text' && item.type !== 'output_text') continue
+    if (typeof item.text === 'string' && item.text.trim()) out.push(item.text)
+  }
+  return out
+}
+
+function optionalId(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? safeCallId(value) : null
 }
 
 type PendingCall = {
@@ -215,6 +243,17 @@ function parseClaudeLine(
   const t = parseTsSec(r.timestamp ?? r.ts)
   const msg = asRecord(r.message)
   const agent = extractAgentInfo(r, msg)
+  const { agentId, parentAgentId } = agent
+  const messageCommon = {
+    agentId,
+    parentAgentId,
+    message: {
+      replyTo: optionalId(r.parentUuid ?? r.replyTo ?? r.reply_to),
+      explicitFrom: optionalId(r.from ?? r.sender),
+      explicitTo: optionalId(r.to ?? r.recipient),
+      retryOf: optionalId(r.retryOf ?? r.retry_of)
+    }
+  }
 
   if (isCompactionClaude(r, msg)) {
     out.push({ kind: 'compaction', t, fileIndex, line, compaction: parseCompactionRecord(r, {}), ...agent })
@@ -253,19 +292,40 @@ function parseClaudeLine(
         ...agent
       })
     }
+    if (textContents(msg.content).length > 0) {
+      out.push({
+        kind: 'message',
+        t,
+        fileIndex,
+        line,
+        ...messageCommon,
+        message: {
+          ...messageCommon.message,
+          messageId: optionalId(r.uuid) ?? optionalId(msg.id) ?? `claude-assistant:${fileIndex}:${lineIdx}`,
+          role: 'assistant'
+        }
+      })
+    }
     const content = Array.isArray(msg.content) ? msg.content : []
     for (const rawItem of content) {
       const item = asRecord(rawItem)
       if (!item || item.type !== 'tool_use') continue
       const callId = safeCallId(item.id)
       if (!callId) continue
+      const name = typeof item.name === 'string' ? sanitizeEvidenceText(item.name, 80) : null
+      const input = asRecord(item.input)
+      const delegateHint =
+        name && /^(task|agent|subagent|delegate)$/i.test(name)
+          ? optionalId(input?.subagent_type ?? input?.agentType ?? input?.agent_type ?? input?.agent)
+          : null
       out.push({
         kind: 'tool_use',
         t,
         fileIndex,
         line,
         callId,
-        toolName: typeof item.name === 'string' ? sanitizeEvidenceText(item.name, 80) : null,
+        toolName: name,
+        delegateType: delegateHint ? sanitizeEvidenceText(delegateHint, 80) : null,
         usageNativeKey: usageValid ? nativeKey : null,
         ...agent
       })
@@ -294,7 +354,23 @@ function parseClaudeLine(
         ...agent
       })
     }
-    if (!sawToolResult) out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+    const hasText = textContents(msg.content).length > 0 || (typeof msg.content === 'string' && msg.content.trim().length > 0)
+    if (hasText) {
+      out.push({
+        kind: 'message',
+        t,
+        fileIndex,
+        line,
+        ...messageCommon,
+        message: {
+          ...messageCommon.message,
+          messageId: optionalId(r.uuid) ?? optionalId(msg.id) ?? `claude-user:${fileIndex}:${lineIdx}`,
+          role: 'user'
+        }
+      })
+    } else if (!sawToolResult) {
+      out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+    }
     return out
   }
 
@@ -315,6 +391,17 @@ function parseCodexLine(
   const line = lineIdx + 1
   const t = parseTsSec(r.timestamp ?? r.ts ?? p.timestamp)
   const agent = extractAgentInfo(r, p)
+  const { agentId, parentAgentId } = agent
+  const messageCommon = {
+    agentId,
+    parentAgentId,
+    message: {
+      replyTo: optionalId(p.reply_to ?? p.replyTo ?? p.parent_id ?? r.parentUuid ?? r.replyTo),
+      explicitFrom: optionalId(p.from ?? p.sender),
+      explicitTo: optionalId(p.to ?? p.recipient),
+      retryOf: optionalId(p.retry_of ?? p.retryOf ?? r.retryOf)
+    }
+  }
 
   if (r.type === 'turn_context') {
     if (typeof p.model === 'string' && p.model) state.model = p.model
@@ -331,7 +418,23 @@ function parseCodexLine(
     return out
   }
   if (r.type === 'user_message') {
-    out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+    const text = typeof r.message === 'string' ? r.message : typeof p.message === 'string' ? p.message : ''
+    if (text.trim()) {
+      out.push({
+        kind: 'message',
+        t,
+        fileIndex,
+        line,
+        ...messageCommon,
+        message: {
+          ...messageCommon.message,
+          messageId: optionalId(r.uuid) ?? optionalId(p.id) ?? `codex-user:${fileIndex}:${lineIdx}`,
+          role: 'user'
+        }
+      })
+    } else {
+      out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+    }
     return out
   }
 
@@ -367,8 +470,28 @@ function parseCodexLine(
       out.push({ kind: 'compaction', t, fileIndex, line, compaction: parseCompactionRecord(r, p), ...agent })
       return out
     }
-    if (ptype === 'task_started' || ptype === 'user_message') {
+    if (ptype === 'task_started') {
       out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+      return out
+    }
+    if (ptype === 'user_message' || ptype === 'agent_message') {
+      const text = typeof p.message === 'string' ? p.message : ''
+      if (!text.trim()) {
+        out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+        return out
+      }
+      out.push({
+        kind: 'message',
+        t,
+        fileIndex,
+        line,
+        ...messageCommon,
+        message: {
+          ...messageCommon.message,
+          messageId: optionalId(p.id ?? r.uuid) ?? `codex-${ptype}:${fileIndex}:${lineIdx}`,
+          role: ptype === 'user_message' ? 'user' : 'assistant'
+        }
+      })
       return out
     }
     if (ptype === 'exec_command_begin' || ptype === 'patch_apply_begin' || ptype === 'mcp_tool_call_begin') {
@@ -416,6 +539,10 @@ function parseCodexLine(
               : ptype === 'web_search_call'
                 ? 'web_search'
                 : ptype
+        const delegateHint =
+          /^(spawn_agent|delegate|task|agent)$/i.test(name)
+            ? optionalId(asRecord(p.arguments)?.agent_id ?? asRecord(p.arguments)?.agentId)
+            : null
         out.push({
           kind: 'tool_use',
           t,
@@ -423,6 +550,7 @@ function parseCodexLine(
           line,
           callId,
           toolName: sanitizeEvidenceText(name, 80),
+          delegateType: delegateHint ? sanitizeEvidenceText(delegateHint, 80) : null,
           usageNativeKey: null,
           ...agent
         })
@@ -456,8 +584,24 @@ function parseCodexLine(
       }
       return out
     }
-    if (ptype === 'message' && p.role === 'user') {
-      out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+    if (ptype === 'message') {
+      const role = p.role === 'assistant' ? 'assistant' : p.role === 'user' ? 'user' : null
+      if (role && textContents(p.content).length > 0) {
+        out.push({
+          kind: 'message',
+          t,
+          fileIndex,
+          line,
+          ...messageCommon,
+          message: {
+            ...messageCommon.message,
+            messageId: optionalId(r.uuid ?? p.id) ?? `codex-message:${fileIndex}:${lineIdx}`,
+            role
+          }
+        })
+      } else if (role === 'user') {
+        out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+      }
     }
     return out
   }
@@ -910,6 +1054,12 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
       const fileVersion = files[rec.fileIndex]?.fileVersion ?? ''
       if (rec.kind === 'boundary') {
         if (rec.t !== null) modelBoundaryByAgent.set(boundaryKey(rec.agentId), rec.t)
+        continue
+      }
+      if (rec.kind === 'message') {
+        if (rec.message?.role === 'user' && rec.t !== null) {
+          modelBoundaryByAgent.set(boundaryKey(rec.agentId), rec.t)
+        }
         continue
       }
       if (rec.kind === 'usage') {

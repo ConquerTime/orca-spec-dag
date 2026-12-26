@@ -24,6 +24,7 @@ import {
   type SnapshotMissingReason,
   type SnapshotResolvedScope,
   type SnapshotScopeRequest,
+  type SnapshotSequenceCore,
   type SnapshotSummaryData,
   type SnapshotTaskDependency,
   type SnapshotTaskDispatch,
@@ -56,6 +57,7 @@ import {
 import { computeTimelineTokenUsage } from './tokenUsage.ts'
 import { buildTraceIndex } from './traceEvidence.ts'
 import { buildWaterfallView, type WaterfallBuildResult } from './waterfall.ts'
+import { buildCommunicationSequence } from './communicationSequence.ts'
 
 const round1 = (v: number): number => Math.round(v * 10) / 10
 
@@ -441,6 +443,7 @@ export function buildSnapshotData(opts: BuildContext): {
   evidence: SnapshotEvidenceBindingRow[]
   traceSessions: SnapshotTraceSessionRecord[]
   waterfall: WaterfallBuildResult
+  sequence: SnapshotSequenceCore
 } {
   const request = opts.scope
   const nowSec = Math.round(opts.nowSec)
@@ -1058,6 +1061,19 @@ export function buildSnapshotData(opts: BuildContext): {
     traceSessions: traceBuilt.sessions,
     nowSec
   })
+  const sequenceBuilt = buildCommunicationSequence({
+    scope,
+    dispatches,
+    tasks,
+    runs: runIds.map((id) => ({
+      id,
+      coordinatorSessionId: opts.bundle.runs.get(id)?.coordinatorSessionId ?? null
+    })),
+    traceSources: opts.traceSources ?? new Map(),
+    windowStart,
+    windowEnd,
+    nowSec
+  })
   return {
     scope,
     tz,
@@ -1072,6 +1088,13 @@ export function buildSnapshotData(opts: BuildContext): {
     traceGaps: traceBuilt.gaps,
     evidence: traceBuilt.evidence,
     traceSessions: traceBuilt.sessions,
-    waterfall
+    waterfall,
+    sequence: {
+      participants: sequenceBuilt.participants,
+      events: sequenceBuilt.events,
+      parallelWindows: sequenceBuilt.parallelWindows,
+      gaps: sequenceBuilt.gaps,
+      notes: sequenceBuilt.notes
+    }
   }
 }

@@ -55,6 +55,15 @@
 - **只读 CLI**：`specdag-query waterfall --snapshot <id> --revision <n> [--dispatch <id>] [--agent <id>] [--limit <n>] [--cursor <o:n>]`；独立 CLI 无宿主信任，返回 `access: "unverified"` 的空行与 `host_verification_unavailable` 缺口，结构与 Worker 无信任端口时一致。
 - **典型长会话样本记录**（`plugin/tests/waterfallWorker.test.ts` 的 `waterfall-long-session`，本机 Node 25 / macOS 实测，运行时与内存为单次样本非硬门槛）：120 对工具往返、382 行瀑布、分页大小 20。索引文件 1,003,520 字节；完整分页遍历 20 页累计传输 272,160 字节，单页最大 14,143 字节（均低于 500 KiB 预算）；分页遍历耗时 43 ms，堆内存增量约 628 KiB（643,328 字节；以 `NODE_OPTIONS=--expose-gc` 在分页前后显式 gc 的单次样本，未 gc 时波动更大）。耗时与内存随机器和会话长度变化，索引大小、传输预算与分页无重复/遗漏由测试守住。
 
+### 协作通信时序（sequence）
+
+- 面板顶栏新增「时序」视角：按参与者（人工、协调者、Worker、子 Agent、未知）分列展示派发、提问、回复、委派、返回与并行区间，支持按参与者、会话与时段筛选，并可把事件或筛选时段定位回原时间轴（高亮同一时段并展开对应派发节点）。
+- `snapshot.query` 新增 `kind: "sequence"`：读取快照时与 `trace`/`evidence` 使用同一宿主信任端口、固定版本与范围校验；未核验时返回 `access: "unverified"` 的空集合与缺口，不返回通信明细。可按 `participantId`、`sessionId`、`dispatchId`、`toolFamily`、`sequenceKinds`、`windowStart`/`windowEnd` 筛选并分页，单次响应受 500 KiB 预算约束。
+- 对端确认优先使用编排记录（Run 协调者、派发创建人与接收人）、显式消息 ID/回复 ID、派发 ID 与明确的子 Agent 标识；无法确认时显示「未知」并标注「对端未知」，不按时间接近猜测。同一原生消息 ID 的重复记录合并，两个独立消息即使时间相近也分别保留。
+- 默认隐藏工具明细：连续同一参与者、同一工具类别的已成功调用折叠为一组，可逐个或按类别（含 MCP 服务）展开/折叠；失败、缺失与进行中的工具调用以及错误、压缩事件在「失败与进行中」单列，不参与折叠。重试仅在 `retry_of_dispatch_id` 等明确关系上标记，测试失败后的另一条 Shell 命令不标重试。
+- 回复间隔只记录实测 `replyDelaySec` 并标记 `reply_interval_only`，不生成停工区间；并行区间来自派发窗口的真实交叠（`overlapping_dispatch_windows`），附带双方派发与时段依据。索引仍只保存结构化元数据，不保存消息正文、工具输出、密钥或本机路径。
+- 只读 CLI 新增 `sequence` 命令（支持 `--participant`、`--session`、`--dispatch`、`--tool-family`、`--kind`、`--window-start`/`--window-end`、`--limit`/`--cursor`）；独立 CLI 无法核验宿主身份，因此与未核验 Worker 一样返回空集合与 `host_verification_unavailable` 缺口。
+
 ### 可复用范围与接口边界（供 #11 / #12 / #18 执行瀑布图 / #20 通信时序图）
 
 - **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览（#13）、历史回看（#23）与报告 Skill 可以直接复用，不应为它们扩大证据权限；未核验宿主时也只有这三类查询可用。
@@ -72,19 +81,20 @@
 - 未实测项：真实 Orca 对话中由 Agent 自动发现并执行 `$analyze-task`、真实模型生成的报告与追问、受控真实宿主下的 `trace` / `evidence` 正例；当前以模拟宿主 Worker 公共请求响应、只读 CLI 与干净目录复制验证为准。
 
 ```bash
-# 只读查询固定快照（summary / tasks / turns / trace / waterfall / evidence；usage 为 turns 别名）
+# 只读查询固定快照（summary / tasks / turns / trace / waterfall / sequence / evidence；usage 为 turns 别名）
 node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --limit 100
 node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId>
 node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --turn <turnId> --radius 60 --kind tool,error,compaction
 node plugin/bin/specdag-query.mjs waterfall --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId> --agent <agentId> --limit 100
+node plugin/bin/specdag-query.mjs sequence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --participant worker --window-start 1766620000 --window-end 1766623600
 node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400
 node plugin/bin/specdag-query.mjs report  --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --question-type 综合复盘
 node plugin/bin/specdag-query.mjs components --home "$HOME"
 node plugin/bin/specdag-query.mjs --version
 ```
 
-CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` / `waterfall` 返回未核验空集合与缺口、`evidence` 拒绝正文，`report` 保留同类缺口且只输出脱敏结论、耗时、Token、原因、建议与证据；摘要、任务、逐轮用量保持可用。`components` 与 `--version` 用于干净环境核对插件、CLI 与随附/已安装 Skill 是否同版，并给出缺组件的初始化或复制入口。
+CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` / `waterfall` / `sequence` 返回未核验空集合与缺口、`evidence` 拒绝正文，`report` 保留同类缺口且只输出脱敏结论、耗时、Token、原因、建议与证据；摘要、任务、逐轮用量保持可用。`components` 与 `--version` 用于干净环境核对插件、CLI 与随附/已安装 Skill 是否同版，并给出缺组件的初始化或复制入口。
 
 ## 本地校验命令
 

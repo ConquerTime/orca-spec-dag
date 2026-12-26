@@ -13,6 +13,7 @@ import type {
   ProjectsListResponse,
   SnapshotCreateResponse,
   SnapshotQueryResponse,
+  SnapshotSequenceData,
   SnapshotSummaryData,
   SnapshotTasksData,
   SnapshotTurnsData,
@@ -63,12 +64,15 @@ export type PreviewData = {
   }
   /** Offline preview material for execution waterfall expansion, keyed by dispatch id (or `dispatchId|agentId`). */
   waterfall?: Record<string, SnapshotQueryResponse<SnapshotWaterfallData>>
-  /** Offline preview material for fixed-scope snapshot review (summary / tasks / turns). */
+  /** Optional offline-preview helper to open the collaboration sequence view directly. */
+  sequenceOpen?: boolean
+  /** Offline preview material for fixed-scope snapshot review (summary / tasks / turns / sequence). */
   snapshot?: {
     create?: SnapshotCreateResponse
     summary?: SnapshotQueryResponse<SnapshotSummaryData>
     tasks?: SnapshotQueryResponse<SnapshotTasksData>
     turns?: SnapshotQueryResponse<SnapshotTurnsData>
+    sequence?: SnapshotQueryResponse<SnapshotSequenceData>
     incompatibleHint?: string | null
   }
 }
@@ -215,6 +219,7 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
     if (inp.kind === 'summary' && preview.snapshot?.summary) return preview.snapshot.summary
     if (inp.kind === 'tasks' && preview.snapshot?.tasks) return preview.snapshot.tasks
     if (inp.kind === 'turns' && preview.snapshot?.turns) return preview.snapshot.turns
+    if (inp.kind === 'sequence' && preview.snapshot?.sequence) return preview.snapshot.sequence
     throw new Error('预览模式无该分页快照数据')
   }
   if (name === 'snapshot.rebuild') {

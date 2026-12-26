@@ -25,6 +25,13 @@ import {
   type SnapshotQueryResponse,
   type SnapshotRebuildOutput,
   type SnapshotSummaryData,
+  type SnapshotSequenceCore,
+  type SnapshotSequenceData,
+  type SnapshotSequenceEvent,
+  type SnapshotSequenceFilters,
+  type SnapshotSequenceParallelWindow,
+  type SnapshotSequenceParticipant,
+  type SnapshotSequenceToolGroup,
   type SnapshotTaskItem,
   type SnapshotTraceData,
   type SnapshotTraceEvent,
@@ -49,6 +56,11 @@ import {
   selectionMatchesBinding
 } from './traceEvidence.ts'
 import { emptyWaterfallSummary, focusFromAgent, type WaterfallBuildResult } from './waterfall.ts'
+import {
+  filterSequenceEvents,
+  groupSuccessfulToolEvents,
+  normalizeSequenceFilters
+} from './communicationSequence.ts'
 
 const INDEX_FILENAME = 'specdag-index.sqlite'
 const INDEX_LOCATION_LABEL = 'plugins-data/<pluginKey>/specdag-index.sqlite'
@@ -225,6 +237,12 @@ const TRACE_SCHEMA_SQL = `
     payload_json TEXT NOT NULL,
     PRIMARY KEY (snapshot_id, revision)
   );
+  CREATE TABLE IF NOT EXISTS snapshot_sequence (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision)
+  );
 `
 
 function ensureTraceSchema(db: SqliteDatabase): void {
@@ -346,7 +364,7 @@ export function initializeSnapshotIndex(indexDir: string): SnapshotIndexStatus {
   const db = openSqlite(dbPath)
   try {
     db.exec(
-      'DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS snapshot_grants; DROP TABLE IF EXISTS snapshot_trace; DROP TABLE IF EXISTS snapshot_trace_gaps; DROP TABLE IF EXISTS snapshot_evidence; DROP TABLE IF EXISTS snapshot_trace_sessions; DROP TABLE IF EXISTS snapshot_waterfall_agents; DROP TABLE IF EXISTS snapshot_waterfall_rows; DROP TABLE IF EXISTS snapshot_waterfall_meta;'
+      'DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS snapshot_grants; DROP TABLE IF EXISTS snapshot_trace; DROP TABLE IF EXISTS snapshot_trace_gaps; DROP TABLE IF EXISTS snapshot_evidence; DROP TABLE IF EXISTS snapshot_trace_sessions; DROP TABLE IF EXISTS snapshot_waterfall_agents; DROP TABLE IF EXISTS snapshot_waterfall_rows; DROP TABLE IF EXISTS snapshot_waterfall_meta; DROP TABLE IF EXISTS snapshot_sequence;'
     )
     createSchema(db)
     setMeta(db, 'schema_version', String(SNAPSHOT_SCHEMA_VERSION))
@@ -376,6 +394,7 @@ export function persistSnapshot(
     evidence?: SnapshotEvidenceBindingRow[]
     traceSessions?: SnapshotTraceSessionRecord[]
     waterfall?: WaterfallBuildResult
+    sequence?: SnapshotSequenceCore
   }
 ): SnapshotCreateResponse {
   const db = openWritable(indexDir)
@@ -511,6 +530,16 @@ export function persistSnapshot(
           gaps: wf?.gaps ?? []
         })
       )
+      const sequenceCore: SnapshotSequenceCore = built.sequence ?? {
+        participants: [],
+        events: [],
+        parallelWindows: [],
+        gaps: [],
+        notes: []
+      }
+      db.prepare(
+        'INSERT OR REPLACE INTO snapshot_sequence (snapshot_id, revision, payload_json) VALUES (?, ?, ?)'
+      ).run(snapshotId, revision, JSON.stringify(sequenceCore))
       db.exec('COMMIT')
       return { meta, index: snapshotIndexStatus(indexDir) }
     } catch (error) {
@@ -612,6 +641,63 @@ function paginateTrace(opts: {
     kind: 'trace',
     page,
     data: { events: chosen, gaps: opts.gaps, filters: opts.filters, access: opts.access } satisfies SnapshotTraceData
+  } as SnapshotQueryResponse)
+  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+    throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
+  }
+  return response
+}
+
+function paginateSequence(opts: {
+  meta: SnapshotMeta
+  participants: SnapshotSequenceParticipant[]
+  events: SnapshotSequenceEvent[]
+  toolGroups: SnapshotSequenceToolGroup[]
+  parallelWindows: SnapshotSequenceParallelWindow[]
+  gaps: SnapshotTraceGap[]
+  notes: string[]
+  filters: SnapshotSequenceFilters
+  access: 'verified' | 'unverified'
+  input: SnapshotQueryInput
+}): SnapshotQueryResponse {
+  const limit = normalizeLimit(opts.input.limit)
+  const offset = parseCursor(opts.input.cursor)
+  const total = opts.events.length
+  const capped = opts.events.slice(offset, offset + limit)
+  const baseData: SnapshotSequenceData = {
+    participants: opts.participants,
+    events: [],
+    toolGroups: opts.toolGroups,
+    parallelWindows: opts.parallelWindows,
+    gaps: opts.gaps,
+    filters: opts.filters,
+    access: opts.access,
+    notes: opts.notes,
+    window: { start: opts.filters.windowStart, end: opts.filters.windowEnd }
+  }
+  const basePage = buildPage('sequence', limit, offset, 0, total)
+  const baseBytes = jsonBytes({ meta: opts.meta, kind: 'sequence', page: basePage, data: baseData })
+  const chosen: SnapshotSequenceEvent[] = []
+  let extra = 0
+  for (const event of capped) {
+    const itemBytes = jsonBytes(event)
+    const nextExtra = extra + (chosen.length > 0 ? 1 : 0) + itemBytes
+    if (chosen.length > 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) break
+    if (chosen.length === 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) {
+      throw snapshotError(
+        'response_too_large',
+        '单条记录超过 500 KiB 响应预算，无法分页返回；请缩小范围或升级索引格式。'
+      )
+    }
+    chosen.push(event)
+    extra = nextExtra
+  }
+  const page = buildPage('sequence', limit, offset, chosen.length, total)
+  const response = finalizeBytes({
+    meta: opts.meta,
+    kind: 'sequence',
+    page,
+    data: { ...baseData, events: chosen } satisfies SnapshotSequenceData
   } as SnapshotQueryResponse)
   if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
     throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
@@ -755,6 +841,30 @@ function readStoredTraceSessions(
     }))
   } catch {
     return []
+  }
+}
+
+function readStoredSequence(
+  db: SqliteDatabase,
+  snapshotId: string,
+  revision: number
+): SnapshotSequenceCore | null {
+  try {
+    const row = db
+      .prepare('SELECT payload_json FROM snapshot_sequence WHERE snapshot_id = ? AND revision = ?')
+      .get(snapshotId, revision)
+    if (!row) return null
+    const parsed = JSON.parse(String(row.payload_json)) as SnapshotSequenceCore
+    if (!parsed || !Array.isArray(parsed.events) || !Array.isArray(parsed.participants)) return null
+    return {
+      participants: parsed.participants,
+      events: parsed.events,
+      parallelWindows: Array.isArray(parsed.parallelWindows) ? parsed.parallelWindows : [],
+      gaps: Array.isArray(parsed.gaps) ? parsed.gaps : [],
+      notes: Array.isArray(parsed.notes) ? parsed.notes : []
+    }
+  } catch {
+    return null
   }
 }
 
@@ -927,8 +1037,16 @@ export async function querySnapshot(
   const snapshotId = typeof input?.snapshotId === 'string' ? input.snapshotId.trim() : ''
   if (!snapshotId) throw snapshotError('invalid_params', '缺少快照标识 snapshotId')
   const kind = input?.kind
-  if (kind !== 'summary' && kind !== 'tasks' && kind !== 'turns' && kind !== 'trace' && kind !== 'waterfall' && kind !== 'evidence') {
-    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks、turns、trace、waterfall 或 evidence')
+  if (
+    kind !== 'summary' &&
+    kind !== 'tasks' &&
+    kind !== 'turns' &&
+    kind !== 'trace' &&
+    kind !== 'waterfall' &&
+    kind !== 'sequence' &&
+    kind !== 'evidence'
+  ) {
+    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks、turns、trace、waterfall、sequence 或 evidence')
   }
   const revision = input?.revision
   if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) {
@@ -1130,6 +1248,86 @@ export async function querySnapshot(
         input
       })
     }
+    if (kind === 'sequence') {
+      const filters = normalizeSequenceFilters({
+        participantId: input.participantId,
+        sessionId: input.sessionId,
+        dispatchId: input.dispatchId,
+        toolFamily: input.toolFamily,
+        sequenceKinds: input.sequenceKinds,
+        windowStart: input.windowStart,
+        windowEnd: input.windowEnd
+      })
+      const trust = await verifySnapshotAccess(options, meta, snapshotId, storedRevision, { kind: 'sequence', filters })
+      if (!trust.verified) {
+        return paginateSequence({
+          meta,
+          participants: [],
+          events: [],
+          toolGroups: [],
+          parallelWindows: [],
+          gaps: [{ code: trust.reason, message: trust.message }],
+          notes: [],
+          filters,
+          access: 'unverified',
+          input
+        })
+      }
+      const stored = readStoredSequence(db, snapshotId, storedRevision)
+      if (!stored) {
+        return paginateSequence({
+          meta,
+          participants: [],
+          events: [],
+          toolGroups: [],
+          parallelWindows: [],
+          gaps: [{ code: 'sequence_unavailable', message: '该快照未保存通信时序数据，请重新固定范围' }],
+          notes: [],
+          filters,
+          access: 'verified',
+          input
+        })
+      }
+      const scope = meta.scope
+      const crossWindow =
+        (filters.windowStart !== null && scope.windowStart !== null && filters.windowStart < scope.windowStart) ||
+        (filters.windowEnd !== null && scope.windowEnd !== null && filters.windowEnd > scope.windowEnd)
+      if (crossWindow) {
+        return paginateSequence({
+          meta,
+          participants: stored.participants,
+          events: [],
+          toolGroups: [],
+          parallelWindows: [],
+          gaps: [...stored.gaps, { code: 'cross_scope_window', message: '查询窗口超出固定范围，不返回范围外时序事件' }],
+          notes: stored.notes,
+          filters,
+          access: 'verified',
+          input
+        })
+      }
+      const filtered = filterSequenceEvents(stored.events, filters)
+      const toolGroups = groupSuccessfulToolEvents(filtered)
+      const parallelWindows = stored.parallelWindows.filter((w) => {
+        if (filters.participantId !== null && !w.participantIds.includes(filters.participantId)) return false
+        if (filters.dispatchId !== null && !w.dispatchIds.includes(filters.dispatchId)) return false
+        if (filters.windowStart !== null && w.end <= filters.windowStart) return false
+        if (filters.windowEnd !== null && w.start >= filters.windowEnd) return false
+        return true
+      })
+      return paginateSequence({
+        meta,
+        participants: stored.participants,
+        events: filtered,
+        toolGroups,
+        parallelWindows,
+        gaps: stored.gaps,
+        notes: stored.notes,
+        filters,
+        access: 'verified',
+        input
+      })
+    }
     if (kind === 'evidence') {
       const maxChars = normalizeSnippetMaxChars(input.maxChars)
       const ref = typeof input.ref === 'string' ? input.ref.trim() : ''
@@ -1291,7 +1489,7 @@ export function rebuildSnapshotIndex(indexDir: string): SnapshotRebuildOutput {
     db.exec('BEGIN IMMEDIATE')
     try {
       db.exec(
-        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions; DELETE FROM snapshot_waterfall_agents; DELETE FROM snapshot_waterfall_rows; DELETE FROM snapshot_waterfall_meta;'
+        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions; DELETE FROM snapshot_waterfall_agents; DELETE FROM snapshot_waterfall_rows; DELETE FROM snapshot_waterfall_meta; DELETE FROM snapshot_sequence;'
       )
       db.prepare("UPDATE meta SET value = '0' WHERE key = 'snapshot_seq'").run()
       db.exec('COMMIT')
