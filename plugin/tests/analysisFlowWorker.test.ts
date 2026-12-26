@@ -52,6 +52,12 @@ function makeAnalysisCli(): FlowCliHarness {
       if (args[0] === 'agent' && args[1] === 'launch' && args.includes('--help')) {
         return { exitCode: 0, stdout: 'Usage: orca agent launch ... --model <id> --surface chat\n', stderr: '' }
       }
+      if (args[0] === 'worktree' && args[1] === 'show') {
+        return ok({ worktreeId: 'wt-safe' })
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return ok({ agents: [] })
+      }
       if (args[0] === 'agent' && args[1] === 'models') {
         return ok({ models: [{ id: 'mock/flow-model' }] })
       }
@@ -67,7 +73,7 @@ function makeAnalysisCli(): FlowCliHarness {
         return ok({
           orcaSessionId: 'orca_session_id:chat-session-1',
           kind: 'chat',
-          places: [{ kind: 'chat', worktreeId: 'wt-safe', workspace: 'safe-wt', orcaSessionId: 'orca_session_id:chat-session-1' }]
+          places: [{ kind: 'chat', worktreeId: 'wt-safe', workspace: 'safe-wt', hostId: 'local', orcaSessionId: 'orca_session_id:chat-session-1' }]
         })
       }
       if (args[0] === 'agent' && args[1] === 'send') {
