@@ -1066,6 +1066,248 @@ export type AnalysisChatListOutput = {
   records: AnalysisChatRecord[]
 }
 
+// ── 固定范围与只读复查：面板与只读 CLI 共用同一份私有 SQLite 索引快照 ──
+
+export const SNAPSHOT_SCHEMA_VERSION = 1
+export const SNAPSHOT_RULES_VERSION = 'metrics-2026-12.v1'
+export const PANEL_RESPONSE_BUDGET_BYTES = 500 * 1024
+export const PUSH_BUDGET_BYTES = 200 * 1024
+
+export type SnapshotScopeKind = 'requirement' | 'run' | 'task' | 'dispatch'
+
+export type SnapshotScopeRequest = {
+  kind: SnapshotScopeKind
+  entityKind?: EntityKind
+  botName?: string | null
+  projectKey?: string | null
+  specKey?: string | null
+  runId?: string | null
+  taskId?: string | null
+  dispatchId?: string | null
+  range?: TimelineRange
+  timezone?: string | null
+}
+
+export type SnapshotCreateInput = SnapshotScopeRequest
+
+export type SnapshotResolvedScope = {
+  kind: SnapshotScopeKind
+  label: string
+  entityKind: EntityKind | null
+  botName: string | null
+  projectKey: string | null
+  specKey: string | null
+  runId: string | null
+  taskId: string | null
+  dispatchId: string | null
+  runIds: string[]
+  taskIds: string[]
+  dispatchIds: string[]
+  windowStart: number | null
+  windowEnd: number | null
+  range: TimelineRange
+}
+
+export type SnapshotVersions = {
+  revision: number
+  schemaVersion: number
+  rulesVersion: string
+  dataVersion: string
+}
+
+export type SnapshotMeta = {
+  snapshotId: string
+  scope: SnapshotResolvedScope
+  tz: string
+  asOf: number
+  asOfIso: string
+  dataAt: string
+  versions: SnapshotVersions
+  createdAt: string
+}
+
+export type SnapshotMissingReason = {
+  code: string
+  message: string
+  tokens?: number
+}
+
+export type SnapshotWorkerRunUsage = {
+  runId: string
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  turns: number
+  status: TimelineTokenUsage['status']
+  dispatchMissing: number
+  dispatchSummaryOnly: number
+}
+
+export type SnapshotSummaryData = {
+  scope: SnapshotResolvedScope
+  timezone: string
+  asOf: number
+  asOfIso: string
+  dataAt: string
+  versions: SnapshotVersions
+  durations: RequirementTimeMetrics
+  execution: TimeMetrics
+  worker: TimelineTokenUsage
+  coordinator: CoordinatorUsageLedger | null
+  tokens: {
+    workerTotal: number
+    coordinatorTotal: number
+    combinedTotal: number
+    coordinatorSharePct: number | null
+    workerByRun: SnapshotWorkerRunUsage[]
+    reworkTokens: number
+    reworkTokensPct: number | null
+    input: number
+    output: number
+    cacheRead: number
+    cacheWrite: number
+    nonCache: number
+    turns: number
+    cacheHitRate: number
+    primaryModel: string | null
+  }
+  missingReasons: SnapshotMissingReason[]
+}
+
+export type SnapshotTaskDependency = {
+  ref: string
+  resolved: boolean
+  taskKey: string | null
+  runId: string | null
+  crossRun: boolean
+}
+
+export type SnapshotTaskDispatch = {
+  dispatchId: string
+  status: string
+  provider: string
+  model: string
+  provenance: TokenProvenance
+  startTs: number | null
+  endTs: number | null
+  durationSec: number | null
+  retryOf: string | null
+  followUpOf: string | null
+  workload: DispatchWorkload
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  reason: string
+  tokens: TokenBucket
+  turns: number
+  missingReason: string | null
+}
+
+export type SnapshotTaskItem = {
+  taskKey: string
+  runId: string
+  taskId: string
+  label: string
+  status: string
+  nodeStatus: NodeStatus
+  deps: SnapshotTaskDependency[]
+  parentId: string | null
+  createdAt: number | null
+  completedAt: number | null
+  isRework: boolean
+  workload: DispatchWorkload
+  classificationBasis: string
+  tokens: TimelineTokenUsage
+  dispatches: SnapshotTaskDispatch[]
+}
+
+export type SnapshotTasksData = {
+  tasks: SnapshotTaskItem[]
+}
+
+export type SnapshotTurnKind = 'worker' | 'coordinator' | 'pending'
+
+export type SnapshotTurnItem = {
+  turnId: string
+  kind: SnapshotTurnKind
+  dispatchId: string | null
+  taskId: string | null
+  runId: string | null
+  provider: string
+  model: string
+  at: number | null
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  provenance: TokenProvenance | null
+  attribution: string
+  reason: string | null
+  missing: boolean
+}
+
+export type SnapshotTurnsData = {
+  turns: SnapshotTurnItem[]
+}
+
+export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns'
+
+export type SnapshotPageInfo = {
+  kind: SnapshotQueryKind
+  limit: number
+  offset: number
+  returned: number
+  total: number
+  hasMore: boolean
+  nextCursor: string | null
+  bytes: number
+  budgetBytes: number
+  paged: boolean
+  note: string | null
+}
+
+export type SnapshotQueryInput = {
+  snapshotId: string
+  revision: number
+  kind: SnapshotQueryKind
+  limit?: number
+  cursor?: string | null
+  dispatchId?: string | null
+}
+
+export type SnapshotQueryData = SnapshotSummaryData | SnapshotTasksData | SnapshotTurnsData
+
+export type SnapshotQueryResponse<T extends SnapshotQueryData = SnapshotQueryData> = {
+  meta: SnapshotMeta
+  kind: SnapshotQueryKind
+  page: SnapshotPageInfo
+  data: T
+}
+
+export type SnapshotIndexStatus = {
+  available: boolean
+  compatible: boolean
+  /** Relative display location only; the index never stores absolute paths. */
+  location: string
+  schemaVersion: number | null
+  expectedSchemaVersion: number
+  rulesVersion: string | null
+  hint: string | null
+}
+
+export type SnapshotCreateResponse = {
+  meta: SnapshotMeta
+  index: SnapshotIndexStatus
+}
+
+export type SnapshotRebuildOutput = {
+  ok: true
+  clearedSnapshots: number
+  message: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'panel.hello': { input: PanelHelloInput; output: PanelHelloOutput }
@@ -1096,6 +1338,23 @@ declare module 'orca' {
     'analysis.chat.list': {
       input: Record<string, never> | undefined
       output: AnalysisChatListOutput
+    }
+    'snapshot.create': { input: SnapshotCreateInput; output: SnapshotCreateResponse }
+    'snapshot.query': {
+      input: SnapshotQueryInput
+      output: SnapshotQueryResponse
+    }
+    'snapshot.status': {
+      input: Record<string, never> | undefined
+      output: SnapshotIndexStatus
+    }
+    'snapshot.initialize': {
+      input: Record<string, never> | undefined
+      output: SnapshotIndexStatus
+    }
+    'snapshot.rebuild': {
+      input: Record<string, never> | undefined
+      output: SnapshotRebuildOutput
     }
   }
   interface PluginPanelEvents {

@@ -1852,3 +1852,11 @@ html, body {
   margin-bottom: 4px;
 }
 .narrow-card .comm-title { max-width: none; flex: 1; }
+
+.snapshot-card .tab-btn {
+  font-size: 10px;
+  padding: 2px 6px;
+}
+.snapshot-card .prov-row.warn {
+  font-size: 10px;
+}

@@ -111,6 +111,18 @@ orca plugin test ./plugin --json
 orca plugin install ./plugin --approve
 ```
 
+### 只读复查 CLI
+
+面板固定需求、Run、任务或派发后，可用同版只读 CLI 复查同一份私有 SQLite 快照索引（`plugins-data/<pluginKey>/specdag-index.sqlite`）：
+
+```bash
+node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
+node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
+node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
+```
+
+输出包含时区、数据时间、规则/数据/快照版本、去重用量与缺失原因；过期版本或索引版本不兼容会明确失败并给出初始化提示，不会静默改用新数据。
+
 ### 构建面板
 
 `plugin/panel/` 已包含可直接加载的构建产物；修改 `panel-src/` 后重新构建：

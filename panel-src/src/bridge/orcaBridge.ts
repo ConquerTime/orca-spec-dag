@@ -10,6 +10,11 @@ import type {
   PendingFocus,
   PluginSettings,
   ProjectsListResponse,
+  SnapshotCreateResponse,
+  SnapshotQueryResponse,
+  SnapshotSummaryData,
+  SnapshotTasksData,
+  SnapshotTurnsData,
   SpecStepsPayload,
   TaskDetailPayload,
   TimelinePayload,
@@ -52,6 +57,14 @@ export type PreviewData = {
     summary?: string
     scopeLabel?: string
     questionType?: string
+  }
+  /** Offline preview material for fixed-scope snapshot review (summary / tasks / turns). */
+  snapshot?: {
+    create?: SnapshotCreateResponse
+    summary?: SnapshotQueryResponse<SnapshotSummaryData>
+    tasks?: SnapshotQueryResponse<SnapshotTasksData>
+    turns?: SnapshotQueryResponse<SnapshotTurnsData>
+    incompatibleHint?: string | null
   }
 }
 
@@ -161,6 +174,35 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
       null
     if (!rec) throw new Error('预览模式无分析会话记录')
     return rec
+  }
+  if (name === 'snapshot.status' || name === 'snapshot.initialize') {
+    const index = preview.snapshot?.create?.index
+    return (
+      index || {
+        available: Boolean(preview.snapshot),
+        compatible: !preview.snapshot?.incompatibleHint,
+        location: 'plugins-data/<pluginKey>/specdag-index.sqlite',
+        schemaVersion: 1,
+        expectedSchemaVersion: 1,
+        rulesVersion: 'metrics-2026-12.v1',
+        hint: preview.snapshot?.incompatibleHint || null
+      }
+    )
+  }
+  if (name === 'snapshot.create') {
+    if (preview.snapshot?.create) return preview.snapshot.create
+    if (preview.snapshot?.incompatibleHint) throw new Error(preview.snapshot.incompatibleHint)
+    throw new Error('预览模式未提供固定快照')
+  }
+  if (name === 'snapshot.query') {
+    const inp = (input || {}) as { kind?: string }
+    if (inp.kind === 'summary' && preview.snapshot?.summary) return preview.snapshot.summary
+    if (inp.kind === 'tasks' && preview.snapshot?.tasks) return preview.snapshot.tasks
+    if (inp.kind === 'turns' && preview.snapshot?.turns) return preview.snapshot.turns
+    throw new Error('预览模式无该分页快照数据')
+  }
+  if (name === 'snapshot.rebuild') {
+    return { ok: true, clearedSnapshots: 0, message: '预览模式不重建索引' }
   }
   throw new Error('RPC unavailable: ' + name)
 }

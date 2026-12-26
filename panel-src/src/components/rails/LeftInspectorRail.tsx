@@ -21,6 +21,7 @@ import { timeMetricsFromDetail } from '../../lib/timelineMath'
 import { Icon, categoryIcon, provenanceIcon, statusIcon } from '../icons/Icon'
 import { MiniBadges } from '../MiniBadges'
 import RequirementTimeCard from './RequirementTimeCard'
+import SnapshotReviewCard from './SnapshotReviewCard'
 import TimeMetricsCard from './TimeMetricsCard'
 import TokenCard from './TokenCard'
 
@@ -269,6 +270,14 @@ export default function LeftInspectorRail() {
             </div>
             <div className="preview-box">{preview}</div>
           </div>
+
+          <SnapshotReviewCard
+            entityKind={state.entityKind}
+            botName={state.botName}
+            projectKey={state.projectKey}
+            scope={{ kind: 'task', runId: st.runId, taskId: st.id }}
+            dispatchOptions={(det?.dispatches || []).map((d) => ({ id: d.dispatchId, label: d.dispatchId.slice(0, 10) }))}
+          />
         </>
       )
     }
@@ -553,6 +562,18 @@ export default function LeftInspectorRail() {
           <div className="preview-box">{sp.itemQuestion || sp.itemWaitText}</div>
         </div>
       ) : null}
+      <SnapshotReviewCard
+        entityKind={state.entityKind}
+        botName={state.botName}
+        projectKey={state.projectKey}
+        scope={
+          state.mode === 'run' && (state.runId || dash.selectedRunId)
+            ? { kind: 'run', runId: state.runId || dash.selectedRunId }
+            : state.mode === 'timeline' && state.timelineRunId
+              ? { kind: 'run', runId: state.timelineRunId }
+              : { kind: 'requirement', specKey: sp.specKey }
+        }
+      />
     </>
   )
 }

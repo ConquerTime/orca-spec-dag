@@ -13,9 +13,11 @@ export type SqliteRow = Record<string, unknown>
 export type SqliteStatement = {
   all(...params: unknown[]): SqliteRow[]
   get(...params: unknown[]): SqliteRow | undefined
+  run(...params: unknown[]): unknown
 }
 export type SqliteDatabase = {
   prepare(sql: string): SqliteStatement
+  exec(sql: string): void
   close(): void
 }
 export type SqliteModule = {

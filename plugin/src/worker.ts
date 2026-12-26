@@ -63,6 +63,14 @@ import { createAnalysisChatService, type AnalysisCliRunner } from './analysisCha
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { projectTimeline } from './timeline.ts'
+import { buildSnapshotData } from './snapshotCore.ts'
+import {
+  initializeSnapshotIndex,
+  persistSnapshot,
+  querySnapshot,
+  rebuildSnapshotIndex,
+  snapshotIndexStatus
+} from './snapshotIndex.ts'
 import {
   classifyStep,
   compileReworkRegex,
@@ -82,6 +90,7 @@ import {
   type ProjectEntry,
   type ProjectsListResponse,
   type RunOption,
+  type SnapshotCreateInput,
   type SpecStepsPayload,
   type SyncFreshness,
   type SyncPatchEvent,
@@ -113,6 +122,7 @@ export type WorkerRuntimeDeps = {
   analysisCli?: AnalysisCliRunner
   analysisHomeDir?: string
   analysisIndexDir?: string
+  queryIndexDir?: string
   analysisSkillPaths?: string[]
   analysisShowAttempts?: number
   analysisSleep?: (ms: number) => Promise<void>
@@ -245,6 +255,7 @@ export function createWorkerRuntime(
 ): WorkerRuntimeController {
   const orcaAppDir = resolveOrcaAppDir(deps?.orcaAppDir)
   const orchDbPath = join(orcaAppDir, 'orchestration.db')
+  const snapshotIndexDir = deps?.queryIndexDir ?? join(orcaAppDir, 'plugins-data')
   const cli = deps?.cli ?? createDefaultOrcaCliRunner()
   const gh = deps?.gh ?? createDefaultGhCliRunner()
   const storage = makeStoragePort(orca)
@@ -1330,6 +1341,92 @@ export function createWorkerRuntime(
 
   disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
   disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
+
+  async function resolveSnapshotContext(input: SnapshotCreateInput) {
+    const timezone = input.timezone ?? null
+    if (input.kind === 'requirement') {
+      const entityKind: EntityKind =
+        input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
+          ? 'project'
+          : input.entityKind === 'bot'
+            ? 'bot'
+            : lastContext?.mode === 'spec'
+              ? lastContext.entityKind
+              : 'bot'
+      const botName = input.botName ?? (entityKind === 'bot' ? lastContext?.botName ?? undefined : undefined)
+      const projectKey =
+        input.projectKey ??
+        (entityKind === 'project' && lastContext?.mode === 'spec' ? lastContext.projectKey ?? undefined : undefined)
+      const ctx = await buildSpecContext({
+        entityKind,
+        botName,
+        projectKey,
+        forceRefresh: false,
+        allowBackgroundGh: false
+      })
+      const settings = await readPluginSettings(orca)
+      return buildSnapshotData({
+        scope: { ...input, entityKind, botName: ctx.botName, projectKey: ctx.projectKey, timezone },
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      })
+    }
+    let runId = input.runId ?? null
+    if (!runId && (input.kind === 'task' || input.kind === 'dispatch')) {
+      const scanBundles = (bundle: LocalRunsBundle): string | null => {
+        if (input.kind === 'task' && input.taskId) {
+          for (const [rid, tasks] of bundle.tasksByRun) {
+            if (tasks.some((t) => t.id === input.taskId)) return rid
+          }
+        }
+        if (input.kind === 'dispatch' && input.dispatchId) {
+          for (const [rid, list] of bundle.dispatchesByRun) {
+            if (list.some((d) => d.dispatchId === input.dispatchId)) return rid
+          }
+        }
+        return null
+      }
+      if (lastContext) runId = scanBundles(lastContext.bundle)
+      if (!runId) {
+        const allRuns = listRunsSummary(orchDbPath)
+        const scanned = loadRunsBundle(orchDbPath, allRuns.map((r) => r.id))
+        runId = scanBundles(scanned)
+      }
+    }
+    if (!runId) {
+      const err = new Error(
+        input.kind === 'run' ? '选定 Run 范围需要 runId' : `未找到${input.kind === 'task' ? '任务' : '派发'}所属的 Run`
+      ) as Error & { code: string }
+      err.code = input.kind === 'run' ? 'invalid_params' : 'scope_not_found'
+      throw err
+    }
+    const ctx = await buildRunContext({ runId, forceRefresh: false })
+    const settings = await readPluginSettings(orca)
+    return buildSnapshotData({
+      scope: { ...input, entityKind: input.entityKind ?? ctx.dashboard.entityKind, botName: input.botName ?? ctx.dashboard.botName, projectKey: input.projectKey ?? ctx.dashboard.projectKey, timezone },
+      dashboard: ctx.dashboard,
+      bundle: ctx.bundle,
+      tokenResult: ctx.tokenResult,
+      ghGraph: ctx.ghGraph,
+      settings,
+      nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+    })
+  }
+
+  disposables.push(
+    orca.panels.handle('snapshot.create', async (input) => {
+      const built = await resolveSnapshotContext(input)
+      return persistSnapshot(snapshotIndexDir, built)
+    })
+  )
+  disposables.push(orca.panels.handle('snapshot.query', async (input) => querySnapshot(snapshotIndexDir, input)))
+  disposables.push(orca.panels.handle('snapshot.status', async () => snapshotIndexStatus(snapshotIndexDir)))
+  disposables.push(orca.panels.handle('snapshot.initialize', async () => initializeSnapshotIndex(snapshotIndexDir)))
+  disposables.push(orca.panels.handle('snapshot.rebuild', async () => rebuildSnapshotIndex(snapshotIndexDir)))
 
   disposables.push(
     orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
