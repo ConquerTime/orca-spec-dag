@@ -2,6 +2,7 @@
 // Pure, deterministic helpers: no I/O, no raw text, no pixel-dependent usage math.
 
 import type {
+  SnapshotProviderCoverage,
   SnapshotResolvedScope,
   SnapshotTraceEvent,
   SnapshotTraceGap,
@@ -43,6 +44,7 @@ export type WaterfallBuildInput = {
   traceUsage?: SnapshotTraceUsageRecord[]
   traceGaps?: SnapshotTraceGap[]
   traceSessions?: SnapshotTraceSessionRecord[]
+  traceCoverage?: SnapshotProviderCoverage[]
   nowSec?: number
 }
 
@@ -52,6 +54,7 @@ export type WaterfallBuildResult = {
   summary: SnapshotWaterfallSummary
   dispatchSummaries: Record<string, SnapshotWaterfallSummary>
   gaps: SnapshotTraceGap[]
+  coverage: SnapshotProviderCoverage[]
 }
 
 type MutableAgent = {
@@ -722,8 +725,12 @@ export function buildWaterfallView(input: WaterfallBuildInput): WaterfallBuildRe
     const win = dispatchWindow(d, nowSec)
     if (win.start === null || win.end === null || win.end <= win.start) continue
     const dispatchRows = rows.filter((r) => r.dispatchId === d.dispatchId)
+    // Only infer wait gaps when at least one observed activity interval exists; point-only or
+    // unknown-boundary sources must not look like a full-dispatch idle interval.
     const observed = dispatchRows.some(
-      (r) => r.kind === 'model' || r.kind === 'tool' || r.kind === 'test' || r.kind === 'delegation' || r.kind === 'error' || r.kind === 'compaction'
+      (r) =>
+        r.state === 'interval' &&
+        (r.kind === 'model' || r.kind === 'tool' || r.kind === 'test' || r.kind === 'delegation')
     )
     if (!observed) continue
     const busy: TimeRange[] = []
@@ -947,7 +954,14 @@ export function buildWaterfallView(input: WaterfallBuildInput): WaterfallBuildRe
     for (const a of builtAgents) if (a.dispatchId === d.dispatchId) dAgentIds.add(a.agentId)
     dispatchSummaries[d.dispatchId] = summarize(dRows, dAgentIds.size)
   }
-  return { agents: builtAgents, rows, summary, dispatchSummaries, gaps }
+  return {
+    agents: builtAgents,
+    rows,
+    summary,
+    dispatchSummaries,
+    gaps,
+    coverage: [...(input.traceCoverage ?? [])]
+  }
 }
 
 export function focusFromAgent(agent: SnapshotWaterfallAgent): SnapshotWaterfallFocus {

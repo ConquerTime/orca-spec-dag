@@ -1963,6 +1963,44 @@ export type SnapshotTraceGap = {
   knownTokens?: number | null
 }
 
+export type SnapshotProviderCapability =
+  | 'usage'
+  | 'tool'
+  | 'error'
+  | 'compaction'
+  | 'delegation'
+  | 'message'
+  | 'model_activity'
+  | 'subagent'
+
+export type SnapshotProviderCapabilityStatus = 'covered' | 'missing' | 'unsupported'
+
+export type SnapshotProviderCapabilityCoverage = {
+  capability: SnapshotProviderCapability
+  status: SnapshotProviderCapabilityStatus
+  count: number
+  reason: string | null
+}
+
+/** Per-provider coverage contract: log version, recognizable fields, observed scope and missing items. */
+export type SnapshotProviderCoverage = {
+  provider: string
+  logVersion: string
+  versionBasis: 'declared' | 'inferred' | 'unknown'
+  recognizedFields: string[]
+  observedFields: string[]
+  capabilities: SnapshotProviderCapabilityCoverage[]
+  scope: {
+    sessions: number
+    files: number
+    events: number
+    usageEvents: number
+  }
+  knownTokens: number
+  missing: Array<{ capability: SnapshotProviderCapability; reason: string }>
+  notes: string[]
+}
+
 export type SnapshotTraceFilters = {
   sessionId: string | null
   dispatchId: string | null
@@ -1979,6 +2017,7 @@ export type SnapshotTraceData = {
   gaps: SnapshotTraceGap[]
   filters: SnapshotTraceFilters
   access: 'verified' | 'unverified'
+  coverage?: SnapshotProviderCoverage[]
 }
 /** One participant lane in the collaboration sequence view. */
 export type SnapshotSequenceParticipantKind = 'human' | 'coordinator' | 'worker' | 'subagent' | 'unknown'
@@ -2105,6 +2144,7 @@ export type SnapshotSequenceData = {
   access: 'verified' | 'unverified'
   notes: string[]
   window: { start: number | null; end: number | null }
+  coverage?: SnapshotProviderCoverage[]
 }
 export type SnapshotSequenceCore = {
   participants: SnapshotSequenceParticipant[]
@@ -2112,6 +2152,7 @@ export type SnapshotSequenceCore = {
   parallelWindows: SnapshotSequenceParallelWindow[]
   gaps: SnapshotTraceGap[]
   notes: string[]
+  coverage?: SnapshotProviderCoverage[]
 }
 
 /** Structural usage record extracted from raw trace sources for waterfall agent attribution (no raw text). */
@@ -2256,6 +2297,7 @@ export type SnapshotWaterfallData = {
   summary: SnapshotWaterfallSummary
   gaps: SnapshotTraceGap[]
   filters: SnapshotWaterfallFilters
+  coverage?: SnapshotProviderCoverage[]
 }
 
 export type SnapshotEvidenceSelectionInput = {
