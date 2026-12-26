@@ -623,3 +623,101 @@ test('project analysis fixes all project requirements and runs as included objec
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('explicit run scope never substitutes a task or dispatch from another run and rejects a missing requirement target', async () => {
+  const sqlite = getSqlite()
+  if (!sqlite) return
+  const root = mkdtempSync(join(tmpdir(), 'specdag-target-scope-'))
+  const env = seedFlowEnv(root)
+  if (!env) {
+    rmSync(root, { recursive: true, force: true })
+    return
+  }
+  const mounted = await mountFlowWorker(env)
+  try {
+    await mounted.worker.request('dashboard.load', { mode: 'spec', botName: 'alpha-bot', forceRefresh: true })
+
+    // task_c belongs to run_r2; a stale runId=run_r1 must fail instead of scanning other runs.
+    await assert.rejects(
+      () =>
+        mounted.worker.request('snapshot.create', {
+          kind: 'task',
+          runId: 'run_r1',
+          taskId: 'task_c',
+          entityKind: 'bot',
+          botName: 'alpha-bot'
+        }),
+      (err: unknown) => {
+        const e = err as Error & { code?: string }
+        return e.code === 'scope_not_found' || String(e.message).includes('未找到任务')
+      }
+    )
+
+    // dispatch ctx_c belongs to run_r2; a stale runId=run_r1 must not resolve it from the global list.
+    await assert.rejects(
+      () =>
+        mounted.worker.request('snapshot.create', {
+          kind: 'dispatch',
+          runId: 'run_r1',
+          dispatchId: 'ctx_c',
+          entityKind: 'bot',
+          botName: 'alpha-bot'
+        }),
+      (err: unknown) => {
+        const e = err as Error & { code?: string }
+        return e.code === 'scope_not_found' || String(e.message).includes('未找到派发')
+      }
+    )
+
+    // A stale requirement scope without specKey must not silently pick the only spec on the board.
+    await assert.rejects(
+      () =>
+        mounted.worker.request('analysis.prepare' as never, {
+          scope: { kind: 'requirement', entityKind: 'bot', botName: 'alpha-bot' },
+          questionType: '综合复盘'
+        } as never),
+      (err: unknown) => {
+        const e = err as Error & { code?: string }
+        return e.code === 'invalid_params' || String(e.message).includes('需要 specKey')
+      }
+    )
+
+    // A stale requirement id must not fall back to another or the only spec on the board.
+    await assert.rejects(
+      () =>
+        mounted.worker.request('analysis.prepare' as never, {
+          scope: { kind: 'requirement', specKey: 'acme/alpha#999', entityKind: 'bot', botName: 'alpha-bot' },
+          questionType: '综合复盘'
+        } as never),
+      (err: unknown) => {
+        const e = err as Error & { code?: string }
+        return e.code === 'scope_not_found' || String(e.message).includes('未找到需求')
+      }
+    )
+    const listed = await mounted.worker.request('analysis.chat.list', undefined)
+    assert.equal(listed.records.length, 0)
+
+    // The correct explicit scope still opens and freezes the intended target.
+    const taskSnap = await mounted.worker.request('snapshot.create', {
+      kind: 'task',
+      runId: 'run_r2',
+      taskId: 'task_c',
+      entityKind: 'bot',
+      botName: 'alpha-bot'
+    })
+    assert.equal(taskSnap.meta.scope.taskId, 'task_c')
+    assert.equal(taskSnap.meta.scope.runId, 'run_r2')
+    const dispatchSnap = await mounted.worker.request('snapshot.create', {
+      kind: 'dispatch',
+      runId: 'run_r2',
+      dispatchId: 'ctx_c',
+      entityKind: 'bot',
+      botName: 'alpha-bot'
+    })
+    assert.equal(dispatchSnap.meta.scope.dispatchId, 'ctx_c')
+    assert.deepEqual(dispatchSnap.meta.scope.dispatchIds, ['ctx_c'])
+  } finally {
+    await mounted.worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

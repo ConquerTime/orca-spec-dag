@@ -35,7 +35,20 @@ export default function LeftInspectorRail() {
   // ── Step selected ───────────────────────────────────────────────────────
   if (state.selectedKind === 'step' && state.selectedStepId && state.stepsPayload) {
     const st = state.stepsPayload.nodes.find((x) => x.id === state.selectedStepId)
-    if (st) {
+    if (!st) {
+      return (
+        <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+          <div className="section-title">
+            <span>目标已失效</span>
+          </div>
+          <div className="preview-box">
+            {state.targetNotice || '目标执行任务已失效，已停留在上级对象，请重新选择。'}
+          </div>
+          <div className="prov-row">不会自动改用其他任务发起分析。</div>
+        </div>
+      )
+    }
+    {
       const det = state.taskDetailCache[`${st.runId}::${st.id}`]
       const stepMetrics = timeMetricsFromDetail(det)
       const preview =
@@ -286,7 +299,22 @@ export default function LeftInspectorRail() {
   }
 
   // ── Sub-task node selected ──────────────────────────────────────────────
-  const sp = findSpec(dash, state.selectedSpecKey) || dash.specs[0]
+  const selectedSpec = findSpec(dash, state.selectedSpecKey)
+  if ((state.selectedSpecKey && !selectedSpec) || (!selectedSpec && state.targetNotice)) {
+    return (
+      <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+        <div className="section-title">
+          <span>目标已失效</span>
+        </div>
+        <div className="preview-box">
+          {state.targetNotice ||
+            `目标需求「${state.selectedSpecKey || ''}」已失效，已停留在当前项目，请重新选择。`}
+        </div>
+        <div className="prov-row">不会自动改用其他需求或任务发起分析。</div>
+      </div>
+    )
+  }
+  const sp = selectedSpec || dash.specs[0]
   if (!sp) {
     return <div className="empty-state">暂无可选中对象</div>
   }
@@ -298,11 +326,16 @@ export default function LeftInspectorRail() {
     const timeScopeLabel = state.mode === 'timeline' ? timelineRangeLabel(state.timelineRange) : '全部'
     const cpEntry = criticalEntry(sp.criticalPath, node.id)
     const cpRole = criticalRole(sp.criticalPath, node.id)
-    return (
-      <>
-        <div className="pane-section">
-          <div className="section-title">
-            <span>子任务 · {node.issueNumber ? `#${node.issueNumber}` : 'TASK'}</span>
+  return (
+    <>
+      {state.targetNotice ? (
+        <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+          <div className="prov-row warn">{state.targetNotice}</div>
+        </div>
+      ) : null}
+      <div className="pane-section">
+        <div className="section-title">
+          <span>子任务 · {node.issueNumber ? `#${node.issueNumber}` : 'TASK'}</span>
             <span>{sp.shortLabel.slice(0, 12)}</span>
           </div>
           <div className="detail-title">{node.title}</div>
@@ -542,6 +575,11 @@ export default function LeftInspectorRail() {
   const specTimeScope = state.mode === 'timeline' ? timelineRangeLabel(state.timelineRange) : '全部'
   return (
     <>
+      {state.targetNotice ? (
+        <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+          <div className="prov-row warn">{state.targetNotice}</div>
+        </div>
+      ) : null}
       <div className="pane-section">
         <div className="section-title">
           <span>需求 Spec 概览</span>

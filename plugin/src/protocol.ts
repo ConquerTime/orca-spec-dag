@@ -85,6 +85,9 @@ export type AlertKind =
 
 export type ViewMode = 'spec' | 'run'
 
+/** 面板视角；用于显式跳转和上次视角恢复，兼容旧入口的 mode 字段。 */
+export type NavigationMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+
 export type PluginSettings = {
   botRepoMap: Record<string, string>
   reworkPattern: string
@@ -335,6 +338,8 @@ export type SubTaskNode = {
   pendingCount?: number
   maxTurns: number
   isSpecLevelSlot?: boolean
+  /** 该业务子任务关联的执行任务 ID；用于把告警/跳转定位到具体子任务。 */
+  taskIds?: string[]
   time?: TimeMetrics
 }
 
@@ -489,6 +494,7 @@ export type AlertItem = {
   nodeId?: string
   runId?: string
   taskId?: string
+  dispatchId?: string
   itemNumber?: number
   workspaceId?: string
   terminalId?: string
@@ -721,14 +727,20 @@ export type ProjectsListResponse = {
 }
 
 export type PendingFocus = {
+  /** 旧入口只含 specKey / issueNumber 时继续等价于 spec 视角与 gh-<issueNumber> 节点。 */
   mode?: ViewMode
+  appMode?: NavigationMode
   entityKind?: EntityKind
   botName?: string
   projectKey?: string
   runId?: string
   specKey?: string
   issueNumber?: number
+  nodeId?: string
   taskId?: string
+  dispatchId?: string
+  /** 显式跳转保留筛选重建：旧入口缺省由目标面板按目标展开，不静默替换目标。 */
+  targetFrom?: 'narrow-alert' | 'narrow-spec' | 'tab'
 }
 
 export type PanelHelloInput = {
