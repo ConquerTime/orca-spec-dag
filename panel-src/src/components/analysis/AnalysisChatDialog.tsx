@@ -7,6 +7,7 @@ import type {
 } from '../../../../plugin/src/protocol'
 import { getPreviewData, rpc } from '../../bridge/orcaBridge'
 import { fmtTok } from '../../lib/format'
+import { copyToClipboard } from '../../lib/clipboard'
 import {
   ANALYSIS_QUESTION_TYPES,
   buildQuestionPrompt,
@@ -49,30 +50,6 @@ function fmtAt(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
   return d.toLocaleString('zh-CN', { hour12: false })
-}
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // fall through to legacy copy
-  }
-  try {
-    const area = document.createElement('textarea')
-    area.value = text
-    area.style.position = 'fixed'
-    area.style.opacity = '0'
-    document.body.appendChild(area)
-    area.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(area)
-    return ok
-  } catch {
-    return false
-  }
 }
 
 function CapRow({
@@ -169,6 +146,15 @@ export default function AnalysisChatDialog() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // 从需求详情分析历史「查看记录」打开时，定位已关联记录（不重新发送）。
+  useEffect(() => {
+    if (!state.analysisFocusId) return
+    const hit = records.find((r) => r.analysisId === state.analysisFocusId)
+    if (!hit) return
+    setRecord(hit)
+    setAnalysisId(hit.analysisId)
+  }, [state.analysisFocusId, records])
+
   useEffect(() => {
     if (!target) return
     let cancelled = false
@@ -185,12 +171,13 @@ export default function AnalysisChatDialog() {
       projectKey: target.projectKey ?? null,
       ...(target.range ? { range: target.range } : {}),
       ...(typeof target.windowStart === 'number' ? { windowStart: target.windowStart } : {}),
-      ...(typeof target.windowEnd === 'number' ? { windowEnd: target.windowEnd } : {})
+      ...(typeof target.windowEnd === 'number' ? { windowEnd: target.windowEnd } : {}),
+      ...(target.timezone ? { timezone: target.timezone } : {})
     }
     rpc('analysis.prepare', {
       scope: scopeInput,
       questionType: target.questionType || '综合复盘',
-      question: null
+      question: target.question ?? null
     })
       .then((res) => {
         if (cancelled) return
@@ -224,6 +211,11 @@ export default function AnalysisChatDialog() {
     target?.windowStart,
     target?.windowEnd,
     target?.questionType,
+    target?.range,
+    target?.entityKind,
+    target?.botName,
+    target?.projectKey,
+    target?.timezone,
     prepareNonce
   ])
 
@@ -636,6 +628,20 @@ export default function AnalysisChatDialog() {
                 <span className="analysis-meta-val">新增独立分析 Token；原任务账单不变</span>
               </div>
             </div>
+            {prepared?.scope.included && prepared.scope.included.length > 0 ? (
+              <div className="analysis-included" data-analysis-included="1">
+                <div className="analysis-meta-key">纳入对象（{prepared.scope.included.length}）</div>
+                <ul className="analysis-included-list">
+                  {prepared.scope.included.map((obj) => (
+                    <li key={`${obj.kind}:${obj.id}`} data-included-kind={obj.kind} data-included-id={obj.id}>
+                      <span className="tag tag-neutral">{obj.kind === 'requirement' ? '需求' : 'Run'}</span>{' '}
+                      {obj.label}
+                      <span className="analysis-muted"> · {obj.id}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
             <div className="analysis-meta-key">脱敏摘要</div>
             <pre id="analysis-confirm-summary" className="analysis-summary-preview">
               {summary || '（待生成脱敏摘要）'}

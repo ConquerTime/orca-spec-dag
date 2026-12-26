@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { sanitizeText } from './localOrchestration.ts'
 import type { CoordinationItem, PluginSettings, RunOption, SpecTimeEvidence } from './protocol.ts'
 
 export type RawBot = {
@@ -77,6 +78,10 @@ export type RawBotItem = {
   chat?: { id?: string; kind?: string; title?: string } | null
   question?: string | { text?: string } | null
   wait?: string | { text?: string; at?: number } | null
+  dueAt?: number | string | null
+  due?: number | string | null
+  deadlineAt?: number | string | null
+  deadline?: number | string | null
   links?: RawBotItemLink[]
   updatedAt?: number | string | null
 }
@@ -115,6 +120,8 @@ export type DiscoveredSpec = {
   origin?: 'bot_item' | 'bot_session' | 'project_session' | 'project_fallback'
   /** 可核实的需求提出、开始处理与验收记录；缺失时不得猜测。 */
   timeEvidence?: SpecTimeEvidence
+  /** 可核实的截止时间记录；缺失时不补造。 */
+  itemDueAt?: string | null
 }
 
 export type BotDiscoveryResult = {
@@ -468,9 +475,10 @@ export function inferBotRepo(
 
 function extractTextField(v: string | { text?: string } | null | undefined): string | null {
   if (!v) return null
-  if (typeof v === 'string') return v.trim() || null
-  if (typeof v.text === 'string') return v.text.trim() || null
-  return null
+  const raw = typeof v === 'string' ? v.trim() : typeof v.text === 'string' ? v.text.trim() : ''
+  // Item wait/question strings may contain credentials or local paths; redact before
+  // they reach overview hints, alerts or the detail first screen.
+  return raw ? sanitizeText(raw, 300) : null
 }
 
 function toIsoMaybe(v: number | string | null | undefined): string | null {
@@ -592,6 +600,8 @@ export function discoverBotSpecs(
     const waitText = extractTextField(item.wait)
     const question = extractTextField(item.question)
     const updatedAt = toIsoMaybe(item.updatedAt)
+    const dueCandidate = item.dueAt ?? item.deadlineAt ?? item.due ?? item.deadline ?? null
+    const itemDueAt = toIsoMaybe(dueCandidate)
 
     if (parent !== null || hasTasks) {
       const repo = parent?.repo ?? repoInfo.repo
@@ -617,7 +627,8 @@ export function discoverBotSpecs(
         chatId,
         currentRunId,
         historicalRunIds,
-        source: parent !== null ? 'github_parent' : 'local_run'
+        source: parent !== null ? 'github_parent' : 'local_run',
+        itemDueAt
       })
     } else {
       coordinationItems.push({

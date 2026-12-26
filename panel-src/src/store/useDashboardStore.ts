@@ -23,9 +23,11 @@ import type {
   OverviewAttention,
   OverviewHint,
   OverviewPayload,
+  OverviewRankMetric,
   PendingFocus,
   PluginSettings,
   ProjectsListResponse,
+  RequirementDetailPayload,
   SettingsUpdateInput,
   SpecStepsPayload,
   SpecSwimlane,
@@ -44,7 +46,7 @@ import type {
 } from '../../../plugin/src/protocol'
 
 export type FilterId = 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
-export type AppMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+export type AppMode = 'overview' | 'detail' | 'spec' | 'run' | 'timeline' | 'sequence'
 
 export type TimelineFocus = {
   start: number | null
@@ -89,6 +91,8 @@ export type TimelineWaterfallEntry = {
 export type AnalysisEntryTarget = SnapshotScopeRequest & {
   label?: string | null
   questionType?: string | null
+  /** 具体异常或专项问题预填文本（脱敏后传入 analysis.prepare）。 */
+  question?: string | null
 }
 
 export type FocusRequest = {
@@ -121,6 +125,7 @@ export type DashboardState = {
   settingsOpen: boolean
   analysisOpen: boolean
   analysisTarget: AnalysisEntryTarget | null
+  analysisFocusId: string | null
 
   filter: FilterId
   search: string
@@ -159,6 +164,14 @@ export type DashboardState = {
   overviewRange: TimelineRange
   overviewFilter: OverviewFilter
   overviewSearch: string
+  overviewRankMetric: OverviewRankMetric
+  overviewScrollY: number
+
+  // Requirement detail (independent page opened from the overview list)
+  detailSpecKey: string | null
+  detail: RequirementDetailPayload | null
+  detailLoading: boolean
+  detailError: string | null
 
   selectedKind: SelectedKind
   selectedSpecKey: string | null
@@ -199,6 +212,7 @@ const initialState: DashboardState = {
   settingsOpen: false,
   analysisOpen: false,
   analysisTarget: null,
+  analysisFocusId: null,
 
   filter: 'all',
   search: '',
@@ -235,6 +249,12 @@ const initialState: DashboardState = {
   overviewRange: '7d',
   overviewFilter: 'all',
   overviewSearch: '',
+  overviewRankMetric: 'duration',
+  overviewScrollY: 0,
+  detailSpecKey: null,
+  detail: null,
+  detailLoading: false,
+  detailError: null,
 
   selectedKind: null,
   selectedSpecKey: null,
@@ -372,7 +392,7 @@ export function isCrossLinked(
 
 export function getDashboardMode(s: DashboardState = state): ViewMode {
   if (s.mode === 'timeline') return s.timelineRunId ? 'run' : 'spec'
-  if (s.mode === 'overview' || s.mode === 'sequence') return 'spec'
+  if (s.mode === 'overview' || s.mode === 'sequence' || s.mode === 'detail') return 'spec'
   return s.mode
 }
 
@@ -394,6 +414,7 @@ export function getEntityParams(
 let bootStarted = false
 let timelineReqSeq = 0
 let overviewReqSeq = 0
+let detailReqSeq = 0
 let selectionReqSeq = 0
 const SELECTION_EVENT_ZOOM = 4
 const SELECTION_BASE_TRACK_W = 1100
@@ -488,6 +509,9 @@ async function loadDashboard(forceRefresh?: boolean): Promise<void> {
     if (state.mode === 'overview') {
       await loadOverview(Boolean(forceRefresh))
     }
+    if (state.mode === 'detail' && state.detailSpecKey) {
+      await loadRequirementDetail()
+    }
     setState({ booted: true })
   } catch (err) {
     const msg = `加载失败：${(err as Error)?.message || String(err)}`
@@ -519,6 +543,71 @@ async function loadOverview(forceRefresh?: boolean): Promise<void> {
     setState({ overviewError: `总览加载失败：${(err as Error)?.message || String(err)}` })
   } finally {
     if (seq === overviewReqSeq) setState({ overviewLoading: false })
+  }
+}
+
+async function loadRequirementDetail(): Promise<void> {
+  const specKey = state.detailSpecKey
+  if (!specKey) return
+  const seq = ++detailReqSeq
+  setState({ detailLoading: true, detailError: null })
+  const timezone = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    } catch {
+      return 'UTC'
+    }
+  })()
+  try {
+    const payload = await rpc('requirement.detail', {
+      specKey,
+      ...getEntityParams(),
+      timezone
+    })
+    if (seq !== detailReqSeq || state.detailSpecKey !== specKey) return
+    setState({ detail: payload, detailError: null })
+  } catch (err) {
+    if (seq !== detailReqSeq || state.detailSpecKey !== specKey) return
+    setState({ detailError: `需求详情加载失败：${(err as Error)?.message || String(err)}` })
+  } finally {
+    if (seq === detailReqSeq) setState({ detailLoading: false })
+  }
+}
+
+async function openRequirementDetail(specKey: string | null | undefined): Promise<void> {
+  if (!specKey) return
+  const scroller = typeof document !== 'undefined' ? document.getElementById('wide-layout') : null
+  const scrollTop = scroller?.scrollTop ?? 0
+  setState({
+    mode: 'detail',
+    detailSpecKey: specKey,
+    detail: null,
+    detailError: null,
+    detailLoading: true,
+    overviewScrollY: scrollTop
+  })
+  await loadRequirementDetail()
+}
+
+function closeRequirementDetail(): void {
+  const scrollTop = state.overviewScrollY
+  detailReqSeq++
+  setState({
+    mode: 'overview',
+    detailSpecKey: null,
+    detail: null,
+    detailError: null,
+    detailLoading: false
+  })
+  if (typeof document !== 'undefined') {
+    requestAnimationFrame(() => {
+      try {
+        const scroller = document.getElementById('wide-layout')
+        if (scroller) scroller.scrollTop = scrollTop
+      } catch {
+        // ignore scroll restore failures
+      }
+    })
   }
 }
 
@@ -945,6 +1034,10 @@ async function openRunFromOverview(runId: string | null | undefined): Promise<vo
     timeline: null,
     overview: null,
     overviewError: null,
+    detailSpecKey: null,
+    detail: null,
+    detailError: null,
+    detailLoading: false,
     selectedKind: null,
     selectedSpecKey: null,
     selectedNodeId: null,
@@ -968,6 +1061,10 @@ async function openSpecGraph(specKey: string, nodeId?: string | null): Promise<v
     timelineRunId: null,
     timeline: null,
     overviewError: null,
+    detailSpecKey: null,
+    detail: null,
+    detailError: null,
+    detailLoading: false,
     filter: 'all',
     onlyAnom: false,
     search: '',
@@ -1029,6 +1126,48 @@ async function handleOverviewAttention(item: OverviewAttention): Promise<void> {
       botName: state.botName || undefined
     })
   }
+}
+
+/** 从总览异常直接发起专项分析：范围和问题在点击时固定，不读取搜索/筛选条件。 */
+function openOverviewAnomalyAnalysis(item: OverviewAttention): void {
+  const ov = state.overview
+  const entityKind = ov?.entityKind ?? state.entityKind
+  const botName = entityKind === 'bot' ? ov?.botName ?? state.botName : null
+  const projectKey = entityKind === 'project' ? ov?.projectKey ?? state.projectKey : null
+  const common = {
+    entityKind,
+    botName,
+    projectKey,
+    range: ov?.range,
+    timezone: ov?.timezone ?? null
+  }
+  const question = item.analyzeQuestion || `围绕异常「${item.summary}」说明发生了什么、可能原因和下一步检查；区分已验证事实、合理推断与数据不足。`
+  let target: AnalysisEntryTarget | null = null
+  if (item.specKey) {
+    const req = ov?.requirements.find((r) => r.specKey === item.specKey)
+    target = {
+      ...common,
+      kind: 'requirement',
+      specKey: item.specKey,
+      label: `需求 ${req?.shortLabel || item.specLabel || item.specKey} · 异常：${item.summary}`,
+      questionType: '自定义问题',
+      question
+    }
+  } else if (item.runId) {
+    target = {
+      ...common,
+      kind: 'run',
+      runId: item.runId,
+      label: `Run ${item.runId} · 异常：${item.summary}`,
+      questionType: '自定义问题',
+      question
+    }
+  }
+  if (target) {
+    dashboardActions.openAnalysis(target)
+    return
+  }
+  if (item.url) openExternalUrl(item.url)
 }
 
 async function selectSubTask(specKey: string, nodeId: string): Promise<void> {
@@ -1177,6 +1316,8 @@ function applySyncPatch(patch: SyncPatchEvent): void {
     void loadTimeline()
   } else if (state.mode === 'overview') {
     void loadOverview(false)
+  } else if (state.mode === 'detail' && state.detailSpecKey) {
+    void loadRequirementDetail()
   }
 }
 
@@ -1192,13 +1333,17 @@ async function boot(): Promise<void> {
     const theme: Theme = prefs.theme === 'light' ? 'light' : 'dark'
     if (prefs.theme) applyThemeClass(theme)
     const dashboard = previewData.dashboard || null
-    const previewMode: AppMode = previewData.sequenceOpen
-      ? 'sequence'
-      : previewData.timeline
-        ? 'timeline'
-        : previewData.overview && !previewData.steps
-          ? 'overview'
-          : 'spec'
+    const previewMode: AppMode = previewData.openDetail && previewData.detail
+      ? 'detail'
+      : previewData.sequenceOpen
+        ? 'sequence'
+        : previewData.timeline
+          ? 'timeline'
+          : previewData.overview && !previewData.steps
+            ? 'overview'
+            : previewData.detail
+              ? 'detail'
+              : 'spec'
     const patch: Partial<DashboardState> = {
       theme: prefs.theme === 'light' ? 'light' : prefs.theme === 'dark' ? 'dark' : 'dark',
       leftCollapsed: typeof prefs.leftCollapsed === 'boolean' ? prefs.leftCollapsed : false,
@@ -1209,7 +1354,9 @@ async function boot(): Promise<void> {
       mode: previewMode,
       overview: previewData.overview || null,
       overviewRange: previewData.overview?.range || '7d',
-      entityKind: dashboard?.entityKind || 'bot',
+      detail: previewData.detail || null,
+      detailSpecKey: previewData.detail?.specKey || null,
+      entityKind: dashboard?.entityKind || previewData.detail?.entityKind || 'bot',
       botName: dashboard?.botName || null,
       projectKey: dashboard?.projectKey || null,
       analysisOpen: previewData.analysisOpen === true,
@@ -1426,6 +1573,12 @@ export const dashboardActions = {
       patch.filter = 'all'
       patch.search = ''
     }
+    if (mode !== 'detail') {
+      patch.detailSpecKey = null
+      patch.detail = null
+      patch.detailError = null
+      patch.detailLoading = false
+    }
     setState(patch)
     void loadDashboard(false)
   },
@@ -1443,8 +1596,13 @@ export const dashboardActions = {
       stepHistoryRunId: null,
       stepsPayload: null,
       overview: null,
-      overviewError: null
+      overviewError: null,
+      detailSpecKey: null,
+      detail: null,
+      detailError: null,
+      detailLoading: false
     }
+    if (state.mode === 'detail') patch.mode = 'overview'
     if (state.mode === 'timeline') {
       patch.timelineRunId = null
       patch.timeline = null
@@ -1635,12 +1793,12 @@ export const dashboardActions = {
     setState({ settingsOpen: false })
   },
 
-  openAnalysis(target?: AnalysisEntryTarget | null) {
-    setState({ analysisOpen: true, analysisTarget: target || null })
+  openAnalysis(target?: AnalysisEntryTarget | null, focusId?: string | null) {
+    setState({ analysisOpen: true, analysisTarget: target || null, analysisFocusId: focusId || null })
   },
 
   closeAnalysis() {
-    setState({ analysisOpen: false })
+    setState({ analysisOpen: false, analysisFocusId: null })
   },
 
   async saveSettings(input: SettingsUpdateInput) {
@@ -1669,9 +1827,17 @@ export const dashboardActions = {
     setState({ overviewSearch: search })
   },
 
+  setOverviewRankMetric(metric: OverviewRankMetric) {
+    setState({ overviewRankMetric: metric })
+  },
+
   openSpecGraph,
   openRunFromOverview,
   handleOverviewAttention,
+  openOverviewAnomalyAnalysis,
+  openRequirementDetail,
+  closeRequirementDetail,
+  loadRequirementDetail,
 
   openOverviewHint(hint: OverviewHint) {
     if (hint.specKey) void openSpecGraph(hint.specKey, hint.nodeId || null)

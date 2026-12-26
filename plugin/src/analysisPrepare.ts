@@ -34,6 +34,19 @@ export function buildAnalysisSummaryText(input: {
   const { meta, summary, tasks, selection } = input
   const lines: string[] = []
   lines.push(`【分析范围】${sanitizeText(meta.scope.label, 160)}（${meta.scope.kind}）`)
+  const included = Array.isArray(meta.scope.included) ? meta.scope.included : []
+  if (meta.scope.kind === 'project' || included.length > 0) {
+    const reqs = included.filter((o) => o.kind === 'requirement')
+    const runs = included.filter((o) => o.kind === 'run')
+    const fmtList = (list: typeof included, empty: string): string => {
+      if (list.length === 0) return empty
+      const shown = list.slice(0, 8).map((o) => `${sanitizeText(o.label, 60)}（${sanitizeText(o.id, 80)}）`)
+      return `${shown.join('、')}${list.length > shown.length ? ` 等 ${list.length} 个` : ''}`
+    }
+    lines.push(
+      `【纳入对象】需求 ${reqs.length} 个：${fmtList(reqs, '无')}；Run ${runs.length} 个：${fmtList(runs, '无')}；任务 ${tasks.length} 个；派发 ${meta.scope.dispatchIds.length} 个`
+    )
+  }
   lines.push(
     `【固定版本】快照 ${meta.snapshotId} rev ${meta.versions.revision} · 规则 ${meta.versions.rulesVersion} · 数据版本 ${meta.versions.dataVersion.slice(0, 12)}`
   )

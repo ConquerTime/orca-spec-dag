@@ -71,7 +71,7 @@
 
 - **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览（#13）、历史回看（#23）与报告 Skill 可以直接复用，不应为它们扩大证据权限。
 - **受限追踪/证据**：`trace` / `evidence` 正文仍严格受限；`waterfall` / `sequence` 的脱敏投影可由创建面板绑定在同一本地面板实例内读取，但仍受固定快照、版本与范围校验。范围先由快照固定（需求/Run/任务/派发 + 时间窗），再在范围内按派发、轮次、时间半径或选区收窄。证据引用不携带访问凭证，只绑定定位与版本；每次读取都重新校验宿主信任、快照版本、范围、选区与来源版本。
-- **宿主信任端口与创建面板绑定**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口。默认（未注入 `WorkerRuntimeDeps.evidenceTrust`）由 Worker 使用内存中的创建面板绑定，仅对 `waterfall` / `sequence` 放行创建该快照的同一有效本地面板/编辑器实例；绑定不落索引、不写 `storage:own`。面板实例鉴别只证明「同一仍打开的本地面板实例」，不是会话、用户或手势证明，不能用于放行 `trace`、`evidence`、`snapshot.report`、CLI 或分析会话。显式注入 `evidenceTrust` 时该端口独占授权，其拒绝结果原样保留，不叠加默认绑定绕过。拒绝均 fail-closed：面板上下文缺失/不合法或跨面板为 `caller_not_attested`，无绑定（含面板关闭、重建、Worker 重启）为 `panel_not_bound`，索引范围/数据版本被改宽或筛选派发/窗口越界为 `scope_binding_mismatch`，旧版本为 `snapshot_version_mismatch`，面板请求 `trace`/`evidence` 为 `panel_operation_not_allowed`；`snapshot.report` 与独立 CLI 不接入创建面板绑定，保持安全数值与 `host_verification_unavailable` 缺口。任何可显示字段均由 Worker 脱敏，不含消息正文、命令参数、任意文本、密钥或绝对路径。
+- **宿主信任端口与创建面板绑定**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口。默认（未注入 `WorkerRuntimeDeps.evidenceTrust`）由 Worker 使用内存中的创建面板绑定，仅对 `waterfall` / `sequence` 放行创建该快照的同一有效本地面板/编辑器实例；绑定不落索引、不写 `storage:own`。在途 `snapshot.create` 等待上下文期间若遇到本面板关闭/同 ID 重开、`snapshot.initialize`/`snapshot.rebuild` 或 Worker `dispose`，会以 `snapshot_create_stale` 拒绝且不写入索引或绑定；其他面板的关闭不影响本面板在途请求，重新打开后的合法新请求仍可建立绑定。面板实例鉴别只证明「同一仍打开的本地面板实例」，不是会话、用户或手势证明，不能用于放行 `trace`、`evidence`、`snapshot.report`、CLI 或分析会话。显式注入 `evidenceTrust` 时该端口独占授权，其拒绝结果原样保留，不叠加默认绑定绕过。拒绝均 fail-closed：面板上下文缺失/不合法或跨面板为 `caller_not_attested`，无绑定（含面板关闭、重建、Worker 重启）为 `panel_not_bound`，索引范围/数据版本被改宽或筛选派发/窗口越界为 `scope_binding_mismatch`，旧版本为 `snapshot_version_mismatch`，面板请求 `trace`/`evidence` 为 `panel_operation_not_allowed`；`snapshot.report` 与独立 CLI 不接入创建面板绑定，保持安全数值与 `host_verification_unavailable` 缺口。任何可显示字段均由 Worker 脱敏，不含消息正文、命令参数、任意文本、密钥或绝对路径。
 - **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 执行瀑布图与 #20 通信时序图已由创建面板绑定在同一本地面板实例内开放脱敏投影，仍不开放 `trace` / `evidence` 正文，也不通过可读索引导出证据；真实宿主受控正例与面板实例 `id` 跨重载/多窗口语义仍以官方类型与后续实测为准。
 
 ### 可追溯中文复盘与分析 Skill（`$analyze-task`）
@@ -127,6 +127,15 @@ node plugin/bin/specdag-query.mjs selection --index-dir "<orcaAppData>/plugins-d
 node plugin/bin/specdag-query.mjs selection --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --window-start 1766620000 --window-end 1766623600 --granularity buckets --bucket 60
 node plugin/bin/specdag-query.mjs report    --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --window-start 1766620000 --window-end 1766623600 --question-type Token
 ```
+
+### 项目排行、异常直达与项目综合分析（`#16`）
+
+- **排行指标切换**：总览新增「项目排行」，可即时切换历时、Token、返工、等待、协调开销与重复调用六种指标，不触发模型请求。排行只统计当前项目关联需求及其当前/历史 Run，临时 Run 不纳入；每个指标明示统计范围、口径与「未知 N」计数。未知项（缺交付与执行边界、缺日志/未派发、缺协调者时段、无执行记录等）排在末尾且不按 0 计；Token 部分覆盖、协调者估算缺口和重复调用候选标为「部分 / 线索」。
+- **重复调用不直接判为浪费**：重复调用仅统计同一任务后续派发或带 `retry_of` / `follow_up` 的派发候选，条目与说明都标明「仅作调查线索，不直接判为浪费」。
+- **异常直达证据与专项分析**：总览异常行提供「直达证据」（跳转对应任务/Run 并定位节点）与「专项分析」（以该异常为脱敏问题预填并打开安全发起对话框）；异常自带脱敏后的 `analyzeQuestion` 与需求短标签。
+- **总览项目综合分析**：总览头部提供「AI 分析 / 专项分析 ▾」项目入口，固定范围为 `project`；`analysis.prepare` 与固定快照明确列出纳入的需求、Run、任务与派发（`scope.included` 与脱敏摘要 `【纳入对象】` 行），确认卡同时展示纳入对象列表。总览搜索和筛选只影响列表展示，不读取也不改变已确认的项目复盘范围。
+- **实测记录（不计模型生成时间，离线面板预览模拟项目）**：模拟项目含 2 个需求（`#100 Spec Alpha`、`#200 Beta`）、3 个 Run、2 条异常（P0 失败与 P1 待人工）。从页面导航到异常操作可点击约 **315 ms**；点击异常「专项分析」（第 1 次点击）→「确认并发起分析」（第 2 次点击）即可提交请求，从导航开始到回执「已接收发送请求」约 **740 ms**（从首次点击起约 **425 ms**），共 **2 次点击**。搜索输入无匹配词后需求列表显示 `0/2`，项目分析确认卡仍列出全部 2 个需求与 3 个 Run 及 `【纳入对象】` 摘要行。实测为预览模式自动化点击，不等于真实模型响应时间。
+- **未实测项**：受控真实 Orca 宿主中项目范围固定快照与分析对话的完整往返、真实模型生成报告与追问、原生 Chat 回看；本票以统计边界单测、模拟 Orca 宿主 Worker 公共请求响应（`overview.load` / `analysis.prepare` / `snapshot.query` / `analysis.chat.start`）与面板离线预览验证。
 
 ## 本地校验命令
 

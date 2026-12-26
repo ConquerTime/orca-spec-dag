@@ -11,6 +11,7 @@ import type {
   OverviewPayload,
   PendingFocus,
   PluginSettings,
+  RequirementDetailPayload,
   ProjectsListResponse,
   SnapshotCreateResponse,
   SnapshotQueryResponse,
@@ -43,6 +44,10 @@ export type PreviewData = {
   projects?: ProjectsListResponse | null
   dashboard?: DashboardPayload | null
   overview?: OverviewPayload | null
+  /** Offline-preview material for the standalone requirement detail page. */
+  detail?: RequirementDetailPayload | null
+  /** Offline-preview helper to open the standalone requirement detail page directly. */
+  openDetail?: boolean
   steps?: SpecStepsPayload | null
   taskDetails?: Record<string, TaskDetailPayload>
   settings?: Partial<PluginSettings>
@@ -126,6 +131,10 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
     if (!preview.overview) throw new Error('预览模式未提供总览数据')
     return preview.overview
   }
+  if (name === 'requirement.detail') {
+    if (!preview.detail) throw new Error('预览模式未提供需求详情数据')
+    return preview.detail
+  }
   if (name === 'timeline.load') {
     if (preview.timeline) return preview.timeline
     const inp = (input || {}) as { range?: TimelineRange; runId?: string | null }
@@ -184,16 +193,54 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
   if (name === 'analysis.chat.list') return { records: preview.analysisRecords || [] }
   if (name === 'analysis.prepare') {
     if (preview.analysisPrepare) {
-      const inp = (input || {}) as { questionType?: string; question?: string | null }
+      const inp = (input || {}) as {
+        scope?: SnapshotScopeRequest
+        questionType?: string
+        question?: string | null
+      }
       const allowed = ['综合复盘', '耗时', 'Token', '编排', '重复劳动', '自定义问题']
       const questionType =
         inp.questionType && allowed.includes(inp.questionType)
           ? inp.questionType
           : preview.analysisPrepare.questionType
+      const template = preview.analysisPrepare
+      const reqScope = inp.scope
+      let scope = template.scope
+      if (reqScope) {
+        const changed =
+          reqScope.kind !== template.scope.kind ||
+          (reqScope.specKey ?? null) !== (template.scope.specKey ?? null) ||
+          (reqScope.runId ?? null) !== (template.scope.runId ?? null)
+        if (changed) {
+          const label =
+            reqScope.kind === 'project'
+              ? template.scope.label
+              : reqScope.kind === 'requirement'
+                ? `需求 ${reqScope.specKey || ''}`
+                : reqScope.kind === 'run'
+                  ? `Run ${reqScope.runId || ''}`
+                  : `${reqScope.kind} ${reqScope.taskId || reqScope.dispatchId || ''}`.trim()
+          scope = {
+            ...template.scope,
+            kind: reqScope.kind,
+            entityKind: reqScope.entityKind ?? template.scope.entityKind,
+            botName: reqScope.botName ?? null,
+            projectKey: reqScope.projectKey ?? null,
+            specKey: reqScope.specKey ?? null,
+            runId: reqScope.runId ?? null,
+            taskId: reqScope.taskId ?? null,
+            dispatchId: reqScope.dispatchId ?? null,
+            label,
+            included: reqScope.kind === 'project' ? template.scope.included : undefined
+          }
+        }
+      }
       return {
-        ...preview.analysisPrepare,
+        ...template,
+        scope,
+        scopeLabel: scope.label,
         questionType,
-        question: inp.question || preview.analysisPrepare.question
+        question: inp.question || template.question
       }
     }
     throw new Error('预览模式未提供固定快照，无法准备分析摘要')

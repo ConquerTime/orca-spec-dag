@@ -62,6 +62,12 @@ function analysisCli(overrides?: CliOverrides): CliHarness {
       if (args[0] === 'agent' && args[1] === 'launch' && args.includes('--help')) {
         return { exitCode: 0, stdout: 'Usage: orca agent launch ... --model <id> [--surface chat|terminal] [--focus]\n', stderr: '' }
       }
+      if (args[0] === 'worktree' && args[1] === 'show') {
+        return jsonResult({ worktreeId: 'wt-safe' })
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        return jsonResult({ agents: [] })
+      }
       if (args[0] === 'agent' && args[1] === 'models') {
         return jsonResult({ models: [{ id: 'mock/analysis-model', name: 'Mock Analysis' }, { id: 'mock/other-model' }] })
       }
@@ -86,7 +92,8 @@ function analysisCli(overrides?: CliOverrides): CliHarness {
               kind: 'chat',
               agent: 'omp',
               worktreeId: 'wt-safe',
-              workspace: 'safe-wt'
+              workspace: 'safe-wt',
+              hostId: 'local'
             }
           ]
         })

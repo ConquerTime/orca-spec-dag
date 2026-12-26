@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert'
-import { readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -29,6 +29,23 @@ import {
 } from './evidenceHarness.ts'
 
 const VALID_PANEL_CALLER = { panel: 'spec-dag' } as const
+const FIXED_NOW_MS = Date.UTC(2026, 11, 25, 9, 50, 0)
+
+type TestClock = { setTime(epochMs: number): void; restore(): void }
+
+function pinTestClock(epochMs: number): TestClock {
+  const originalNow = Date.now
+  let current = epochMs
+  Date.now = () => current
+  return {
+    setTime(next) {
+      current = next
+    },
+    restore() {
+      Date.now = originalNow
+    }
+  }
+}
 
 type Handler = (input: unknown, context: unknown) => unknown
 
@@ -47,7 +64,68 @@ function panelContext(
   }
 }
 
-async function mountContextWorker(env: EvidenceFixture, options?: { evidenceTrust?: SnapshotEvidenceTrustPort | null }) {
+type Deferred = { promise: Promise<void>; resolve: () => void }
+
+// Promise.withResolvers is newer than the plugin's compiled TS lib target.
+function createDeferred(): Deferred {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+type AsyncBarrier = {
+  arm(): { hit: Promise<void>; release: () => void }
+  wrapSettings(settings: OrcaWorkerApi['settings']): OrcaWorkerApi['settings']
+}
+
+function createAsyncBarrier(): AsyncBarrier {
+  let pending: { markHit: () => void; waitRelease: Promise<void> } | null = null
+  return {
+    arm() {
+      const hit = createDeferred()
+      const release = createDeferred()
+      pending = { markHit: hit.resolve, waitRelease: release.promise }
+      return { hit: hit.promise, release: release.resolve }
+    },
+    wrapSettings(settings) {
+      const gatedGet = async (key?: string) => {
+        const gate = pending
+        if (gate) {
+          pending = null
+          gate.markHit()
+          await gate.waitRelease
+        }
+        return key === undefined ? settings.get() : settings.get(key)
+      }
+      return {
+        ...settings,
+        // SettingsApi overloads get() and get(key); the gated implementation handles both.
+        get: gatedGet as OrcaWorkerApi['settings']['get']
+      }
+    }
+  }
+}
+
+function readSnapshotCount(env: EvidenceFixture): number {
+  const dbPath = join(env.indexDir, 'specdag-index.sqlite')
+  if (!existsSync(dbPath)) return 0
+  const sqlite = getSqlite()
+  assert.ok(sqlite)
+  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true })
+  try {
+    const row = db.prepare('SELECT COUNT(*) AS c FROM snapshots').get()
+    return Number(row?.c ?? 0)
+  } finally {
+    db.close()
+  }
+}
+
+async function mountContextWorker(
+  env: EvidenceFixture,
+  options?: { evidenceTrust?: SnapshotEvidenceTrustPort | null; asyncBarrier?: AsyncBarrier }
+) {
   const runtimeHolder: { current: WorkerRuntimeController | null } = { current: null }
   const handlers = new Map<string, Handler>()
   const host = mockHost({
@@ -61,6 +139,7 @@ async function mountContextWorker(env: EvidenceFixture, options?: { evidenceTrus
     default(orca: OrcaWorkerApi) {
       const wrapped = {
         ...orca,
+        settings: options?.asyncBarrier ? options.asyncBarrier.wrapSettings(orca.settings) : orca.settings,
         panels: {
           ...orca.panels,
           handle(name: string, handler: Handler) {
@@ -471,6 +550,9 @@ test('creator panel binding fails closed on stale versions, tampered scope/dataV
   const env = evidenceFixture()
   if (!env) return
   let mounted = await mountContextWorker(env)
+  // Pin the test clock so asOf/dataVersion stay fixed and the rebuild-recreated snapshot
+  // keeps the same deterministic snapshotId even if a real second boundary passes.
+  const clock = pinTestClock(FIXED_NOW_MS)
   try {
     const ctxA = panelContext('panel-A')
     const ctxB = panelContext('panel-B')
@@ -609,6 +691,7 @@ test('creator panel binding fails closed on stale versions, tampered scope/dataV
     assert.equal(restartSeq.data.access, 'unverified')
     assert.ok(restartSeq.data.gaps.some((g) => g.code === 'panel_not_bound'))
   } finally {
+    clock.restore()
     await mounted.worker.deactivate()
     mounted.runtimeHolder.current?.dispose()
     rmSync(env.root, { recursive: true, force: true })
@@ -758,6 +841,220 @@ test('creator panel binding refuses widened index scope/dataVersion and explicit
     explicitDenied.runtimeHolder.current?.dispose()
     await captured.worker.deactivate()
     captured.runtimeHolder.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+function isStaleSnapshotCreate(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'snapshot_create_stale'
+}
+
+type CreatedSnapshot = { meta: { snapshotId: string; versions: { revision: number } } }
+
+test('panel close and same-id reopen invalidate in-flight snapshot.create without binding or persisting late results', async () => {
+  const env = evidenceFixture()
+  if (!env) return
+  const barrier = createAsyncBarrier()
+  const mounted = await mountContextWorker(env, { asyncBarrier: barrier })
+  try {
+    const ctx = panelContext('panel-same')
+    const existing = await mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    const existingWf: SnapshotQueryInput = {
+      snapshotId: existing.meta.snapshotId,
+      revision: existing.meta.versions.revision,
+      kind: 'waterfall',
+      dispatchId: 'ctx_claude'
+    }
+    const live = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>(
+      'snapshot.query',
+      existingWf,
+      ctx
+    )
+    assert.equal(live.data.access, 'verified')
+
+    // Close while a new create is still resolving its context.
+    const firstGate = barrier.arm()
+    const firstPending = mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    await firstGate.hit
+    await mounted.invoke('panel.bye', {}, ctx)
+    const whileClosed = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>(
+      'snapshot.query',
+      existingWf,
+      ctx
+    )
+    assert.equal(whileClosed.data.access, 'unverified')
+    assert.ok(whileClosed.data.gaps.some((g) => g.code === 'panel_not_bound'))
+    firstGate.release()
+    await assert.rejects(() => firstPending, isStaleSnapshotCreate)
+    assert.equal(readSnapshotCount(env), 1)
+
+    // Reopening the same panel id is a new instance; the old snapshot stays unbound and the
+    // late old request must not resurrect a binding for either instance.
+    await mounted.invoke('panel.hello', { surface: 'panel' }, ctx)
+    const reopenedOld = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>(
+      'snapshot.query',
+      existingWf,
+      ctx
+    )
+    assert.equal(reopenedOld.data.access, 'unverified')
+    assert.equal(reopenedOld.data.rows.length, 0)
+    assert.ok(reopenedOld.data.gaps.some((g) => g.code === 'panel_not_bound'))
+
+    const secondGate = barrier.arm()
+    const oldPending = mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    await secondGate.hit
+    await mounted.invoke('panel.bye', {}, ctx)
+    await mounted.invoke('panel.hello', { surface: 'panel' }, ctx)
+    secondGate.release()
+    await assert.rejects(() => oldPending, isStaleSnapshotCreate)
+    assert.equal(readSnapshotCount(env), 1)
+
+    // A fresh request from the reopened instance is valid and can read its own projections.
+    const fresh = await mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    assert.equal(readSnapshotCount(env), 2)
+    const freshWf = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>(
+      'snapshot.query',
+      {
+        snapshotId: fresh.meta.snapshotId,
+        revision: fresh.meta.versions.revision,
+        kind: 'waterfall',
+        dispatchId: 'ctx_claude'
+      },
+      ctx
+    )
+    assert.equal(freshWf.data.access, 'verified')
+    assert.ok(freshWf.data.rows.length > 0)
+    const freshSeq = await mounted.invoke<SnapshotQueryResponse<SnapshotSequenceData>>(
+      'snapshot.query',
+      { snapshotId: fresh.meta.snapshotId, revision: fresh.meta.versions.revision, kind: 'sequence' },
+      ctx
+    )
+    assert.equal(freshSeq.data.access, 'verified')
+    assert.ok(freshSeq.data.events.length > 0)
+  } finally {
+    await mounted.worker.deactivate()
+    mounted.runtimeHolder.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+test('snapshot rebuild/initialize and worker dispose invalidate in-flight create without recreating cleared data', async () => {
+  const env = evidenceFixture()
+  if (!env) return
+  const barrier = createAsyncBarrier()
+  let mounted = await mountContextWorker(env, { asyncBarrier: barrier })
+  const clock = pinTestClock(FIXED_NOW_MS)
+  try {
+    const ctx = panelContext('panel-rebuild')
+    const rebuildGate = barrier.arm()
+    const rebuildPending = mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    await rebuildGate.hit
+    // Advance across a real second boundary while the old request is still in flight.
+    clock.setTime(FIXED_NOW_MS + 5000)
+    await mounted.invoke('snapshot.rebuild', {}, ctx)
+    rebuildGate.release()
+    await assert.rejects(() => rebuildPending, isStaleSnapshotCreate)
+    assert.equal(readSnapshotCount(env), 0)
+
+    const afterRebuild = await mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    const rebuildFresh = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>(
+      'snapshot.query',
+      {
+        snapshotId: afterRebuild.meta.snapshotId,
+        revision: afterRebuild.meta.versions.revision,
+        kind: 'waterfall',
+        dispatchId: 'ctx_claude'
+      },
+      ctx
+    )
+    assert.equal(rebuildFresh.data.access, 'verified')
+    assert.ok(rebuildFresh.data.rows.length > 0)
+
+    const initGate = barrier.arm()
+    const initPending = mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    await initGate.hit
+    await mounted.invoke('snapshot.initialize', {}, ctx)
+    initGate.release()
+    await assert.rejects(() => initPending, isStaleSnapshotCreate)
+    assert.equal(readSnapshotCount(env), 0)
+    await assert.rejects(
+      () =>
+        mounted.invoke('snapshot.query', {
+          snapshotId: afterRebuild.meta.snapshotId,
+          revision: afterRebuild.meta.versions.revision,
+          kind: 'waterfall',
+          dispatchId: 'ctx_claude'
+        }, ctx) as Promise<unknown>,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'snapshot_not_found'
+    )
+
+    const afterInit = await mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    const initFresh = await mounted.invoke<SnapshotQueryResponse<SnapshotSequenceData>>(
+      'snapshot.query',
+      { snapshotId: afterInit.meta.snapshotId, revision: afterInit.meta.versions.revision, kind: 'sequence' },
+      ctx
+    )
+    assert.equal(initFresh.data.access, 'verified')
+    assert.ok(initFresh.data.events.length > 0)
+    assert.equal(readSnapshotCount(env), 1)
+
+    const disposeGate = barrier.arm()
+    const disposePending = mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
+    await disposeGate.hit
+    await mounted.worker.deactivate()
+    disposeGate.release()
+    await assert.rejects(() => disposePending, isStaleSnapshotCreate)
+    assert.equal(readSnapshotCount(env), 1)
+  } finally {
+    clock.restore()
+    await mounted.worker.deactivate()
+    mounted.runtimeHolder.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+test('closing an unrelated panel leaves another panel in-flight create and binding intact', async () => {
+  const env = evidenceFixture()
+  if (!env) return
+  const barrier = createAsyncBarrier()
+  const mounted = await mountContextWorker(env, { asyncBarrier: barrier })
+  try {
+    const ctxA = panelContext('panel-A')
+    const ctxB = panelContext('panel-B')
+    const existingA = await mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctxA)
+    const existingQuery: SnapshotQueryInput = {
+      snapshotId: existingA.meta.snapshotId,
+      revision: existingA.meta.versions.revision,
+      kind: 'waterfall',
+      dispatchId: 'ctx_claude'
+    }
+    const liveA = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>('snapshot.query', existingQuery, ctxA)
+    assert.equal(liveA.data.access, 'verified')
+
+    const gate = barrier.arm()
+    const pendingA = mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctxA)
+    await gate.hit
+    await mounted.invoke('panel.bye', {}, ctxB)
+    gate.release()
+    const createdA = await pendingA
+    const stillA = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>('snapshot.query', existingQuery, ctxA)
+    assert.equal(stillA.data.access, 'verified')
+    const newA = await mounted.invoke<SnapshotQueryResponse<SnapshotWaterfallData>>(
+      'snapshot.query',
+      {
+        snapshotId: createdA.meta.snapshotId,
+        revision: createdA.meta.versions.revision,
+        kind: 'waterfall',
+        dispatchId: 'ctx_claude'
+      },
+      ctxA
+    )
+    assert.equal(newA.data.access, 'verified')
+    assert.ok(newA.data.rows.length > 0)
+    assert.equal(readSnapshotCount(env), 2)
+  } finally {
+    await mounted.worker.deactivate()
+    mounted.runtimeHolder.current?.dispose()
     rmSync(env.root, { recursive: true, force: true })
   }
 })

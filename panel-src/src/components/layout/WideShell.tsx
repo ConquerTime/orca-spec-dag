@@ -8,6 +8,7 @@ import RightManagerRail from '../rails/RightManagerRail'
 import CenterDagView from '../dag/CenterDagView'
 import TimelineView from '../timeline/TimelineView'
 import OverviewView from '../overview/OverviewView'
+import RequirementDetailView from '../detail/RequirementDetailView'
 import SequenceView from '../sequence/SequenceView'
 
 export default function WideShell() {
@@ -39,6 +40,18 @@ export default function WideShell() {
         <Topbar />
         <main id="wide-layout" className="wide-layout overview-layout" aria-label="项目总览">
           <OverviewView />
+        </main>
+        <SettingsPopover />
+      </div>
+    )
+  }
+
+  if (state.mode === 'detail') {
+    return (
+      <div id="wide-shell">
+        <Topbar />
+        <main id="wide-layout" className="wide-layout overview-layout detail-layout" aria-label="需求详情">
+          <RequirementDetailView />
         </main>
         <SettingsPopover />
       </div>

@@ -57,6 +57,7 @@ export default function Topbar() {
     .join('\n')
 
   const canOpenTab = !state.isEditorSurface && Boolean(getOrca())
+  const overviewLike = state.mode === 'overview' || state.mode === 'detail' || state.mode === 'sequence'
 
   return (
     <header className="topbar" role="banner">
@@ -114,7 +115,7 @@ export default function Topbar() {
         <div className="seg-switch" role="tablist" aria-label="视角切换">
           <button
             id="mode-overview"
-            className={`seg-btn${state.mode === 'overview' ? ' active' : ''}`}
+            className={`seg-btn${state.mode === 'overview' || state.mode === 'detail' ? ' active' : ''}`}
             type="button"
             role="tab"
             title="项目总览：进度、趋势、待人工与消耗异常"
@@ -163,7 +164,7 @@ export default function Topbar() {
         </div>
         <select
           id="run-select"
-          className={`picker-select run-picker${state.mode === 'spec' || state.mode === 'overview' ? ' hidden' : ''}`}
+          className={`picker-select run-picker${state.mode === 'spec' || state.mode === 'overview' || state.mode === 'detail' ? ' hidden' : ''}`}
           aria-label="选择底层 Run"
           value={runValue}
           onChange={(e) => dashboardActions.setRunSelect(e.target.value)}
@@ -179,7 +180,7 @@ export default function Topbar() {
         </select>
       </div>
 
-      {state.mode !== 'overview' && state.mode !== 'sequence' ? (
+      {!overviewLike ? (
         <div id="filter-bar" className="filters" aria-label="五态筛选">
           {filters.map((f) => (
             <button
@@ -198,7 +199,7 @@ export default function Topbar() {
       ) : null}
 
       <div className="tb-group tb-right">
-        {state.mode !== 'overview' && state.mode !== 'sequence' ? (
+        {!overviewLike ? (
           <div className="search-wrap">
             <span id="search-ico" className="search-ico">
               <Icon name="search" size={12} />
@@ -277,7 +278,7 @@ export default function Topbar() {
         >
           <Icon name="settings" size={13} />
         </button>
-        {state.mode !== 'overview' && state.mode !== 'sequence' ? (
+        {!overviewLike ? (
           <>
             <button
               id="btn-toggle-left"

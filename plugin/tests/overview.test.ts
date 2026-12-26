@@ -2,7 +2,9 @@ import { strict as assert } from 'node:assert'
 import { test } from 'orca/testing'
 import { DEFAULT_SETTINGS } from '../src/protocol.ts'
 import { buildOverview } from '../src/overview.ts'
-import { sampleFixture, at } from './snapshotFixture.ts'
+import { sampleFixture, at, iso, makeTask, makeDisp, event } from './snapshotFixture.ts'
+import { sumTokenEvents } from '../src/tokenTailer.ts'
+import { qualityFixture } from './requirementDetailFixture.ts'
 
 test('overview summarizes project delivery, duration, tokens and rework for a window', () => {
   const fx = sampleFixture()
@@ -136,6 +138,9 @@ test('overview distinguishes no logs, partial coverage, offline cache and empty 
   assert.equal(noLogs.summary.coverage.tokenCoveragePct, 0)
   assert.equal(noLogs.summary.workerTokens, 0)
   assert.equal(noLogs.requirements[0].coverageState, 'no_logs')
+  assert.equal(noLogs.rankings.tokens.unknownCount, 1)
+  assert.equal(noLogs.rankings.tokens.items[0].unknown, true)
+  assert.equal(noLogs.rankings.tokens.items[0].value, null)
   assert.ok(noLogs.hints.some((h) => h.kind === 'coverage' && h.severity === 'warning'))
 
   const partialMap = new Map(fx.tokenResult.byDispatch)
@@ -264,8 +269,272 @@ test('overview prioritizes pending human items and verifiable anomalies from loc
     alerts.map((a) => a.id)
   )
 
+  assert.equal(ov.attention[0].specLabel, '#100 Spec Alpha')
+  assert.ok(ov.attention[0].analyzeQuestion.includes('D 权限修复'))
   assert.ok(ov.hints.some((h) => h.kind === 'pending_human' && h.specKey === 'acme/alpha#100'))
   assert.ok(ov.hints.some((h) => h.kind === 'anomaly' && h.severity !== 'info'))
   assert.ok(ov.hints.some((h) => h.kind === 'rework' && h.text.includes('返工')))
   assert.ok(ov.hints.some((h) => h.kind === 'token_top' && h.specKey === 'acme/alpha#100'))
+})
+
+test('overview exposes the same first-pass quality definition as requirement detail', () => {
+  const fx = qualityFixture()
+  const ov = buildOverview({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    timezone: 'UTC',
+    entityKind: 'bot',
+    nowSec: fx.nowSec
+  })
+  assert.equal(ov.requirements.length, 1)
+  const q = ov.requirements[0].quality
+  assert.equal(q.denominator, 3)
+  assert.equal(q.numerator, 1)
+  assert.equal(q.firstPassPct, 33.3)
+  assert.equal(q.unacceptedCount, 1)
+  assert.equal(q.missingAcceptanceCount, 1)
+  assert.equal(ov.summary.quality.denominator, 3)
+  assert.equal(ov.summary.quality.numerator, 1)
+  assert.equal(ov.summary.quality.firstPassPct, 33.3)
+
+  const base = sampleFixture()
+  const sample = buildOverview({
+    dashboard: base.dashboard,
+    bundle: base.bundle,
+    tokenResult: base.tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    timezone: 'UTC',
+    entityKind: 'bot',
+    nowSec: base.nowSec
+  })
+  assert.equal(sample.requirements[0].quality.denominator, 0)
+  assert.equal(sample.requirements[0].quality.firstPassPct, null)
+  assert.equal(sample.requirements[0].quality.missingAcceptanceCount, 1)
+  assert.equal(sample.summary.quality.denominator, 0)
+})
+
+function rankingFixture() {
+  const fx = sampleFixture()
+  const baseSpec = fx.dashboard.specs[0]
+  const baseNode = baseSpec.nodes[0]
+
+  const runR3 = {
+    id: 'run_r3',
+    objective: 'Beta R3 review',
+    coordinatorSessionId: 'sess-coord-beta',
+    createdAt: iso(at(10, 0)),
+    updatedAt: iso(at(10, 40))
+  }
+  const taskE = makeTask({
+    id: 'task_e',
+    runId: 'run_r3',
+    title: 'E 修复',
+    status: 'completed',
+    createdAt: iso(at(10, 15)),
+    completedAt: iso(at(10, 35))
+  })
+  const ctxE1 = makeDisp({
+    dispatchId: 'ctx_e1',
+    taskId: 'task_e',
+    runId: 'run_r3',
+    startTs: at(10, 20),
+    endTs: at(10, 25)
+  })
+  const ctxE2 = makeDisp({
+    dispatchId: 'ctx_e2',
+    taskId: 'task_e',
+    runId: 'run_r3',
+    startTs: at(10, 32),
+    endTs: at(10, 35),
+    retryOfDispatchId: 'ctx_e1'
+  })
+  fx.bundle.runs.set('run_r3', runR3)
+  fx.bundle.tasksByRun.set('run_r3', [taskE])
+  fx.bundle.dispatchesByRun.set('run_r3', [ctxE1, ctxE2])
+  fx.bundle.dispatchesByTask.set('task_e', [ctxE1, ctxE2])
+  fx.bundle.allDispatches.push(ctxE1, ctxE2)
+
+  const e1Events = [event('ev-ctx_e1', at(10, 21), 5000)]
+  const e2Events = [event('ev-ctx_e2', at(10, 33), 1000)]
+  fx.tokenResult.byDispatch.set('ctx_e1', {
+    dispatchId: 'ctx_e1',
+    sessionId: 'sid-ctx_e1',
+    provider: 'claude',
+    model: 'claude-m',
+    provenance: 'exact_exclusive',
+    usage: sumTokenEvents(e1Events),
+    events: e1Events,
+    detail: 'events',
+    durationSec: 0
+  })
+  fx.tokenResult.byDispatch.set('ctx_e2', {
+    dispatchId: 'ctx_e2',
+    sessionId: 'sid-ctx_e2',
+    provider: 'claude',
+    model: 'claude-m',
+    provenance: 'exact_exclusive',
+    usage: sumTokenEvents(e2Events),
+    events: e2Events,
+    detail: 'events',
+    durationSec: 0
+  })
+  const coordBetaEvents = [event('coord-beta-1', at(10, 25), 2000)]
+  fx.tokenResult.byCoordinatorSessionRun.set('run_r3:sess-coord-beta', {
+    sessionId: 'sess-coord-beta',
+    provider: 'claude',
+    model: 'claude-m',
+    provenance: 'interval_approx',
+    bucket: sumTokenEvents(coordBetaEvents),
+    runId: 'run_r3',
+    startTs: at(10, 0),
+    endTs: at(10, 40),
+    extendedToAsOf: false,
+    events: coordBetaEvents
+  })
+  fx.tokenResult.coordinatorWindows!.push({
+    runId: 'run_r3',
+    sessionId: 'sess-coord-beta',
+    startTs: at(10, 0),
+    endTs: at(10, 40),
+    extendedToAsOf: false,
+    gapReason: null
+  })
+
+  const spec2 = {
+    ...baseSpec,
+    specKey: 'acme/alpha#200',
+    title: 'Spec Beta',
+    shortLabel: '#200 Beta',
+    parentIssueNumber: 200,
+    parentIssueUrl: 'https://github.com/acme/alpha/issues/200',
+    itemNumber: 11,
+    itemStatus: 'completed',
+    currentRunId: 'run_r3',
+    historicalRunIds: [],
+    counts: { ...baseSpec.counts, total: 1, completed: 1, inProgress: 0, ready: 0, failed: 0, blocked: 0, pending: 0, progressPct: 100 },
+    nodes: [
+      {
+        ...baseNode,
+        id: 'task_e',
+        specKey: 'acme/alpha#200',
+        title: 'E 修复',
+        status: 'completed' as const,
+        deps: [],
+        timeEvidence: undefined
+      }
+    ],
+    intraEdges: [],
+    timeEvidence: {
+      proposedAt: iso(at(8, 0)),
+      processingStartedAt: iso(at(8, 5)),
+      acceptedAt: iso(at(10, 40))
+    }
+  }
+  const spec3 = {
+    ...baseSpec,
+    specKey: 'acme/alpha#300',
+    title: 'Spec Gamma',
+    shortLabel: '#300 Gamma',
+    parentIssueNumber: 300,
+    parentIssueUrl: 'https://github.com/acme/alpha/issues/300',
+    itemNumber: 12,
+    itemStatus: 'pending',
+    currentRunId: null,
+    historicalRunIds: [],
+    counts: { ...baseSpec.counts, total: 0, completed: 0, inProgress: 0, ready: 0, failed: 0, blocked: 0, pending: 0, progressPct: 0 },
+    nodes: [],
+    intraEdges: [],
+    timeEvidence: {
+      proposedAt: iso(at(10, 50)),
+      processingStartedAt: null,
+      acceptedAt: null
+    }
+  }
+  fx.dashboard.specs.push(spec2 as never, spec3 as never)
+  return fx
+}
+
+test('overview rankings switch between duration, tokens, rework, wait, coordinator and repeated calls with scope and unknown items', () => {
+  const fx = rankingFixture()
+  const ov = buildOverview({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    timezone: 'UTC',
+    entityKind: 'bot',
+    nowSec: fx.nowSec
+  })
+
+  assert.deepEqual(Object.keys(ov.rankings), ['duration', 'tokens', 'rework', 'wait', 'coordinator', 'repeated'])
+
+  const duration = ov.rankings.duration
+  assert.equal(duration.unit, 'sec')
+  assert.equal(duration.items[0].specKey, 'acme/alpha#200')
+  assert.equal(duration.items[0].rank, 1)
+  assert.equal(duration.items[0].value, 160 * 60)
+  assert.equal(duration.items[0].basis, '交付历时')
+  assert.equal(duration.items[1].specKey, 'acme/alpha#100')
+  assert.equal(duration.items[1].value, 90 * 60)
+  assert.equal(duration.items[1].basis, '交付历时')
+  assert.equal(duration.items[2].specKey, 'acme/alpha#300')
+  assert.equal(duration.items[2].rank, null)
+  assert.equal(duration.items[2].unknown, true)
+  assert.equal(duration.unknownCount, 1)
+  assert.ok(duration.scopeLabel.includes('3 个需求'))
+  assert.ok(duration.scopeLabel.includes('当前与历史 Run'))
+  assert.ok(duration.note.includes('交付历时'))
+
+  const tokens = ov.rankings.tokens
+  assert.equal(tokens.items[0].specKey, 'acme/alpha#100')
+  assert.equal(tokens.items[0].value, 170000)
+  assert.equal(tokens.items[1].specKey, 'acme/alpha#200')
+  assert.equal(tokens.items[1].value, 6000)
+  assert.equal(tokens.items[2].unknown, true)
+  assert.equal(tokens.unknownCount, 1)
+  assert.ok(tokens.note.includes('Worker Token'))
+
+  const rework = ov.rankings.rework
+  assert.equal(rework.items[0].specKey, 'acme/alpha#100')
+  assert.equal(rework.items[0].value, 10 * 60)
+  assert.equal(rework.items[1].specKey, 'acme/alpha#200')
+  assert.equal(rework.items[1].value, 8 * 60)
+  assert.equal(rework.items[2].unknown, true)
+  assert.ok(rework.note.includes('确认返工'))
+
+  const wait = ov.rankings.wait
+  assert.equal(wait.items[0].specKey, 'acme/alpha#200')
+  assert.equal(wait.items[0].value, 7 * 60)
+  assert.equal(wait.items[1].specKey, 'acme/alpha#100')
+  assert.equal(wait.items[1].value, 0)
+  assert.equal(wait.unknownCount, 1)
+  assert.ok(wait.note.includes('派发间空窗'))
+
+  const coordinator = ov.rankings.coordinator
+  assert.equal(coordinator.items[0].specKey, 'acme/alpha#100')
+  assert.equal(coordinator.items[0].value, 30000)
+  assert.equal(coordinator.items[1].specKey, 'acme/alpha#200')
+  assert.equal(coordinator.items[1].value, 2000)
+  assert.equal(coordinator.unknownCount, 1)
+  assert.ok(coordinator.note.includes('估算'))
+
+  const repeated = ov.rankings.repeated
+  assert.equal(repeated.unit, 'count')
+  assert.equal(repeated.items[0].specKey, 'acme/alpha#200')
+  assert.equal(repeated.items[0].value, 1)
+  assert.equal(repeated.items[0].partial, true)
+  assert.equal(repeated.items[1].specKey, 'acme/alpha#100')
+  assert.equal(repeated.items[1].value, 0)
+  assert.equal(repeated.unknownCount, 1)
+  assert.ok(repeated.note.includes('重复调用'))
+  assert.ok(repeated.note.includes('不直接判为浪费'))
+  assert.ok((repeated.items[0].note || '').includes('线索'))
 })
