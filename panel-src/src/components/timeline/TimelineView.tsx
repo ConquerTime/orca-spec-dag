@@ -40,6 +40,7 @@ import {
   type Span
 } from '../../lib/timelineMath'
 import { Icon, statusIcon } from '../icons/Icon'
+import WaterfallExpansion from './WaterfallExpansion'
 
 const RANGES: Array<[TimelineRange, string]> = [
   ['1h', '1小时'],
@@ -203,6 +204,8 @@ export default function TimelineView() {
   const dragRef = useRef({ active: false, startX: 0, startY: 0, startLeft: 0, startTop: 0 })
   const draggedRef = useRef(false)
   const dragResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const appliedFocusRef = useRef<number>(0)
+  const focus = state.timelineFocus
 
   useLayoutEffect(() => {
     const root = rootRef.current
@@ -256,6 +259,56 @@ export default function TimelineView() {
     vp.addEventListener('wheel', onWheel, { passive: false })
     return () => vp.removeEventListener('wheel', onWheel)
   }, [validPay, trackW, baseW, zoom])
+
+  useEffect(() => {
+    if (!focus || !validPay) return
+    if (appliedFocusRef.current === focus.nonce) return
+    const focusStart = focus.start ?? focus.end
+    const focusEnd = focus.end ?? focus.start
+    if (focusStart === null || focusEnd === null) {
+      appliedFocusRef.current = focus.nonce
+      return
+    }
+    appliedFocusRef.current = focus.nonce
+    const payStart = validPay.startSec as number
+    const payEnd = validPay.endSec as number
+    const span = payEnd - payStart
+    const fStart = Math.min(focusStart, focusEnd)
+    const fEnd = Math.max(focusStart, focusEnd) === fStart ? focusStart + 1 : Math.max(focusStart, focusEnd)
+    const center = (fStart + fEnd) / 2
+    const targetSpan = Math.max(60, (fEnd - fStart) * 2.5)
+    const nextZoom = Math.min(16, Math.max(0.5, span / targetSpan))
+    dashboardActions.setTimelineZoom(nextZoom)
+    if (focus.dispatchIds.length > 0) {
+      let found = false
+      for (const lane of validPay.lanes) {
+        for (const n of lane.nodes) {
+          const tasks = timelineTasksForNode(n, validPay)
+          for (const t of tasks) {
+            if ((t.dispatches || []).some((d) => focus.dispatchIds.includes(d.id))) {
+              const nkey = `${lane.specKey}::${n.id}`
+              if (!state.timelineExpandedNodes[nkey]) dashboardActions.toggleTimelineNode(nkey)
+              const tkey = `${nkey}::${t.runId}::${t.taskId}`
+              if (!state.timelineExpandedTasks[tkey]) dashboardActions.toggleTimelineTask(tkey)
+              dashboardActions.selectTimelineNode(lane.specKey, n.id)
+              found = true
+              break
+            }
+          }
+          if (found) break
+        }
+        if (found) break
+      }
+    }
+    requestAnimationFrame(() => {
+      const vp = vpRef.current
+      if (!vp) return
+      const newTrackW = Math.round(baseW * nextZoom)
+      const cx = TL_LABEL_W + ((center - payStart) / span) * newTrackW
+      vp.scrollLeft = Math.max(0, cx - vp.clientWidth / 2)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focus?.nonce, validPay, paneW])
 
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || (e.target as Element).closest?.('button')) return
@@ -484,10 +537,48 @@ export default function TimelineView() {
   )
 
   const dailyBars = buildDailyBars(validPay.completions, startSec, endSec, trackW)
+  let focusBand: { left: number; width: number; label: string } | null = null
+  if (focus && (focus.start !== null || focus.end !== null)) {
+    const rawStart = focus.start ?? focus.end
+    const rawEnd = focus.end ?? focus.start
+    if (rawStart !== null && rawEnd !== null) {
+      const fs = Math.min(rawStart, rawEnd)
+      const fe = Math.max(rawStart, rawEnd)
+      const clippedS = Math.max(fs, startSec)
+      const clippedE = Math.min(fe, endSec)
+      if (clippedE >= clippedS) {
+        const left = x(clippedS)
+        const right = x(clippedE)
+        focusBand = {
+          left,
+          width: Math.max(6, right - left),
+          label: `${fmtAbsTs(fs)} → ${fmtAbsTs(fe)}`
+        }
+      }
+    }
+  }
 
   return (
     <div id="timeline-pane" className="timeline-pane" ref={rootRef}>
       {toolbar}
+      {focus ? (
+        <div className="tl-focus-chip" data-tl-focus-chip="1">
+          <Icon name="target" size={11} />
+          <span>
+            已定位通信时段：{focusBand ? focusBand.label : `${fmtAbsTs(focus.start)} → ${fmtAbsTs(focus.end)}`}
+            {focus.dispatchIds.length > 0 ? ` · 派发 ${focus.dispatchIds.join('、')}` : ''}
+          </span>
+          <button
+            className="tl-focus-clear"
+            data-tl-focus-clear="1"
+            type="button"
+            title="清除时段定位"
+            onClick={() => dashboardActions.clearTimelineFocus()}
+          >
+            清除
+          </button>
+        </div>
+      ) : null}
       {summary}
       {renderedLanes.length === 0 ? (
         <div className="empty-state" style={{ padding: 28 }}>
@@ -780,43 +871,70 @@ export default function TimelineView() {
                                       d.start !== null && d.end !== null
                                         ? Math.max(0, d.end - d.start)
                                         : null
+                                    const dExpanded = Boolean(state.timelineExpandedDispatches[d.id])
+                                    const wfEntry = state.timelineWaterfall[d.id]
                                     return (
-                                      <div
-                                        key={`disp-${tkey}-${d.id}-${di}`}
-                                        className="tl-row tl-disp-row"
-                                        data-tl-node={n.id}
-                                        data-tl-spec={lane.specKey}
-                                        title={dispatchTip(t, d)}
-                                        onClick={(e) => {
-                                          if (draggedRef.current || (e.target as Element).closest?.('button'))
-                                            return
-                                          dashboardActions.selectTimelineNode(lane.specKey, n.id)
-                                        }}
-                                      >
-                                        <div className="tl-label tl-label-disp">
-                                          <span className="tl-disp-model">{d.model || '—'}</span>
-                                          <span className="tl-row-name">
-                                            {d.workload ? `${workloadTip(d.workload)} · ` : ''}
-                                            {d.status}
-                                            {d.ongoing ? ' · 进行中' : ''}
-                                          </span>
-                                          <span className="tl-row-metrics">
-                                            {fmtDurLong(dur)}
-                                            {d.tokens && d.tokens.coverage.dispatchTotal > 0
-                                              ? ` · ${d.tokens.status === 'unknown' ? 'Token未知' : fmtTok(d.tokens.bucket.total)}`
-                                              : ''}
-                                            {d.turns ? ` · ${d.turns}r` : ''}
-                                          </span>
-                                        </div>
-                                        <div className="tl-track" style={{ width: trackW }}>
-                                          {sp ? (
-                                            <DispatchSegment t={t} d={d} sp={sp} x={x} />
-                                          ) : (
-                                            <span className="tl-noexec">
-                                              {d.invalid ? '时间戳缺失/不完整' : '窗口外'}
+                                      <div key={`disp-${tkey}-${d.id}-${di}`} className="tl-disp-wrap">
+                                        <div
+                                          className="tl-row tl-disp-row"
+                                          data-tl-node={n.id}
+                                          data-tl-spec={lane.specKey}
+                                          title={dispatchTip(t, d)}
+                                          onClick={(e) => {
+                                            if (draggedRef.current || (e.target as Element).closest?.('button'))
+                                              return
+                                            dashboardActions.selectTimelineNode(lane.specKey, n.id)
+                                          }}
+                                        >
+                                          <div className="tl-label tl-label-disp">
+                                            <button
+                                              className="tl-caret"
+                                              data-tl-toggle-dispatch={d.id}
+                                              type="button"
+                                              title={dExpanded ? '收起执行瀑布' : '展开执行瀑布'}
+                                              onClick={(e) => {
+                                                e.stopPropagation()
+                                                dashboardActions.toggleTimelineDispatch(d.id, t.runId)
+                                              }}
+                                            >
+                                              <Icon
+                                                name={dExpanded ? 'chevron-down' : 'chevron-right'}
+                                                size={10}
+                                              />
+                                            </button>
+                                            <span className="tl-disp-model">{d.model || '—'}</span>
+                                            <span className="tl-row-name">
+                                              {d.workload ? `${workloadTip(d.workload)} · ` : ''}
+                                              {d.status}
+                                              {d.ongoing ? ' · 进行中' : ''}
                                             </span>
-                                          )}
+                                            <span className="tl-row-metrics">
+                                              {fmtDurLong(dur)}
+                                              {d.tokens && d.tokens.coverage.dispatchTotal > 0
+                                                ? ` · ${d.tokens.status === 'unknown' ? 'Token未知' : fmtTok(d.tokens.bucket.total)}`
+                                                : ''}
+                                              {d.turns ? ` · ${d.turns}r` : ''}
+                                            </span>
+                                          </div>
+                                          <div className="tl-track" style={{ width: trackW }}>
+                                            {sp ? (
+                                              <DispatchSegment t={t} d={d} sp={sp} x={x} />
+                                            ) : (
+                                              <span className="tl-noexec">
+                                                {d.invalid ? '时间戳缺失/不完整' : '窗口外'}
+                                              </span>
+                                            )}
+                                          </div>
                                         </div>
+                                        {dExpanded ? (
+                                          <WaterfallExpansion
+                                            dispatchId={d.id}
+                                            dispatch={d}
+                                            entry={wfEntry}
+                                            x={x}
+                                            trackW={trackW}
+                                          />
+                                        ) : null}
                                       </div>
                                     )
                                   })}
@@ -858,6 +976,17 @@ export default function TimelineView() {
               <div
                 className="tl-now-line-full"
                 style={{ left: `${(TL_LABEL_W + nowX).toFixed(1)}px` }}
+              />
+            ) : null}
+            {focusBand ? (
+              <div
+                className="tl-focus-band"
+                data-tl-focus-band="1"
+                title={`通信时序定位时段：${focusBand.label}`}
+                style={{
+                  left: `${(TL_LABEL_W + focusBand.left).toFixed(1)}px`,
+                  width: `${focusBand.width.toFixed(1)}px`
+                }}
               />
             ) : null}
           </div>

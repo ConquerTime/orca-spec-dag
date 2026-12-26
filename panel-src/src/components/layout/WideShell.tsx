@@ -8,6 +8,7 @@ import RightManagerRail from '../rails/RightManagerRail'
 import CenterDagView from '../dag/CenterDagView'
 import TimelineView from '../timeline/TimelineView'
 import OverviewView from '../overview/OverviewView'
+import SequenceView from '../sequence/SequenceView'
 
 export default function WideShell() {
   const state = useDashboardStore()
@@ -38,6 +39,18 @@ export default function WideShell() {
         <Topbar />
         <main id="wide-layout" className="wide-layout overview-layout" aria-label="项目总览">
           <OverviewView />
+        </main>
+        <SettingsPopover />
+      </div>
+    )
+  }
+
+  if (state.mode === 'sequence') {
+    return (
+      <div id="wide-shell">
+        <Topbar />
+        <main id="wide-layout" className="wide-layout sequence-layout" aria-label="协作时序图">
+          <SequenceView />
         </main>
         <SettingsPopover />
       </div>

@@ -24,6 +24,7 @@ import {
   type SnapshotMissingReason,
   type SnapshotResolvedScope,
   type SnapshotScopeRequest,
+  type SnapshotSequenceCore,
   type SnapshotSummaryData,
   type SnapshotTaskDependency,
   type SnapshotTaskDispatch,
@@ -55,6 +56,8 @@ import {
 } from './tokenTailer.ts'
 import { computeTimelineTokenUsage } from './tokenUsage.ts'
 import { buildTraceIndex } from './traceEvidence.ts'
+import { buildWaterfallView, type WaterfallBuildResult } from './waterfall.ts'
+import { buildCommunicationSequence } from './communicationSequence.ts'
 
 const round1 = (v: number): number => Math.round(v * 10) / 10
 
@@ -439,6 +442,8 @@ export function buildSnapshotData(opts: BuildContext): {
   traceGaps: SnapshotTraceGap[]
   evidence: SnapshotEvidenceBindingRow[]
   traceSessions: SnapshotTraceSessionRecord[]
+  waterfall: WaterfallBuildResult
+  sequence: SnapshotSequenceCore
 } {
   const request = opts.scope
   const nowSec = Math.round(opts.nowSec)
@@ -1032,7 +1037,43 @@ export function buildSnapshotData(opts: BuildContext): {
         windowEnd,
         nowSec
       })
-    : { events: [], gaps: [], evidence: [], sessions: [] }
+    : { events: [], gaps: [], evidence: [], sessions: [], usage: [] }
+  const waterfall = buildWaterfallView({
+    scope,
+    dispatches: dispatches.map((d) => {
+      const metric = opts.tokenResult.byDispatch.get(d.dispatchId)
+      return {
+        dispatchId: d.dispatchId,
+        taskId: d.taskId ?? null,
+        runId: d.runId ?? null,
+        startTs: d.startTs,
+        endTs: d.endTs,
+        status: d.status,
+        sessionId: metric?.sessionId ?? d.assigneeSessionId ?? null,
+        provider: metric?.provider ?? null,
+        model: metric?.model ?? d.dockModel ?? null
+      }
+    }),
+    turns,
+    traceEvents: traceBuilt.events,
+    traceUsage: traceBuilt.usage,
+    traceGaps: traceBuilt.gaps,
+    traceSessions: traceBuilt.sessions,
+    nowSec
+  })
+  const sequenceBuilt = buildCommunicationSequence({
+    scope,
+    dispatches,
+    tasks,
+    runs: runIds.map((id) => ({
+      id,
+      coordinatorSessionId: opts.bundle.runs.get(id)?.coordinatorSessionId ?? null
+    })),
+    traceSources: opts.traceSources ?? new Map(),
+    windowStart,
+    windowEnd,
+    nowSec
+  })
   return {
     scope,
     tz,
@@ -1046,6 +1087,14 @@ export function buildSnapshotData(opts: BuildContext): {
     trace: traceBuilt.events,
     traceGaps: traceBuilt.gaps,
     evidence: traceBuilt.evidence,
-    traceSessions: traceBuilt.sessions
+    traceSessions: traceBuilt.sessions,
+    waterfall,
+    sequence: {
+      participants: sequenceBuilt.participants,
+      events: sequenceBuilt.events,
+      parallelWindows: sequenceBuilt.parallelWindows,
+      gaps: sequenceBuilt.gaps,
+      notes: sequenceBuilt.notes
+    }
   }
 }

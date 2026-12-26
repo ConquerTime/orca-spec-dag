@@ -31,6 +31,8 @@ import type {
   SubTaskNode,
   SyncPatchEvent,
   SyncPatchNodeUpdate,
+  SnapshotPageInfo,
+  SnapshotWaterfallData,
   TaskDetailPayload,
   TimelineNode,
   TimelinePayload,
@@ -39,13 +41,34 @@ import type {
 } from '../../../plugin/src/protocol'
 
 export type FilterId = 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
-export type AppMode = 'overview' | 'spec' | 'run' | 'timeline'
+export type AppMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+
+export type TimelineFocus = {
+  start: number | null
+  end: number | null
+  participantIds: string[]
+  dispatchIds: string[]
+  sessionIds: string[]
+  runIds: string[]
+  nonce: number
+}
 export type OverviewFilter = 'all' | 'attention' | 'active' | 'completed'
 export type SelectedKind = 'spec' | 'node' | 'step' | null
 export type PreviewTab = 'spec' | 'result'
 export type CenterView = 'swimlane' | 'flow'
 export type StepScope = 'current' | 'history'
 export type Theme = 'dark' | 'light'
+
+export type TimelineWaterfallEntry = {
+  loading: boolean
+  loadingMore: boolean
+  error: string | null
+  snapshotId: string | null
+  revision: number | null
+  agentId: string | null
+  data: SnapshotWaterfallData | null
+  page: SnapshotPageInfo | null
+}
 
 /** 从需求/Run/任务/派发详情发起分析时携带的冻结前范围与问题类型。 */
 export type AnalysisEntryTarget = SnapshotScopeRequest & {
@@ -102,6 +125,9 @@ export type DashboardState = {
   timelineExpandedNodes: Record<string, boolean>
   timelineExpandedTasks: Record<string, boolean>
   timelineCollapsedSpecs: Record<string, boolean>
+  timelineExpandedDispatches: Record<string, boolean>
+  timelineWaterfall: Record<string, TimelineWaterfallEntry>
+  timelineFocus: TimelineFocus | null
 
   // Project overview (first-open home)
   overview: OverviewPayload | null
@@ -168,6 +194,9 @@ const initialState: DashboardState = {
   timelineExpandedNodes: {},
   timelineExpandedTasks: {},
   timelineCollapsedSpecs: {},
+  timelineExpandedDispatches: {},
+  timelineWaterfall: {},
+  timelineFocus: null,
 
   overview: null,
   overviewLoading: false,
@@ -312,7 +341,7 @@ export function isCrossLinked(
 
 export function getDashboardMode(s: DashboardState = state): ViewMode {
   if (s.mode === 'timeline') return s.timelineRunId ? 'run' : 'spec'
-  if (s.mode === 'overview') return 'spec'
+  if (s.mode === 'overview' || s.mode === 'sequence') return 'spec'
   return s.mode
 }
 
@@ -471,6 +500,180 @@ async function loadTimeline(): Promise<void> {
     if (seq === timelineReqSeq && state.mode === 'timeline') setState({ timeline: null })
   } finally {
     if (seq === timelineReqSeq) setState({ timelineLoading: false })
+  }
+}
+
+const WATERFALL_PAGE_LIMIT = 100
+
+function waterfallPreviewHit(dispatchId: string, agentId: string | null): boolean {
+  const preview = getPreviewData()
+  if (!preview?.waterfall) return false
+  const focusKey = agentId ? `${dispatchId}|${agentId}` : dispatchId
+  return Boolean(preview.waterfall[focusKey] || preview.waterfall[dispatchId] || preview.waterfall.default)
+}
+
+function mergeWaterfallRows(prev: SnapshotWaterfallData, next: SnapshotWaterfallData): SnapshotWaterfallData {
+  const seen = new Set(prev.rows.map((r) => r.rowId))
+  const rows = prev.rows.slice()
+  for (const row of next.rows) {
+    if (seen.has(row.rowId)) continue
+    seen.add(row.rowId)
+    rows.push(row)
+  }
+  return { ...next, rows }
+}
+
+async function loadTimelineWaterfall(dispatchId: string, runId: string): Promise<void> {
+  const current = state.timelineWaterfall[dispatchId]
+  if (current?.loading || current?.data) return
+  setState((s) => ({
+    timelineWaterfall: {
+      ...s.timelineWaterfall,
+      [dispatchId]: {
+        loading: true,
+        loadingMore: false,
+        error: null,
+        snapshotId: current?.snapshotId ?? null,
+        revision: current?.revision ?? null,
+        agentId: null,
+        data: current?.data ?? null,
+        page: current?.page ?? null
+      }
+    }
+  }))
+  try {
+    let snapshotId = ''
+    let revision = 1
+    if (!waterfallPreviewHit(dispatchId, null)) {
+      const created = await rpc('snapshot.create', {
+        kind: 'dispatch',
+        runId,
+        dispatchId,
+        range: state.timelineRange,
+        ...getEntityParams()
+      })
+      snapshotId = created.meta.snapshotId
+      revision = created.meta.versions.revision
+    }
+    const res = await rpc('snapshot.query', {
+      snapshotId,
+      revision,
+      kind: 'waterfall',
+      dispatchId,
+      limit: WATERFALL_PAGE_LIMIT
+    })
+    setState((s) => ({
+      timelineWaterfall: {
+        ...s.timelineWaterfall,
+        [dispatchId]: {
+          loading: false,
+          loadingMore: false,
+          error: null,
+          snapshotId: snapshotId || null,
+          revision: snapshotId ? revision : null,
+          agentId: null,
+          data: res.data as SnapshotWaterfallData,
+          page: res.page
+        }
+      }
+    }))
+  } catch (err) {
+    setState((s) => ({
+      timelineWaterfall: {
+        ...s.timelineWaterfall,
+        [dispatchId]: {
+          loading: false,
+          loadingMore: false,
+          error: (err as Error)?.message || String(err),
+          snapshotId: null,
+          revision: null,
+          agentId: null,
+          data: null,
+          page: null
+        }
+      }
+    }))
+  }
+}
+
+async function focusTimelineWaterfallAgent(dispatchId: string, agentId: string | null): Promise<void> {
+  const entry = state.timelineWaterfall[dispatchId]
+  if (!entry?.data || entry.loading) return
+  setState((s) => ({
+    timelineWaterfall: {
+      ...s.timelineWaterfall,
+      [dispatchId]: { ...entry, loading: true, error: null }
+    }
+  }))
+  try {
+    const res = await rpc('snapshot.query', {
+      snapshotId: entry.snapshotId ?? '',
+      revision: entry.revision ?? 1,
+      kind: 'waterfall',
+      dispatchId,
+      agentId: agentId ?? undefined,
+      limit: WATERFALL_PAGE_LIMIT
+    })
+    setState((s) => ({
+      timelineWaterfall: {
+        ...s.timelineWaterfall,
+        [dispatchId]: {
+          ...entry,
+          loading: false,
+          error: null,
+          agentId,
+          data: res.data as SnapshotWaterfallData,
+          page: res.page
+        }
+      }
+    }))
+  } catch (err) {
+    setState((s) => ({
+      timelineWaterfall: {
+        ...s.timelineWaterfall,
+        [dispatchId]: { ...entry, loading: false, error: (err as Error)?.message || String(err) }
+      }
+    }))
+  }
+}
+
+async function loadMoreTimelineWaterfall(dispatchId: string): Promise<void> {
+  const entry = state.timelineWaterfall[dispatchId]
+  if (!entry?.data || !entry.page?.nextCursor || entry.loadingMore) return
+  setState((s) => ({
+    timelineWaterfall: {
+      ...s.timelineWaterfall,
+      [dispatchId]: { ...entry, loadingMore: true }
+    }
+  }))
+  try {
+    const res = await rpc('snapshot.query', {
+      snapshotId: entry.snapshotId ?? '',
+      revision: entry.revision ?? 1,
+      kind: 'waterfall',
+      dispatchId,
+      agentId: entry.agentId ?? undefined,
+      limit: WATERFALL_PAGE_LIMIT,
+      cursor: entry.page.nextCursor
+    })
+    const nextData = res.data as SnapshotWaterfallData
+    setState((s) => {
+      const latest = s.timelineWaterfall[dispatchId] ?? entry
+      const merged = mergeWaterfallRows(latest.data ?? nextData, nextData)
+      return {
+        timelineWaterfall: {
+          ...s.timelineWaterfall,
+          [dispatchId]: { ...latest, loadingMore: false, error: null, data: merged, page: res.page }
+        }
+      }
+    })
+  } catch (err) {
+    setState((s) => ({
+      timelineWaterfall: {
+        ...s.timelineWaterfall,
+        [dispatchId]: { ...entry, loadingMore: false, error: (err as Error)?.message || String(err) }
+      }
+    }))
   }
 }
 
@@ -770,11 +973,13 @@ async function boot(): Promise<void> {
     const theme: Theme = prefs.theme === 'light' ? 'light' : 'dark'
     if (prefs.theme) applyThemeClass(theme)
     const dashboard = previewData.dashboard || null
-    const previewMode: AppMode = previewData.timeline
-      ? 'timeline'
-      : previewData.overview && !previewData.steps
-        ? 'overview'
-        : 'spec'
+    const previewMode: AppMode = previewData.sequenceOpen
+      ? 'sequence'
+      : previewData.timeline
+        ? 'timeline'
+        : previewData.overview && !previewData.steps
+          ? 'overview'
+          : 'spec'
     const patch: Partial<DashboardState> = {
       theme: prefs.theme === 'light' ? 'light' : prefs.theme === 'dark' ? 'dark' : 'dark',
       leftCollapsed: typeof prefs.leftCollapsed === 'boolean' ? prefs.leftCollapsed : false,
@@ -805,7 +1010,7 @@ async function boot(): Promise<void> {
     }
     if (previewData.timeline) {
       patch.timeline = previewData.timeline
-      patch.mode = 'timeline'
+      if (!previewData.sequenceOpen) patch.mode = 'timeline'
       patch.timelineRange = previewData.timeline.range || 'all'
     }
     setState({ ...patch, booted: true })
@@ -968,6 +1173,7 @@ export const dashboardActions = {
       patch.timeline = null
       patch.specFilter = 'all'
     }
+    if (mode !== 'timeline') patch.timelineFocus = null
     if (mode === 'overview') {
       patch.overview = null
       patch.overviewError = null
@@ -1221,12 +1427,53 @@ export const dashboardActions = {
   // Timeline
   async setTimelineRange(range: TimelineRange) {
     if (state.timelineRange === range) return
-    setState({ timelineRange: range, timeline: null })
+    setState({ timelineRange: range, timeline: null, timelineExpandedDispatches: {}, timelineWaterfall: {} })
     await loadTimeline()
   },
 
   setTimelineZoom(z: number) {
     setState({ timelineZoom: z })
+  },
+
+  clearTimelineFocus() {
+    setState({ timelineFocus: null })
+  },
+
+  async focusTimelineWindow(focus: {
+    start: number | null
+    end: number | null
+    participantIds?: string[]
+    dispatchIds?: string[]
+    sessionIds?: string[]
+    runIds?: string[]
+  }) {
+    const alreadyTimeline = state.mode === 'timeline'
+    const next: TimelineFocus = {
+      start: focus.start,
+      end: focus.end,
+      participantIds: focus.participantIds ?? [],
+      dispatchIds: focus.dispatchIds ?? [],
+      sessionIds: focus.sessionIds ?? [],
+      runIds: focus.runIds ?? [],
+      nonce: nextNonce()
+    }
+    const patch: Partial<DashboardState> = {
+      mode: 'timeline',
+      timelineFocus: next,
+      selectedSpecKey: null,
+      selectedNodeId: null,
+      selectedStepId: null,
+      stepPaneOpen: false
+    }
+    if (!alreadyTimeline) {
+      patch.timelineRunId = null
+      patch.timeline = null
+      patch.specFilter = 'all'
+    }
+    setState(patch)
+    if (!alreadyTimeline || !state.timeline) {
+      await loadDashboard(false)
+    }
   },
 
   toggleTimelineSpecCollapsed(specKey: string) {
@@ -1255,6 +1502,20 @@ export const dashboardActions = {
       }
     }))
   },
+
+  toggleTimelineDispatch(dispatchId: string, runId: string) {
+    const nextExpanded = !state.timelineExpandedDispatches[dispatchId]
+    setState((s) => ({
+      timelineExpandedDispatches: {
+        ...s.timelineExpandedDispatches,
+        [dispatchId]: nextExpanded
+      }
+    }))
+    if (nextExpanded) void loadTimelineWaterfall(dispatchId, runId)
+  },
+
+  focusTimelineWaterfallAgent,
+  loadMoreTimelineWaterfall,
 
   selectTimelineNode(specKey: string, nodeId: string) {
     setState({

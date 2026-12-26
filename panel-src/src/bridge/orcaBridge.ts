@@ -15,9 +15,11 @@ import type {
   SnapshotCreateResponse,
   SnapshotQueryResponse,
   SnapshotScopeRequest,
+  SnapshotSequenceData,
   SnapshotSummaryData,
   SnapshotTasksData,
   SnapshotTurnsData,
+  SnapshotWaterfallData,
   SpecStepsPayload,
   TaskDetailPayload,
   TimelinePayload,
@@ -65,12 +67,17 @@ export type PreviewData = {
     scopeLabel?: string
     questionType?: string
   }
-  /** Offline preview material for fixed-scope snapshot review (summary / tasks / turns). */
+  /** Offline preview material for execution waterfall expansion, keyed by dispatch id (or `dispatchId|agentId`). */
+  waterfall?: Record<string, SnapshotQueryResponse<SnapshotWaterfallData>>
+  /** Optional offline-preview helper to open the collaboration sequence view directly. */
+  sequenceOpen?: boolean
+  /** Offline preview material for fixed-scope snapshot review (summary / tasks / turns / sequence). */
   snapshot?: {
     create?: SnapshotCreateResponse
     summary?: SnapshotQueryResponse<SnapshotSummaryData>
     tasks?: SnapshotQueryResponse<SnapshotTasksData>
     turns?: SnapshotQueryResponse<SnapshotTurnsData>
+    sequence?: SnapshotQueryResponse<SnapshotSequenceData>
     incompatibleHint?: string | null
   }
 }
@@ -222,10 +229,18 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
     throw new Error('预览模式未提供固定快照')
   }
   if (name === 'snapshot.query') {
-    const inp = (input || {}) as { kind?: string }
+    const inp = (input || {}) as { kind?: string; dispatchId?: string | null; agentId?: string | null }
+    if (inp.kind === 'waterfall') {
+      const dispatchId = inp.dispatchId || 'default'
+      const focusKey = inp.agentId ? `${dispatchId}|${inp.agentId}` : dispatchId
+      const hit = preview.waterfall?.[focusKey] || preview.waterfall?.[dispatchId] || preview.waterfall?.default
+      if (hit) return hit
+      throw new Error('预览模式无该派发瀑布数据')
+    }
     if (inp.kind === 'summary' && preview.snapshot?.summary) return preview.snapshot.summary
     if (inp.kind === 'tasks' && preview.snapshot?.tasks) return preview.snapshot.tasks
     if (inp.kind === 'turns' && preview.snapshot?.turns) return preview.snapshot.turns
+    if (inp.kind === 'sequence' && preview.snapshot?.sequence) return preview.snapshot.sequence
     throw new Error('预览模式无该分页快照数据')
   }
   if (name === 'snapshot.rebuild') {
