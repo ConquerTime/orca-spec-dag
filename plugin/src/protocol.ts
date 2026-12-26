@@ -708,7 +708,41 @@ export type SyncPatchEvent = {
   reloadRequired?: boolean
 }
 
-export type TimelineRange = '7d' | '30d' | 'all'
+export type TimelineRange = '1h' | '7d' | '30d' | 'all'
+
+export type TokenAttributionReason =
+  | 'overlapping_dispatches'
+  | 'no_matching_dispatch'
+  | 'missing_event_time'
+  | 'missing_source'
+  | 'summary_only'
+
+export type TokenPendingReason = {
+  reason: TokenAttributionReason
+  events: number
+  tokens: number
+}
+
+export type TimelineTokenCoverage = {
+  dispatchTotal: number
+  dispatchWithEvents: number
+  dispatchSummaryOnly: number
+  dispatchMissing: number
+  notes: string[]
+}
+
+export type TimelineTokenUsage = {
+  windowStart: number | null
+  windowEnd: number | null
+  bucket: TokenBucket
+  pending: TokenBucket
+  pendingEvents: number
+  pendingReasons: TokenPendingReason[]
+  untimed: TokenBucket
+  untimedEvents: number
+  coverage: TimelineTokenCoverage
+  status: 'ok' | 'partial' | 'unknown'
+}
 
 export type TimelineDispatch = {
   id: string
@@ -725,6 +759,7 @@ export type TimelineDispatch = {
   tokensTotal: number
   turns: number
   model: string | null
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineTask = {
@@ -739,6 +774,7 @@ export type TimelineTask = {
   classificationBasis: string
   isCurrentRun: boolean
   dispatches: TimelineDispatch[]
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineNode = {
@@ -751,6 +787,7 @@ export type TimelineNode = {
   isSpecLevelSlot?: boolean
   metrics: TimeMetrics
   taskKeys: string[]
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineLane = {
@@ -763,6 +800,7 @@ export type TimelineLane = {
   metrics: TimeMetrics
   activeSegments: Array<{ s: number; e: number }>
   nodes: TimelineNode[]
+  tokens?: TimelineTokenUsage
   timeEvidence?: SpecTimeEvidence
   durations?: RequirementTimeMetrics
 }
@@ -800,6 +838,8 @@ export type TimelinePayload = {
   /** Shared task pool keyed by `${runId}::${taskId}` so tasks matched to multiple nodes stay deduplicated. */
   tasks: Record<string, TimelineTask>
   lanes: TimelineLane[]
+  /** Deduplicated window-scoped Worker token usage for all dispatches in the selected scope. */
+  tokens?: TimelineTokenUsage
   emptyMessage: string | null
 }
 

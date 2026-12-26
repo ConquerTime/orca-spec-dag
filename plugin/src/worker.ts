@@ -38,6 +38,7 @@ import {
   findRunIdsByDispatchIds,
   getDbFingerprint,
   listRunsSummary,
+  loadRelatedDispatchesBySessions,
   loadRunSpecSignals,
   loadRunsBundle,
   loadTaskDetailRaw,
@@ -49,6 +50,7 @@ import {
   resolveOrcaAppDir,
   type GitShaRunner,
   type HostSnapshot,
+  type LocalDispatchRecord,
   type LocalRunsBundle,
   type RunSpecSignals
 } from './localOrchestration.ts'
@@ -254,6 +256,35 @@ export function createWorkerRuntime(
   })
   const idleTeardownMs = deps?.idleTeardownMs ?? DEFAULT_IDLE_TEARDOWN_MS
   const watchDebounceMs = deps?.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
+
+  async function collectWorkerTokens(opts: {
+    dispatches: LocalDispatchRecord[]
+    coordinatorWindows: Array<{ runId: string; sessionId: string; startTs: number; endTs: number }>
+    allowRescan?: boolean
+  }): Promise<TokenCollectionResult> {
+    const seen = new Set<string>()
+    const merged: LocalDispatchRecord[] = []
+    for (const d of opts.dispatches) {
+      if (!d.dispatchId || seen.has(d.dispatchId)) continue
+      seen.add(d.dispatchId)
+      merged.push(d)
+    }
+    const related = loadRelatedDispatchesBySessions(
+      orchDbPath,
+      opts.dispatches.map((d) => d.assigneeSessionId)
+    )
+    for (const d of related) {
+      if (!d.dispatchId || seen.has(d.dispatchId)) continue
+      seen.add(d.dispatchId)
+      merged.push(d)
+    }
+    return tailer.collect({
+      dispatches: merged,
+      coordinatorWindows: opts.coordinatorWindows,
+      storage,
+      allowRescan: opts.allowRescan
+    })
+  }
 
   const disposables: Disposable[] = []
   const activePanels = new Map<string, { surface: 'panel' | 'editor'; lastSeenAt: number }>()
@@ -583,10 +614,9 @@ export function createWorkerRuntime(
 
     const bundle = loadRunsBundle(orchDbPath, targetRunIds)
     const coordWindows = collectCoordinatorWindows(bundle)
-    const tokenResult = await tailer.collect({
+    const tokenResult = await collectWorkerTokens({
       dispatches: bundle.allDispatches,
       coordinatorWindows: coordWindows,
-      storage,
       allowRescan: opts.forceRefresh
     })
     const localHeadShas = await readLocalHeadShas(
@@ -677,10 +707,9 @@ export function createWorkerRuntime(
     const [host] = await Promise.all([queryHostSnapshot(orca)])
     const bundle = loadRunsBundle(orchDbPath, selectedRunId ? [selectedRunId] : [])
     const coordWindows = collectCoordinatorWindows(bundle)
-    const tokenResult = await tailer.collect({
+    const tokenResult = await collectWorkerTokens({
       dispatches: bundle.allDispatches,
       coordinatorWindows: coordWindows,
-      storage,
       allowRescan: opts.forceRefresh
     })
 
@@ -822,10 +851,9 @@ export function createWorkerRuntime(
       const targetRunIds = prev.runId ? [prev.runId] : []
       const bundle = loadRunsBundle(orchDbPath, targetRunIds)
       const coordWindows = collectCoordinatorWindows(bundle)
-      const tokenResult = await tailer.collect({
+      const tokenResult = await collectWorkerTokens({
         dispatches: bundle.allDispatches,
         coordinatorWindows: coordWindows,
-        storage,
         allowRescan: false
       })
       const localHeadShas = new Map<string, string>()
@@ -981,7 +1009,8 @@ export function createWorkerRuntime(
   disposables.push(
     orca.panels.handle('timeline.load', async (input): Promise<TimelinePayload> => {
       const settings = await readPluginSettings(orca)
-      const range = input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
+      const range =
+        input?.range === '1h' || input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
       const runId = input?.runId ? String(input.runId) : null
       const entityKind: EntityKind =
         input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
@@ -1120,10 +1149,9 @@ export function createWorkerRuntime(
       const tokenResult =
         lastContext && lastContext.bundle.tasksByRun.has(input.runId)
           ? lastContext.tokenResult
-          : await tailer.collect({
+          : await collectWorkerTokens({
               dispatches: raw.dispatches,
               coordinatorWindows: [],
-              storage,
               allowRescan: false
             })
 

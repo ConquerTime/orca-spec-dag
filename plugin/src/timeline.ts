@@ -22,6 +22,7 @@ import type {
   TimelineTask
 } from './protocol.ts'
 import type { TokenCollectionResult } from './tokenTailer.ts'
+import { computeTimelineTokenUsage } from './tokenUsage.ts'
 import {
   clippedActiveSegments,
   computeRequirementDurations,
@@ -62,8 +63,15 @@ function dispatchStart(d: LocalDispatchRecord): number {
 export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
   const nowSec = Math.round(opts.nowSec ?? Date.now() / 1000)
   const range = opts.range
-  const windowStart = range === '7d' ? nowSec - 7 * 86400 : range === '30d' ? nowSec - 30 * 86400 : null
-  const windowEnd = range === '7d' || range === '30d' ? nowSec : null
+  const windowStart =
+    range === '1h'
+      ? nowSec - 3600
+      : range === '7d'
+        ? nowSec - 7 * 86400
+        : range === '30d'
+          ? nowSec - 30 * 86400
+          : null
+  const windowEnd = range === 'all' ? null : nowSec
   const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
 
   const taskClassCache = new Map<string, StepClassification>()
@@ -235,6 +243,11 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
             const w = dc?.workload ?? 'unknown'
             const norm = normalizeDispatchTime(toTimedDispatchInput(d, w === 'rework', w), nowSec)
             const metric = opts.tokenResult.byDispatch.get(d.dispatchId)
+            const tokenUsage = computeTimelineTokenUsage(opts.tokenResult, {
+              dispatchIds: [d.dispatchId],
+              windowStart,
+              windowEnd
+            })
             return {
               id: d.dispatchId,
               start: norm.start !== null ? Math.round(norm.start) : null,
@@ -247,9 +260,10 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
               isRework: Boolean(dc?.isRework),
               classificationReason: dc?.reason ?? '',
               signals: dc?.signals ?? [],
-              tokensTotal: metric?.usage.total ?? 0,
-              turns: metric?.usage.turns ?? 0,
-              model: metric?.model ?? d.dockModel ?? null
+              tokensTotal: tokenUsage.bucket.total,
+              turns: tokenUsage.bucket.turns,
+              model: tokenUsage.bucket.primaryModel ?? metric?.model ?? d.dockModel ?? null,
+              tokens: tokenUsage
             }
           })
           tasksByKey[taskKey] = {
@@ -263,13 +277,23 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
             workload: cls.workload,
             classificationBasis: cls.basis,
             isCurrentRun: t.runId === lane.currentRunId,
-            dispatches
+            dispatches,
+            tokens: computeTimelineTokenUsage(opts.tokenResult, {
+              dispatchIds: dispatches.map((d) => d.id),
+              windowStart,
+              windowEnd
+            })
           }
         }
       }
 
       const uniqNodeInputs = dedupeInputs(nodeInputs)
       const metrics = compactMetrics(computeTimeMetrics(uniqNodeInputs, { nowSec, windowStart, windowEnd }))
+      const nodeTokens = computeTimelineTokenUsage(opts.tokenResult, {
+        dispatchIds: uniqNodeInputs.map((i) => i.dispatchId).filter((id): id is string => Boolean(id)),
+        windowStart,
+        windowEnd
+      })
 
       // Completed subtasks drive average cycle & daily completion strip.
       if (n.status === 'completed' && metrics.firstStart !== null && metrics.lastEnd !== null) {
@@ -292,7 +316,8 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
         issueNumber: n.issueNumber,
         ...(n.isSpecLevelSlot ? { isSpecLevelSlot: true } : {}),
         metrics,
-        taskKeys
+        taskKeys,
+        tokens: nodeTokens
       })
     }
 
@@ -306,6 +331,11 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
       metrics: laneMetrics,
       activeSegments: laneSegments,
       nodes,
+      tokens: computeTimelineTokenUsage(opts.tokenResult, {
+        dispatchIds: laneDispatches.map((d) => d.dispatchId),
+        windowStart,
+        windowEnd
+      }),
       ...(lane.timeEvidence !== undefined ? { timeEvidence: lane.timeEvidence } : {}),
       durations: laneDurations
     })
@@ -380,6 +410,11 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     completions: completions.slice().sort((a, b) => a - b),
     tasks: tasksByKey,
     lanes,
+    tokens: computeTimelineTokenUsage(opts.tokenResult, {
+      dispatchIds: allScopeDispatches.keys(),
+      windowStart,
+      windowEnd
+    }),
     emptyMessage
   }
 }
