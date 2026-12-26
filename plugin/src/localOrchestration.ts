@@ -43,6 +43,8 @@ export type LocalTaskRecord = {
   resultPrNumbers: number[]
   createdAt: string | null
   completedAt: string | null
+  /** 可选：该任务用量样本生成时的统计规则版本；缺省按当前版本处理。 */
+  statsVersion?: string | null
 }
 
 export type LocalDispatchRecord = {

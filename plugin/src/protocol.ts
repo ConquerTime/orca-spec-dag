@@ -1082,6 +1082,114 @@ export type OverviewRanking = {
 
 export type OverviewRankings = Record<OverviewRankMetric, OverviewRanking>
 
+// ── 同类历史基准：绝对消耗与相对历史偏离 ────────────────────────────────
+
+export type PeerBenchmarkMetric = 'absolute' | 'deviation'
+
+export type PeerBenchmarkLimitKind =
+  | 'no_samples'
+  | 'insufficient_samples'
+  | 'zero_baseline'
+  | 'version_incomparable'
+  | 'completion_incomparable'
+  | 'usage_unknown'
+  | 'usage_partial'
+
+export type PeerSampleExclusion = 'not_completed' | 'version_mismatch' | 'usage_missing' | 'usage_partial'
+
+export type PeerBenchmarkSample = {
+  taskId: string
+  runId: string
+  specKey: string | null
+  specLabel: string | null
+  title: string
+  taskType: StepCategory
+  taskTypeLabel: string
+  /** 已确认的窗口内 Worker Token；待定用量不在此列。缺失时为 null。 */
+  tokens: number | null
+  completionCondition: string
+  model: string | null
+  statsVersion: string
+  included: boolean
+  exclusionReason: PeerSampleExclusion | null
+  exclusionNote: string | null
+}
+
+export type PeerBaselineGroup = {
+  key: string
+  projectKey: string | null
+  taskType: StepCategory
+  taskTypeLabel: string
+  scopeLabel: string
+  minSamples: number
+  sampleCount: number
+  missingCount: number
+  median: number | null
+  p90: number | null
+  baselineZero: boolean
+  sufficient: boolean
+  models: string[]
+  limitKinds: PeerBenchmarkLimitKind[]
+  limits: string[]
+  samples: PeerBenchmarkSample[]
+}
+
+export type PeerBenchmarkRankItem = {
+  taskId: string
+  runId: string
+  specKey: string | null
+  specLabel: string | null
+  title: string
+  taskType: StepCategory
+  taskTypeLabel: string
+  groupKey: string
+  rank: number | null
+  /** absolute：已确认 Worker Token；deviation：相对同类型中位数的偏离百分比。 */
+  value: number | null
+  tokens: number | null
+  tokensPartial: boolean
+  deviationPct: number | null
+  absoluteDelta: number | null
+  aboveP90: boolean | null
+  sampleCount: number
+  missingCount: number
+  median: number | null
+  p90: number | null
+  unknown: boolean
+  limited: boolean
+  limitKinds: PeerBenchmarkLimitKind[]
+  limits: string[]
+  note: string | null
+}
+
+export type PeerBenchmarkRanking = {
+  metric: 'peer_absolute' | 'peer_deviation'
+  label: string
+  unit: 'tokens' | 'pct'
+  scopeLabel: string
+  scopeNote: string
+  note: string
+  unknownCount: number
+  partialCount: number
+  limitedCount: number
+  items: PeerBenchmarkRankItem[]
+}
+
+export type PeerBenchmarksPayload = {
+  projectKey: string | null
+  statsVersion: string
+  minSamples: number
+  scopeLabel: string
+  scopeNote: string
+  filterRules: string[]
+  pendingTokens: number
+  pendingEvents: number
+  groups: PeerBaselineGroup[]
+  absolute: PeerBenchmarkRanking
+  deviation: PeerBenchmarkRanking
+  note: string
+}
+
 export type OverviewTrendPoint = {
   key: string
   startSec: number
@@ -1256,6 +1364,7 @@ export type OverviewPayload = {
   summary: OverviewSummary
   requirements: OverviewRequirement[]
   rankings: OverviewRankings
+  peerBenchmarks: PeerBenchmarksPayload
   attention: OverviewAttention[]
   hints: OverviewHint[]
   trend: OverviewTrendPoint[]
