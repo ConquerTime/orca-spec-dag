@@ -7,6 +7,7 @@ import type {
   AnalysisChatInput,
   AnalysisChatRecord,
   DashboardPayload,
+  OverviewPayload,
   PendingFocus,
   PluginSettings,
   ProjectsListResponse,
@@ -36,6 +37,7 @@ export type UiPrefs = {
 export type PreviewData = {
   projects?: ProjectsListResponse | null
   dashboard?: DashboardPayload | null
+  overview?: OverviewPayload | null
   steps?: SpecStepsPayload | null
   taskDetails?: Record<string, TaskDetailPayload>
   settings?: Partial<PluginSettings>
@@ -101,6 +103,10 @@ export async function rpc<K extends RpcName>(
 function previewRpc(preview: PreviewData, name: string, input: unknown): unknown {
   if (name === 'projects.list') return preview.projects || null
   if (name === 'dashboard.load') return preview.dashboard || null
+  if (name === 'overview.load') {
+    if (!preview.overview) throw new Error('预览模式未提供总览数据')
+    return preview.overview
+  }
   if (name === 'timeline.load') {
     if (preview.timeline) return preview.timeline
     const inp = (input || {}) as { range?: TimelineRange; runId?: string | null }

@@ -62,6 +62,7 @@ import {
 import { createAnalysisChatService, type AnalysisCliRunner } from './analysisChat.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
+import { buildOverview } from './overview.ts'
 import { projectTimeline } from './timeline.ts'
 import { buildSnapshotData } from './snapshotCore.ts'
 import {
@@ -86,6 +87,7 @@ import {
   type DashboardPayload,
   type EntityKind,
   type GithubSyncStatus,
+  type OverviewPayload,
   type PluginSettings,
   type ProjectEntry,
   type ProjectsListResponse,
@@ -97,6 +99,7 @@ import {
   type TaskDetailDispatch,
   type TaskDetailPayload,
   type TimelinePayload,
+  type TimelineRange,
   type ViewMode
 } from './protocol.ts'
 import {
@@ -1077,6 +1080,45 @@ export function createWorkerRuntime(
         range,
         runId,
         nowSec: ctx.dashboard.asOf ?? Date.now() / 1000
+      })
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('overview.load', async (input): Promise<OverviewPayload> => {
+      const settings = await readPluginSettings(orca)
+      const range: TimelineRange =
+        input?.range === '1h' || input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
+      const botName = input?.botName
+      const ctx =
+        !input?.forceRefresh &&
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !botName || lastContext.botName === botName)
+          ? lastContext
+          : await buildSpecContext({
+              entityKind,
+              botName,
+              projectKey: projectKey ?? undefined,
+              forceRefresh: Boolean(input?.forceRefresh),
+              allowBackgroundGh: false
+            })
+      return buildOverview({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        range,
+        timezone: input?.timezone ?? null,
+        entityKind,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
       })
     })
   )

@@ -7,6 +7,7 @@ import LeftInspectorRail from '../rails/LeftInspectorRail'
 import RightManagerRail from '../rails/RightManagerRail'
 import CenterDagView from '../dag/CenterDagView'
 import TimelineView from '../timeline/TimelineView'
+import OverviewView from '../overview/OverviewView'
 
 export default function WideShell() {
   const state = useDashboardStore()
@@ -30,6 +31,18 @@ export default function WideShell() {
   ]
     .filter(Boolean)
     .join(' ')
+
+  if (state.mode === 'overview') {
+    return (
+      <div id="wide-shell">
+        <Topbar />
+        <main id="wide-layout" className="wide-layout overview-layout" aria-label="项目总览">
+          <OverviewView />
+        </main>
+        <SettingsPopover />
+      </div>
+    )
+  }
 
   return (
     <div id="wide-shell">
