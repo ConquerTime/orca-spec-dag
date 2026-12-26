@@ -8,6 +8,7 @@ import { projectTimeline } from '../src/timeline.ts'
 import {
   clipRanges,
   clippedActiveSegments,
+  computeRequirementDurations,
   computeTimeMetrics,
   peakOverlap,
   unionSeconds,
@@ -703,4 +704,455 @@ test('window clipping is left-closed right-open so boundary events enter exactly
   assert.equal(at(100, 200).bucket.total, 50)
   assert.equal(at(200, 300).bucket.total, 60)
   assert.equal(at(100, 300).bucket.total, 110)
+})
+
+test('computeTimeMetrics reports cumulative dispatch time, dispatch peak and average parallelism', () => {
+  const inputs: TimedDispatchInput[] = [
+    { dispatchId: 'a', startTs: 1000, endTs: 1600, rework: false },
+    { dispatchId: 'b', startTs: 1300, endTs: 1900, rework: false },
+    { dispatchId: 'c', startTs: 2500, endTs: 2800, rework: true }
+  ]
+  const all = computeTimeMetrics(inputs, { nowSec: 10000 })
+  // Execution span 1000..2800; union 1200; cumulative 600+600+300 = 1500 (parallel overlap counted twice).
+  assert.equal(all.totalSec, 1800)
+  assert.equal(all.activeSec, 1200)
+  assert.equal(all.waitSec, 600)
+  assert.equal(all.dispatchSumSec, 1500)
+  assert.equal(all.dispatchPeak, 2)
+  assert.equal(all.avgParallelism, 0.83)
+  assert.equal(all.asOf, 10000)
+
+  const clipped = computeTimeMetrics(inputs, { nowSec: 10000, windowStart: 1200, windowEnd: 2600 })
+  // Clipped intervals: 400 + 600 + 100 = 1100 cumulative over a 1400 execution span.
+  assert.equal(clipped.totalSec, 1400)
+  assert.equal(clipped.activeSec, 800)
+  assert.equal(clipped.dispatchSumSec, 1100)
+  assert.equal(clipped.dispatchPeak, 2)
+  assert.equal(clipped.avgParallelism, 0.79)
+
+  // Duplicate dispatch IDs never inflate cumulative time or peak.
+  const dup = computeTimeMetrics([...inputs, inputs[0], inputs[1]], { nowSec: 10000 })
+  assert.equal(dup.dispatchSumSec, 1500)
+  assert.equal(dup.dispatchPeak, 2)
+  assert.equal(dup.dispatchCount, 3)
+})
+
+test('dispatch ranges: intersecting, adjacent, reversed and cross-day clipping stay exact', () => {
+  const adjacent = computeTimeMetrics(
+    [
+      { dispatchId: 'a', startTs: 0, endTs: 10 },
+      { dispatchId: 'b', startTs: 10, endTs: 20 }
+    ],
+    { nowSec: 100 }
+  )
+  assert.equal(adjacent.activeSec, 20)
+  assert.equal(adjacent.waitSec, 0)
+  assert.equal(adjacent.dispatchSumSec, 20)
+  assert.equal(adjacent.dispatchPeak, 1)
+
+  const intersecting = computeTimeMetrics(
+    [
+      { dispatchId: 'x', startTs: 0, endTs: 10 },
+      { dispatchId: 'y', startTs: 5, endTs: 15 },
+      { dispatchId: 'x', startTs: 0, endTs: 10 }
+    ],
+    { nowSec: 100 }
+  )
+  assert.equal(intersecting.activeSec, 15)
+  assert.equal(intersecting.totalSec, 15)
+  assert.equal(intersecting.waitSec, 0)
+  assert.equal(intersecting.dispatchSumSec, 20)
+  assert.equal(intersecting.dispatchPeak, 2)
+  assert.equal(intersecting.dispatchCount, 2)
+
+  const reversed = computeTimeMetrics([{ dispatchId: 'r', startTs: 500, endTs: 400 }], { nowSec: 100 })
+  assert.equal(reversed.totalSec, 0)
+  assert.equal(reversed.activeSec, 0)
+  assert.equal(reversed.dispatchSumSec, 0)
+  assert.equal(reversed.dispatchPeak, 0)
+
+  // A dispatch crossing local midnight is clipped to each day without double counting.
+  const day1Start = Date.UTC(2026, 11, 25, 0, 0) / 1000
+  const day2Start = day1Start + DAY
+  const day3Start = day2Start + DAY
+  const crossDay = [{ dispatchId: 'night', startTs: day2Start - 600, endTs: day2Start + 600 }]
+  const d1 = computeTimeMetrics(crossDay, { nowSec: day3Start, windowStart: day1Start, windowEnd: day2Start })
+  const d2 = computeTimeMetrics(crossDay, { nowSec: day3Start, windowStart: day2Start, windowEnd: day3Start })
+  assert.equal(d1.dispatchSumSec, 600)
+  assert.equal(d1.activeSec, 600)
+  assert.equal(d1.dispatchPeak, 1)
+  assert.equal(d2.dispatchSumSec, 600)
+  assert.equal(d2.activeSec, 600)
+  assert.equal(d2.dispatchPeak, 1)
+  assert.equal((d1.dispatchSumSec ?? 0) + (d2.dispatchSumSec ?? 0), 1200)
+})
+
+test('ongoing dispatches end at the fixed cutoff while terminal missing timestamps never extend to now', () => {
+  const ongoing = computeTimeMetrics(
+    [{ dispatchId: 'on', status: 'dispatched', startTs: 9000, endTs: null, dispatchedAt: 'x', completedAt: null }],
+    { nowSec: 10000 }
+  )
+  assert.equal(ongoing.ongoing, true)
+  assert.equal(ongoing.lastEnd, 10000)
+  assert.equal(ongoing.totalSec, 1000)
+  assert.equal(ongoing.dispatchSumSec, 1000)
+  assert.equal(ongoing.asOf, 10000)
+
+  const terminalMissing = computeTimeMetrics(
+    [{ dispatchId: 'term', status: 'completed', startTs: 9000, endTs: null, dispatchedAt: 'x', completedAt: null }],
+    { nowSec: 20000 }
+  )
+  assert.equal(terminalMissing.ongoing, false)
+  assert.equal(terminalMissing.firstStart, 9000)
+  assert.equal(terminalMissing.lastEnd, null)
+  assert.equal(terminalMissing.totalSec, null)
+  assert.equal(terminalMissing.activeSec, 0)
+  assert.equal(terminalMissing.dispatchSumSec, null)
+
+  const mixed = computeTimeMetrics(
+    [
+      { dispatchId: 'term', status: 'completed', startTs: 9000, endTs: null, dispatchedAt: 'x', completedAt: null },
+      { dispatchId: 'ok', status: 'completed', startTs: 9500, endTs: 10000, dispatchedAt: 'x', completedAt: 'y' }
+    ],
+    { nowSec: 20000 }
+  )
+  assert.equal(mixed.ongoing, false)
+  assert.equal(mixed.lastEnd, 10000)
+  assert.equal(mixed.totalSec, 500)
+  assert.equal(mixed.dispatchSumSec, 500)
+})
+
+function makeRequirementFixture(opts: {
+  evidence?: { proposedAt?: string | number | null; processingStartedAt?: string | number | null; acceptedAt?: string | number | null } | null
+  nowSec: number
+}) {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 25, h, m) / 1000
+  const iso = (s: number) => new Date(s * 1000).toISOString()
+  const runR1 = { id: 'run_r1', objective: 'R1 dev', coordinatorSessionId: null, createdAt: iso(at(9, 10)), updatedAt: iso(at(9, 50)) }
+  const runR2 = { id: 'run_r2', objective: 'R2 review', coordinatorSessionId: null, createdAt: iso(at(9, 40)), updatedAt: iso(at(10, 15)) }
+
+  const tA = makeTask({ id: 'tA', runId: 'run_r1', title: 'A 后端', status: 'completed', createdAt: iso(at(9, 12)), completedAt: iso(at(9, 45)) })
+  const tB = makeTask({ id: 'tB', runId: 'run_r1', title: 'B 前端', status: 'completed', createdAt: iso(at(9, 12)), completedAt: iso(at(9, 35)) })
+  const tC = makeTask({ id: 'tC', runId: 'run_r2', title: 'C 审查', status: 'completed', createdAt: iso(at(9, 42)), completedAt: iso(at(10, 0)) })
+  const tD = makeTask({ id: 'tD', runId: 'run_r2', title: 'D 修复', status: 'completed', createdAt: iso(at(9, 58)), completedAt: iso(at(10, 10)) })
+
+  const mkDisp = (id: string, taskId: string, runId: string, s: number, e: number) =>
+    makeDisp({
+      dispatchId: id,
+      taskId,
+      runId,
+      status: 'completed',
+      dispatchedAt: iso(s),
+      completedAt: iso(e),
+      startTs: s,
+      endTs: e
+    })
+  const dA = mkDisp('dA', 'tA', 'run_r1', at(9, 15), at(9, 45))
+  const dB = mkDisp('dB', 'tB', 'run_r1', at(9, 15), at(9, 35))
+  const dC = mkDisp('dC', 'tC', 'run_r2', at(9, 45), at(10, 0))
+  const dD = mkDisp('dD', 'tD', 'run_r2', at(10, 0), at(10, 10))
+
+  const bundle: LocalRunsBundle = {
+    available: true,
+    note: 'ok',
+    runs: new Map([
+      ['run_r1', runR1],
+      ['run_r2', runR2]
+    ]),
+    tasksByRun: new Map([
+      ['run_r1', [tA, tB]],
+      ['run_r2', [tC, tD]]
+    ]),
+    dispatchesByRun: new Map([
+      ['run_r1', [dA, dB]],
+      ['run_r2', [dC, dD]]
+    ]),
+    dispatchesByTask: new Map([
+      ['tA', [dA]],
+      ['tB', [dB]],
+      ['tC', [dC]],
+      ['tD', [dD]]
+    ]),
+    allDispatches: [dA, dB, dC, dD],
+    boundTerminalByDispatch: new Map()
+  }
+
+  const specs: DiscoveredSpec[] = [
+    {
+      specKey: 'acme/alpha#100',
+      parentIssueNumber: 100,
+      repo: 'acme/alpha',
+      itemNumber: 10,
+      itemTitle: 'Spec Alpha',
+      itemStatus: 'in_progress',
+      itemWaitText: null,
+      itemQuestion: null,
+      itemUpdatedAt: null,
+      ownerName: 'alpha-bot',
+      chatId: 'c1',
+      currentRunId: 'run_r2',
+      historicalRunIds: ['run_r1'],
+      source: 'github_parent',
+      ...(opts.evidence ? { timeEvidence: opts.evidence } : {})
+    }
+  ]
+
+  const host: HostSnapshot = { workspaces: [], agents: [], workspaceAvailable: true, agentAvailable: true, note: '' }
+  const settings = DEFAULT_SETTINGS
+  const dashboard = projectSpecDashboard({
+    botName: 'alpha-bot',
+    repo: 'acme/alpha',
+    specs,
+    coordinationItems: [],
+    ghGraph: null,
+    bundle,
+    tokenResult: emptyTokenResult(),
+    host,
+    localHeadShas: new Map(),
+    availableRuns: [],
+    settings,
+    freshness: makeFreshness(),
+    nowSec: opts.nowSec
+  })
+  return { at, iso, specs, bundle, dashboard, settings, host, nowSec: opts.nowSec }
+}
+
+test('requirement detail names delivery, processing, orchestration and execution durations from the spec sample', () => {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 25, h, m) / 1000
+  const fx = makeRequirementFixture({
+    nowSec: at(11, 0),
+    evidence: {
+      proposedAt: new Date(at(9, 0) * 1000).toISOString(),
+      processingStartedAt: new Date(at(9, 5) * 1000).toISOString(),
+      acceptedAt: new Date(at(10, 30) * 1000).toISOString()
+    }
+  })
+  const lane = fx.dashboard.specs[0]
+  const dm = lane.durationMetrics
+  assert.ok(dm)
+  assert.equal(dm!.scope, 'requirement')
+  assert.equal(dm!.primaryKey, 'delivery')
+  assert.equal(dm!.durations.delivery.durationSec, 90 * 60)
+  assert.equal(dm!.durations.delivery.state, 'complete')
+  assert.equal(dm!.durations.processing.durationSec, 65 * 60)
+  assert.equal(dm!.durations.orchestration.durationSec, 60 * 60)
+  assert.equal(dm!.durations.execution.durationSec, 55 * 60)
+  assert.equal(dm!.durations.execution.start, at(9, 15))
+  assert.equal(dm!.durations.execution.end, at(10, 10))
+  assert.equal(dm!.dispatch.cumulativeSec, 75 * 60)
+  assert.equal(dm!.dispatch.peak, 2)
+  assert.equal(dm!.dispatch.activeSec, 55 * 60)
+  assert.equal(dm!.dispatch.gapSec, 0)
+  assert.equal(dm!.dispatch.avgParallelism, 1.36)
+  assert.equal(dm!.dispatch.count, 4)
+  // Named boundaries remain separately visible.
+  const boundary = (k: string) => dm!.boundaries.find((b) => b.key === k)!
+  assert.equal(boundary('proposed').at, at(9, 0))
+  assert.equal(boundary('processingStart').at, at(9, 5))
+  assert.equal(boundary('runCreated').at, at(9, 10))
+  assert.equal(boundary('firstDispatch').at, at(9, 15))
+  assert.equal(boundary('lastDispatchEnd').at, at(10, 10))
+  assert.equal(boundary('accepted').at, at(10, 30))
+
+  // Timeline (requirement scope) repeats the same numbers.
+  const tl = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: emptyTokenResult(),
+    ghGraph: null,
+    settings: fx.settings,
+    range: 'all',
+    nowSec: fx.nowSec
+  })
+  assert.equal(tl.lanes[0].durations?.durations.delivery.durationSec, 90 * 60)
+  assert.equal(tl.lanes[0].durations?.durations.processing.durationSec, 65 * 60)
+  assert.equal(tl.lanes[0].durations?.durations.orchestration.durationSec, 60 * 60)
+  assert.equal(tl.lanes[0].durations?.durations.execution.durationSec, 55 * 60)
+  assert.equal(tl.lanes[0].durations?.dispatch.cumulativeSec, 75 * 60)
+  assert.equal(tl.lanes[0].durations?.dispatch.peak, 2)
+  assert.equal(tl.summary.dispatchSumSec, 75 * 60)
+  assert.equal(tl.summary.dispatchPeak, 2)
+  assert.equal(tl.summary.avgParallelism, 1.36)
+})
+
+test('missing acceptance falls back to verifiable named durations and single-Run scope stays separate', () => {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 25, h, m) / 1000
+  const fx = makeRequirementFixture({
+    nowSec: at(11, 0),
+    evidence: {
+      proposedAt: new Date(at(9, 0) * 1000).toISOString(),
+      processingStartedAt: new Date(at(9, 5) * 1000).toISOString(),
+      acceptedAt: null
+    }
+  })
+  const dm = fx.dashboard.specs[0].durationMetrics!
+  assert.equal(dm.durations.delivery.durationSec, null)
+  assert.equal(dm.durations.delivery.state, 'missing')
+  assert.equal(dm.durations.delivery.reason, '缺少验收记录')
+  assert.equal(dm.primaryKey, 'processing')
+  assert.equal(dm.durations.processing.durationSec, 65 * 60)
+  assert.equal(dm.durations.orchestration.durationSec, 60 * 60)
+  assert.equal(dm.durations.execution.durationSec, 55 * 60)
+  // The missing acceptance boundary is shown as missing, never guessed.
+  const accepted = dm.boundaries.find((b) => b.key === 'accepted')!
+  assert.equal(accepted.at, null)
+  assert.equal(accepted.missingReason, '缺少验收记录')
+
+  // Single-Run scope: only that Run's executions and orchestration are in scope.
+  const runBundle: LocalRunsBundle = {
+    ...fx.bundle,
+    runs: new Map([['run_r1', fx.bundle.runs.get('run_r1')!]]),
+    tasksByRun: new Map([['run_r1', fx.bundle.tasksByRun.get('run_r1')!]]),
+    dispatchesByRun: new Map([['run_r1', fx.bundle.dispatchesByRun.get('run_r1')!]]),
+    allDispatches: fx.bundle.dispatchesByRun.get('run_r1')!,
+    dispatchesByTask: new Map([
+      ['tA', fx.bundle.dispatchesByTask.get('tA')!],
+      ['tB', fx.bundle.dispatchesByTask.get('tB')!]
+    ])
+  }
+  const runDash = projectRunDashboard({
+    runId: 'run_r1',
+    bundle: runBundle,
+    tokenResult: emptyTokenResult(),
+    host: fx.host,
+    availableRuns: [],
+    settings: fx.settings,
+    freshness: makeFreshness(),
+    nowSec: fx.nowSec
+  })
+  const runLane = runDash.specs[0]
+  const runDm = runLane.durationMetrics!
+  assert.equal(runDm.scope, 'run')
+  assert.equal(runDm.durations.execution.durationSec, 30 * 60)
+  assert.equal(runDm.durations.orchestration.durationSec, 35 * 60)
+  assert.equal(runDm.durations.delivery.state, 'missing')
+  assert.equal(runDm.dispatch.cumulativeSec, 50 * 60)
+  assert.equal(runDm.dispatch.peak, 2)
+  assert.equal(runDm.primaryKey, 'orchestration')
+
+  const tl = projectTimeline({
+    dashboard: runDash,
+    bundle: runBundle,
+    tokenResult: emptyTokenResult(),
+    ghGraph: null,
+    settings: fx.settings,
+    range: 'all',
+    runId: 'run_r1',
+    nowSec: fx.nowSec
+  })
+  assert.equal(tl.lanes[0].durations?.scope, 'run')
+  assert.equal(tl.lanes[0].durations?.durations.execution.durationSec, 30 * 60)
+  assert.equal(tl.summary.dispatchSumSec, 50 * 60)
+  assert.equal(tl.summary.dispatchPeak, 2)
+})
+
+test('pre-first-dispatch wait stays out of dispatch gaps and ongoing or terminal-missing dispatches respect the cutoff', () => {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 25, h, m) / 1000
+  const iso = (s: number) => new Date(s * 1000).toISOString()
+  const mkDisp = (id: string, taskId: string, s: number, e: number | null, status: string) => ({
+    dispatchId: id,
+    taskId,
+    runId: 'r',
+    assigneeSessionId: 's',
+    creatorSessionId: null,
+    status,
+    dispatchedAt: iso(s),
+    completedAt: e === null ? null : iso(e),
+    startTs: s,
+    endTs: e,
+    retryOfDispatchId: null,
+    followUpOfDispatchId: null,
+    worktreeId: null,
+    worktreeName: null,
+    terminalHandle: null,
+    dockModel: null,
+    lastFailure: ''
+  })
+  // Proposed 09:00, processing starts 09:05; first dispatch only at 09:15.
+  // Gap is 09:20–09:30 only (10m); pre-first 15m and post-last wait are excluded.
+  const gapMetric = computeRequirementDurations({
+    scope: 'requirement',
+    evidence: { proposedAt: iso(at(9, 0)), processingStartedAt: iso(at(9, 5)), acceptedAt: null },
+    runCreatedAts: [iso(at(9, 10))],
+    dispatches: [
+      { dispatchId: 'a', status: 'completed', startTs: at(9, 15), endTs: at(9, 20), dispatchedAt: 'x', completedAt: 'y' },
+      { dispatchId: 'b', status: 'completed', startTs: at(9, 30), endTs: at(9, 40), dispatchedAt: 'x', completedAt: 'y' }
+    ],
+    nowSec: at(11, 0)
+  })
+  assert.equal(gapMetric.durations.execution.durationSec, 25 * 60)
+  assert.equal(gapMetric.dispatch.activeSec, 15 * 60)
+  assert.equal(gapMetric.dispatch.gapSec, 10 * 60)
+  assert.equal(gapMetric.dispatch.cumulativeSec, 15 * 60)
+  assert.equal(gapMetric.durations.execution.start, at(9, 15))
+
+  // Ongoing dispatch ends at the fixed asOf passed by the caller (10:00), not the wall clock.
+  const ongoingDisp = mkDisp('d1', 't1', at(9, 15), null, 'dispatched')
+  const ongoingRun = {
+    id: 'r',
+    objective: 'ongoing',
+    coordinatorSessionId: null,
+    createdAt: iso(at(9, 10)),
+    updatedAt: iso(at(10, 0))
+  }
+  const ongoingBundle: LocalRunsBundle = {
+    available: true,
+    note: 'ok',
+    runs: new Map([['r', ongoingRun]]),
+    tasksByRun: new Map([['r', [makeTask({ id: 't1', runId: 'r', title: 'A', status: 'dispatched', completedAt: null })]]]),
+    dispatchesByRun: new Map([['r', [ongoingDisp]]]),
+    dispatchesByTask: new Map([['t1', [ongoingDisp]]]),
+    allDispatches: [ongoingDisp],
+    boundTerminalByDispatch: new Map()
+  }
+  const ongoingDash = projectRunDashboard({
+    runId: 'r',
+    bundle: ongoingBundle,
+    tokenResult: emptyTokenResult(),
+    host: { workspaces: [], agents: [], workspaceAvailable: true, agentAvailable: true, note: '' },
+    availableRuns: [],
+    settings: DEFAULT_SETTINGS,
+    freshness: makeFreshness(),
+    nowSec: at(10, 0)
+  })
+  const od = ongoingDash.specs[0].durationMetrics!
+  assert.equal(od.asOf, at(10, 0))
+  assert.equal(od.durations.execution.state, 'ongoing')
+  assert.equal(od.durations.execution.end, at(10, 0))
+  assert.equal(od.durations.execution.durationSec, 45 * 60)
+  assert.equal(od.durations.execution.asOf, at(10, 0))
+  assert.equal(od.durations.orchestration.durationSec, 50 * 60)
+  assert.equal(od.durations.orchestration.state, 'ongoing')
+  assert.equal(od.dispatch.ongoing, true)
+
+  // Terminal status with missing end must not extend to the cutoff (11:00).
+  const missingDisp = mkDisp('d2', 't2', at(9, 30), null, 'completed')
+  const missingBundle: LocalRunsBundle = {
+    available: true,
+    note: 'ok',
+    runs: new Map([['r2', { ...ongoingRun, id: 'r2' }]]),
+    tasksByRun: new Map([['r2', [makeTask({ id: 't2', runId: 'r2', title: 'B', status: 'completed', completedAt: null })]]]),
+    dispatchesByRun: new Map([['r2', [missingDisp]]]),
+    dispatchesByTask: new Map([['t2', [missingDisp]]]),
+    allDispatches: [missingDisp],
+    boundTerminalByDispatch: new Map()
+  }
+  const missingDash = projectRunDashboard({
+    runId: 'r2',
+    bundle: missingBundle,
+    tokenResult: emptyTokenResult(),
+    host: { workspaces: [], agents: [], workspaceAvailable: true, agentAvailable: true, note: '' },
+    availableRuns: [],
+    settings: DEFAULT_SETTINGS,
+    freshness: makeFreshness(),
+    nowSec: at(11, 0)
+  })
+  const md = missingDash.specs[0].durationMetrics!
+  assert.equal(md.durations.execution.state, 'partial')
+  assert.equal(md.durations.execution.durationSec, null)
+  assert.equal(md.durations.execution.start, at(9, 30))
+  assert.equal(md.durations.execution.end, null)
+  assert.equal(md.dispatch.ongoing, false)
+  assert.equal(md.dispatch.lastEnd, null)
+  assert.equal(md.durations.orchestration.durationSec, null)
 })

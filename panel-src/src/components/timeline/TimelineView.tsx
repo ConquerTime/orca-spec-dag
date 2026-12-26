@@ -17,6 +17,8 @@ import {
   dispatchTip,
   fmtDurLong,
   fmtTok,
+  primaryDurationShort,
+  requirementTimeTip,
   timeMetricsTip,
   timelineRangeLabel,
   tokenBreakdownText,
@@ -333,7 +335,9 @@ export default function TimelineView() {
       visibleNodes,
       laneUnion,
       laneWait,
-      laneTip: `${timeMetricsTip(lane.title, lane.metrics)}${lane.tokens ? `\n${tokenUsageTip(lane.tokens)}` : ''}`,
+      laneTip: `${
+        lane.durations ? requirementTimeTip(lane.title, lane.durations) : timeMetricsTip(lane.title, lane.metrics)
+      }${lane.tokens ? `\n${tokenUsageTip(lane.tokens)}` : ''}`,
       collapsed
     })
   }
@@ -343,15 +347,29 @@ export default function TimelineView() {
       <div className="tl-metric" title="所选范围内全部 Dispatch 区间的并集（并行不重复计时）">
         <Icon name="clock" size={13} />
         <div>
-          <div className="k">总活跃时长</div>
+          <div className="k">活跃执行</div>
           <div className="v">{fmtDurLong(sm.activeSec)}</div>
         </div>
       </div>
-      <div className="tl-metric" title="所选范围内同时活跃的最大 Dispatch 数">
+      <div className="tl-metric" title="所选范围内去重 Dispatch 时长求和（允许并行重叠）">
         <Icon name="layers" size={13} />
         <div>
-          <div className="k">并行峰值</div>
-          <div className="v">{sm.peakConcurrency}</div>
+          <div className="k">累计派发</div>
+          <div className="v">{fmtDurLong(sm.dispatchSumSec)}</div>
+        </div>
+      </div>
+      <div className="tl-metric" title="所选范围内同时活跃的最大 Dispatch 数（同一时刻先结束再开始）">
+        <Icon name="layers" size={13} />
+        <div>
+          <div className="k">派发峰值</div>
+          <div className="v">{sm.dispatchPeak}</div>
+        </div>
+      </div>
+      <div className="tl-metric" title="累计派发时长 ÷ 执行历时">
+        <Icon name="layers" size={13} />
+        <div>
+          <div className="k">派发平均并行度</div>
+          <div className="v">{sm.avgParallelism === null ? '—' : sm.avgParallelism.toFixed(2)}</div>
         </div>
       </div>
       <div
@@ -480,11 +498,12 @@ export default function TimelineView() {
                     <span className="dot-sm" style={{ background: lane.color }} />
                     <span className="tl-lane-name">{lane.shortLabel}</span>
                     <span className="tl-row-metrics">
-                      {lane.metrics.unknown
-                        ? lane.metrics.dispatchCount
-                          ? '未知'
-                          : '无执行'
-                        : fmtDurLong(lane.metrics.activeSec)}
+                      {primaryDurationShort(lane.durations) ||
+                        (lane.metrics.unknown
+                          ? lane.metrics.dispatchCount
+                            ? '未知'
+                            : '无执行'
+                          : fmtDurLong(lane.metrics.activeSec))}
                       {lane.metrics.waitSec ? (
                         <span className="tl-wait-txt"> 等 {fmtDurLong(lane.metrics.waitSec)}</span>
                       ) : null}

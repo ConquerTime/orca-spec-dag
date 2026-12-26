@@ -116,16 +116,86 @@ export type CrossSpecLink = {
 }
 
 export type TimeMetrics = {
+  /** 执行历时：首次有效派发 → 最后一段有效派发结束（`totalSec` 为兼容旧字段名）。 */
   totalSec: number | null
+  /** 活跃执行：派发区间并集，并行不重复计时。 */
   activeSec: number | null
+  /** 派发间空窗 = 执行历时 − 活跃执行；不含首派前等待或验收等待。 */
   waitSec: number | null
+  /** 累计派发时长：去重派发区间裁剪后求和，允许并行重叠。 */
+  dispatchSumSec: number | null
+  /** 派发峰值：同一时刻活跃派发的最大数量，同一时刻先结束再开始。 */
+  dispatchPeak: number
+  /** 派发平均并行度 = 累计派发时长 ÷ 执行历时。 */
+  avgParallelism: number | null
   reworkSec: number | null
   reworkPct: number | null
   dispatchCount: number
   firstStart: number | null
   lastEnd: number | null
+  /** 统计截止时刻；进行中的派发固定以此收尾。 */
+  asOf: number
   ongoing: boolean
   unknown: boolean
+}
+
+export type DurationKey = 'delivery' | 'processing' | 'orchestration' | 'execution'
+
+export type DurationState = 'complete' | 'ongoing' | 'partial' | 'missing' | 'anomalous'
+
+export type NamedDuration = {
+  key: DurationKey
+  label: string
+  start: number | null
+  end: number | null
+  startLabel: string
+  endLabel: string
+  durationSec: number | null
+  state: DurationState
+  asOf: number | null
+  reason: string | null
+}
+
+export type TimeBoundaryKey =
+  | 'proposed'
+  | 'processingStart'
+  | 'runCreated'
+  | 'firstDispatch'
+  | 'lastDispatchEnd'
+  | 'accepted'
+
+export type TimeBoundary = {
+  key: TimeBoundaryKey
+  label: string
+  at: number | null
+  missingReason: string | null
+}
+
+/** 可核实的需求时间记录（秒或可解析时间字符串）；缺失时不得猜测或回退到 GitHub 创建/关闭时间。 */
+export type SpecTimeEvidence = {
+  proposedAt?: string | number | null
+  processingStartedAt?: string | number | null
+  acceptedAt?: string | number | null
+}
+
+export type RequirementTimeMetrics = {
+  scope: 'requirement' | 'run'
+  asOf: number
+  primaryKey: DurationKey | null
+  durations: Record<DurationKey, NamedDuration>
+  boundaries: TimeBoundary[]
+  dispatch: {
+    count: number
+    activeSec: number | null
+    totalSec: number | null
+    gapSec: number | null
+    cumulativeSec: number | null
+    peak: number
+    avgParallelism: number | null
+    firstStart: number | null
+    lastEnd: number | null
+    ongoing: boolean
+  }
 }
 
 export type SubTaskFlags = {
@@ -216,6 +286,8 @@ export type SpecSwimlane = {
   foldMeta: FoldMeta
   hasCycle: boolean
   time?: TimeMetrics
+  timeEvidence?: SpecTimeEvidence
+  durationMetrics?: RequirementTimeMetrics
 }
 
 export type CrossSpecEdge = {
@@ -346,6 +418,8 @@ export type TaskDetailDispatch = {
 }
 
 export type TaskDetailPayload = {
+  /** 详情统计的固定截止时刻（秒），进行中派发以此收尾。 */
+  asOf?: number
   runId: string
   taskId: string
   title: string
@@ -427,6 +501,8 @@ export type CommunicationSession = {
 }
 
 export type DashboardPayload = {
+  /** 本次统计的固定截止时刻（秒）。 */
+  asOf?: number
   mode: ViewMode
   entityKind?: EntityKind
   projectKey?: string | null
@@ -661,11 +737,17 @@ export type TimelineLane = {
   activeSegments: Array<{ s: number; e: number }>
   nodes: TimelineNode[]
   tokens?: TimelineTokenUsage
+  timeEvidence?: SpecTimeEvidence
+  durations?: RequirementTimeMetrics
 }
 
 export type TimelineSummary = {
   activeSec: number
+  /** 兼容旧字段名；当前统计对象为派发，口径等同 `dispatchPeak`。 */
   peakConcurrency: number
+  dispatchSumSec: number
+  dispatchPeak: number
+  avgParallelism: number | null
   avgCycleSec: number | null
   reworkSec: number
   reworkPct: number | null

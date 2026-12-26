@@ -22,14 +22,12 @@ import type {
 import type { TokenCollectionResult } from './tokenTailer.ts'
 import { computeTimelineTokenUsage } from './tokenUsage.ts'
 import {
-  clipRanges,
   clippedActiveSegments,
+  computeRequirementDurations,
   computeTimeMetrics,
   mergeRanges,
   normalizeDispatchTime,
-  peakOverlap,
   toTimedDispatchInput,
-  unionSeconds,
   type TimedDispatchInput,
   type TimeRange
 } from './timeStats.ts'
@@ -137,6 +135,16 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     )
     const laneMetrics = compactMetrics(computeTimeMetrics(laneInputs, { nowSec, windowStart, windowEnd }))
     const laneSegments = clippedActiveSegments(laneInputs, { nowSec, windowStart, windowEnd })
+    const laneDurations = computeRequirementDurations({
+      scope: isRunLane ? 'run' : 'requirement',
+      evidence: lane.timeEvidence,
+      runCreatedAts: laneRunIds.map((rid) => opts.bundle.runs.get(rid)?.createdAt ?? null),
+      taskCompletedAts: laneTasks.map((t) => t.completedAt),
+      dispatches: laneInputs,
+      nowSec,
+      windowStart,
+      windowEnd
+    })
 
     // Map lane tasks onto existing DAG node identities.
     const nodeTasks = new Map<string, LocalTaskRecord[]>()
@@ -305,7 +313,9 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
         dispatchIds: laneDispatches.map((d) => d.dispatchId),
         windowStart,
         windowEnd
-      })
+      }),
+      ...(lane.timeEvidence !== undefined ? { timeEvidence: lane.timeEvidence } : {}),
+      durations: laneDurations
     })
   }
 
@@ -314,25 +324,21 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId))
   )
   const normalized = summaryInputs.map((r) => normalizeDispatchTime(r, nowSec))
-  const validRanges: TimeRange[] = normalized
-    .filter((n): n is typeof n & { start: number; end: number } => !n.invalid && n.start !== null && n.end !== null)
-    .map((n) => ({ start: n.start, end: n.end }))
-  const clippedAll = clipRanges(validRanges, windowStart, windowEnd)
-  const activeSec = round1(unionSeconds(clippedAll))
-  const reworkRanges = clipRanges(
-    normalized
-      .filter((n) => n.rework && !n.invalid && n.start !== null && n.end !== null)
-      .map((n) => ({ start: n.start as number, end: n.end as number })),
-    windowStart,
-    windowEnd
-  )
-  const reworkSec = round1(unionSeconds(reworkRanges))
-  const reworkPct = activeSec > 0 ? round1((reworkSec / activeSec) * 100) : null
+  const summaryMetrics = computeTimeMetrics(summaryInputs, { nowSec, windowStart, windowEnd })
+  const activeSec = summaryMetrics.activeSec ?? 0
+  const reworkSec = summaryMetrics.reworkSec ?? 0
+  const reworkPct = summaryMetrics.reworkPct
+  const dispatchSumSec = summaryMetrics.dispatchSumSec ?? 0
+  const dispatchPeak = summaryMetrics.dispatchPeak
+  const avgParallelism = summaryMetrics.avgParallelism
   const avgCycleSec = cycles.length > 0 ? round1(cycles.reduce((a, b) => a + b, 0) / cycles.length) : null
 
   const summary: TimelineSummary = {
     activeSec,
-    peakConcurrency: peakOverlap(clippedAll),
+    peakConcurrency: dispatchPeak,
+    dispatchSumSec,
+    dispatchPeak,
+    avgParallelism,
     avgCycleSec,
     reworkSec,
     reworkPct,

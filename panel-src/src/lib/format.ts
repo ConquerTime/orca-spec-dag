@@ -1,6 +1,7 @@
 // Pure display formatters and human-readable tooltip copy (migrated from app.js).
 
 import type {
+  RequirementTimeMetrics,
   StepCategory,
   TimeMetrics,
   TimelineDispatch,
@@ -172,8 +173,12 @@ export function nodeTimeTip(t: TimeMetrics | null | undefined): string {
   if (!t) return ''
   if (t.unknown) return t.dispatchCount ? '\n耗时：未知（缺少时间戳）' : ''
   if (t.activeSec === null) return ''
-  const parts = [`活跃 ${fmtDurLong(t.activeSec)}`, `总历时 ${fmtDurLong(t.totalSec)}`]
-  if (t.waitSec) parts.push(`等待 ${fmtDurLong(t.waitSec)}`)
+  const parts = [`活跃 ${fmtDurLong(t.activeSec)}`, `执行 ${fmtDurLong(t.totalSec)}`]
+  if (t.dispatchSumSec !== null && t.dispatchSumSec !== undefined) {
+    parts.push(`累计派发 ${fmtDurLong(t.dispatchSumSec)}`)
+  }
+  if (t.dispatchPeak) parts.push(`派发峰值 ${t.dispatchPeak}`)
+  if (t.waitSec) parts.push(`派发间空窗 ${fmtDurLong(t.waitSec)}`)
   if (t.reworkPct !== null) parts.push(`返工 ${t.reworkPct}%`)
   return `\n耗时：${parts.join(' · ')}`
 }
@@ -205,10 +210,43 @@ export function dispatchTip(t: TimelineTask, d: TimelineDispatch): string {
 export function timeMetricsTip(title: string, m: TimeMetrics | null | undefined): string {
   if (!m) return title
   if (m.unknown) return `${title}\n时间：${m.dispatchCount ? '未知（缺少时间戳）' : '无执行记录'}`
-  const parts = [`活跃 ${fmtDurLong(m.activeSec)}`, `总历时 ${fmtDurLong(m.totalSec)}`]
-  if (m.waitSec) parts.push(`等待 ${fmtDurLong(m.waitSec)}`)
+  const parts = [`活跃 ${fmtDurLong(m.activeSec)}`, `执行历时 ${fmtDurLong(m.totalSec)}`]
+  if (m.dispatchSumSec !== null && m.dispatchSumSec !== undefined) {
+    parts.push(`累计派发 ${fmtDurLong(m.dispatchSumSec)}`)
+  }
+  if (m.dispatchPeak) parts.push(`派发峰值 ${m.dispatchPeak}`)
+  if (m.avgParallelism !== null && m.avgParallelism !== undefined) {
+    parts.push(`派发平均并行度 ${m.avgParallelism.toFixed(2)}`)
+  }
+  if (m.waitSec) parts.push(`派发间空窗 ${fmtDurLong(m.waitSec)}`)
   if (m.reworkSec) parts.push(`返工 ${fmtDurLong(m.reworkSec)}${m.reworkPct !== null ? ` (${m.reworkPct}%)` : ''}`)
   parts.push(`Dispatch ${m.dispatchCount}`)
-  const span = `${m.firstStart !== null ? fmtAbsTs(m.firstStart, true) : '—'} → ${m.lastEnd !== null ? fmtAbsTs(m.lastEnd, true) : '—'}${m.ongoing ? ' (进行中)' : ''}`
+  const span = `${m.firstStart !== null ? fmtAbsTs(m.firstStart, true) : '—'} → ${m.lastEnd !== null ? fmtAbsTs(m.lastEnd, true) : '—'}${m.ongoing ? ' (进行中·截至截止时刻)' : ''}`
   return `${title}\n起止：${span}\n${parts.join(' · ')}`
+}
+
+export function primaryDurationShort(m: RequirementTimeMetrics | null | undefined): string {
+  if (!m || !m.primaryKey) return ''
+  const d = m.durations[m.primaryKey]
+  if (d.durationSec === null) return ''
+  const suffix = d.state === 'ongoing' ? '·截至' : d.state === 'partial' ? '·部分' : d.state === 'anomalous' ? '·逆序' : ''
+  return `${d.label.replace('Agent ', '')} ${fmtDurLong(d.durationSec)}${suffix}`
+}
+
+export function requirementTimeTip(title: string, m: RequirementTimeMetrics | null | undefined): string {
+  if (!m) return title
+  const lines = [title, `范围：${m.scope === 'run' ? '单 Run' : '需求 · 全部关联 Run'} · 截至 ${fmtAbsTs(m.asOf, true)}`]
+  for (const key of ['delivery', 'processing', 'orchestration', 'execution'] as const) {
+    const d = m.durations[key]
+    const start = d.start !== null ? fmtAbsTs(d.start, true) : '—'
+    const end = d.end !== null ? fmtAbsTs(d.end, true) : '—'
+    const val =
+      d.durationSec === null
+        ? '—'
+        : `${fmtDurLong(d.durationSec)}${d.state === 'ongoing' ? '（截至）' : d.state === 'partial' ? '（部分）' : d.state === 'anomalous' ? '（逆序）' : ''}`
+    lines.push(`${d.label}：${val} · ${d.startLabel} ${start} → ${d.endLabel} ${end}${d.reason ? ` · ${d.reason}` : ''}`)
+  }
+  lines.push(`活跃执行 ${fmtDurLong(m.dispatch.activeSec)} · 累计派发 ${fmtDurLong(m.dispatch.cumulativeSec)} · 派发间空窗 ${fmtDurLong(m.dispatch.gapSec)}`)
+  lines.push(`派发峰值 ${m.dispatch.peak} · 平均并行度 ${m.dispatch.avgParallelism === null ? '—' : m.dispatch.avgParallelism.toFixed(2)} · Dispatch ${m.dispatch.count}`)
+  return lines.join('\n')
 }
