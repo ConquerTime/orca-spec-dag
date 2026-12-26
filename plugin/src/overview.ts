@@ -5,6 +5,7 @@
 import type { GhRepoGraph } from './githubSync.ts'
 import type { LocalDispatchRecord, LocalRunsBundle } from './localOrchestration.ts'
 import { classifyStep, compileReworkRegex } from './projection.ts'
+import { aggregateQualitySummaries, computeRequirementQuality } from './quality.ts'
 import type {
   DashboardPayload,
   DurationState,
@@ -394,6 +395,15 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     const workerTokens = lane?.tokens?.bucket.total ?? 0
     const coordinatorTokens = lane?.coordinator?.bucket.total ?? 0
     const turns = lane?.tokens?.bucket.turns ?? 0
+    const specTasks = (specRunIds.get(spec.specKey) ?? []).flatMap((rid) => opts.bundle.tasksByRun.get(rid) ?? [])
+    const quality = computeRequirementQuality({
+      lane: spec,
+      tasks: specTasks,
+      bundle: opts.bundle,
+      tokenResult: opts.tokenResult,
+      ghGraph: opts.ghGraph,
+      settings: opts.settings
+    }).summary
     const req: OverviewRequirement = {
       specKey: spec.specKey,
       title: spec.title,
@@ -429,7 +439,8 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
       pendingHumanReasons: pendingReasons,
       anomalyCount: anomalies.length,
       anomalies,
-      deliveredInWindow: delivered
+      deliveredInWindow: delivered,
+      quality
     }
     rawRequirements.push({ req, order: idx })
   })
@@ -527,7 +538,8 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     turns: bucket?.turns ?? 0,
     waitingHumanCount: dashboard.summary.waitingHumanCount,
     anomalyCount: attention.length,
-    coverage
+    coverage,
+    quality: aggregateQualitySummaries(requirements.map((r) => r.quality))
   }
 
   // Trend buckets: attributed Worker token events, completed subtasks and unioned rework time.

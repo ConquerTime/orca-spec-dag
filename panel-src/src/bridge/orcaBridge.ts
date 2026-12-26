@@ -11,6 +11,7 @@ import type {
   OverviewPayload,
   PendingFocus,
   PluginSettings,
+  RequirementDetailPayload,
   ProjectsListResponse,
   SnapshotCreateResponse,
   SnapshotQueryResponse,
@@ -42,6 +43,10 @@ export type PreviewData = {
   projects?: ProjectsListResponse | null
   dashboard?: DashboardPayload | null
   overview?: OverviewPayload | null
+  /** Offline-preview material for the standalone requirement detail page. */
+  detail?: RequirementDetailPayload | null
+  /** Offline-preview helper to open the standalone requirement detail page directly. */
+  openDetail?: boolean
   steps?: SpecStepsPayload | null
   taskDetails?: Record<string, TaskDetailPayload>
   settings?: Partial<PluginSettings>
@@ -118,6 +123,10 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
   if (name === 'overview.load') {
     if (!preview.overview) throw new Error('预览模式未提供总览数据')
     return preview.overview
+  }
+  if (name === 'requirement.detail') {
+    if (!preview.detail) throw new Error('预览模式未提供需求详情数据')
+    return preview.detail
   }
   if (name === 'timeline.load') {
     if (preview.timeline) return preview.timeline

@@ -313,10 +313,26 @@ function RequirementRow({ req }: { req: OverviewRequirement }) {
             {req.counts.completed}/{req.counts.total}
           </span>
         </div>
+        <div className="ov-metric" title={req.quality.note}>
+          <span className="ov-metric-k">一次通过（同口径）</span>
+          <span className="ov-metric-v emerald">
+            {req.quality.firstPassPct !== null
+              ? `${req.quality.firstPassPct}% · ${req.quality.numerator}/${req.quality.denominator}`
+              : `— · ${req.quality.numerator}/${req.quality.denominator}`}
+          </span>
+        </div>
       </div>
       <div className="ov-req-actions">
         <button
           className="ov-btn"
+          data-ov-open-detail={req.specKey}
+          type="button"
+          onClick={() => void dashboardActions.openRequirementDetail(req.specKey)}
+        >
+          <Icon name="eye" size={11} /> 查看详情
+        </button>
+        <button
+          className="ov-btn subtle"
           data-ov-open-graph={req.specKey}
           type="button"
           onClick={() => void dashboardActions.openSpecGraph(req.specKey)}
@@ -526,6 +542,23 @@ export default function OverviewView() {
                     <span>协调者估算 {fmtTok(ov.summary.coordinatorTokens)}（单列）</span>
                     <span>
                       覆盖率 {ov.summary.coverage.tokenCoveragePct}% · {ov.summary.turns} 轮
+                    </span>
+                  </div>
+                </div>
+                <div className="ov-card" data-ov-summary-quality="1">
+                  <div className="ov-card-title">一次通过（同口径）</div>
+                  <div className="ov-card-main emerald">
+                    {ov.summary.quality.firstPassPct !== null ? `${ov.summary.quality.firstPassPct}%` : '—'}
+                  </div>
+                  <div className="ov-card-rows">
+                    <span title={ov.summary.quality.note}>
+                      首轮验收可通过 {ov.summary.quality.numerator}/{ov.summary.quality.denominator}
+                    </span>
+                    <span>
+                      未验收 {ov.summary.quality.unacceptedCount} · 历史缺失 {ov.summary.quality.missingAcceptanceCount}（不计入分母）
+                    </span>
+                    <span>
+                      确认修复 {ov.summary.quality.fixes} 次 · 审查 {ov.summary.quality.reviewRounds} 轮
                     </span>
                   </div>
                 </div>
