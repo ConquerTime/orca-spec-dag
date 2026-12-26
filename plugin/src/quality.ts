@@ -11,6 +11,7 @@ import type {
   PluginSettings,
   QualityFirstPass,
   QualityFirstResult,
+  QualityReopenState,
   QualityStepItem,
   QualitySummary,
   QualityTestState,
@@ -455,6 +456,44 @@ function aggregateFinalState(nodes: SpecSwimlane['nodes']): NodeStatus {
   if (nodes.some((n) => n.status === 'in_progress')) return 'in_progress'
   if (nodes.some((n) => n.status === 'ready')) return 'ready'
   return 'pending'
+}
+
+export type TaskQualityProjection = {
+  unitKey: string
+  firstResult: QualityFirstResult
+  firstPass: QualityFirstPass
+  reopened: QualityReopenState
+  reopenNote: string
+}
+
+/** Map each task (`runId::taskId`) to the delivery-unit quality it belongs to. */
+export function projectTaskQuality(input: QualityBuildInput): Map<string, TaskQualityProjection> {
+  const quality = computeRequirementQuality(input)
+  const out = new Map<string, TaskQualityProjection>()
+  const unitNodes = input.lane.nodes.filter((n) => !n.isSpecLevelSlot)
+  const hasSubIssueNodes = unitNodes.some((n) => n.issueNumber !== null)
+  const unitByNode = new Map(quality.units.map((u) => [u.nodeId, u]))
+  const attach = (tasks: LocalTaskRecord[], nodeId: string): void => {
+    const unit = unitByNode.get(nodeId)
+    if (!unit) return
+    for (const t of tasks) {
+      out.set(`${t.runId}::${t.id}`, {
+        unitKey: `${input.lane.specKey}::${unit.nodeId}`,
+        firstResult: unit.firstResult,
+        firstPass: unit.firstPass,
+        reopened: unit.reopened,
+        reopenNote: unit.reopenNote
+      })
+    }
+  }
+  if (hasSubIssueNodes) {
+    const nodeTasks = mapNodeTasks(input.lane, input.tasks, input.bundle, input.ghGraph)
+    for (const [nodeId, list] of nodeTasks) attach(list, nodeId)
+  } else {
+    const unit = quality.units[0]
+    if (unit) attach(input.tasks, unit.nodeId)
+  }
+  return out
 }
 
 export function computeRequirementQuality(input: QualityBuildInput): RequirementQuality {

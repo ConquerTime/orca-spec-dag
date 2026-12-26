@@ -69,6 +69,7 @@ import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { buildOverview } from './overview.ts'
 import { buildComparison, type ComparisonTaskInput } from './comparison.mjs'
 import { buildRequirementDetail } from './requirementDetail.ts'
+import { projectTaskQuality } from './quality.ts'
 import { projectTimeline } from './timeline.ts'
 import { buildSnapshotData } from './snapshotCore.ts'
 import {
@@ -130,7 +131,6 @@ import {
   type TailerEnv,
   type TokenCollectionResult
 } from './tokenTailer.ts'
-import { computeTimelineTokenUsage } from './tokenUsage.ts'
 
 const MAX_POST_BYTES = 200 * 1024
 const DEFAULT_WATCH_DEBOUNCE_MS = 1500
@@ -1410,6 +1410,15 @@ export function createWorkerRuntime(
       const scopeSessionIds = new Set<string>()
       for (const spec of ctx.dashboard.specs) {
         const runIds = [spec.currentRunId, ...spec.historicalRunIds].filter((x): x is string => Boolean(x))
+        const specTasks = runIds.flatMap((rid) => ctx.bundle.tasksByRun.get(rid) ?? [])
+        const qualityByTask = projectTaskQuality({
+          lane: spec,
+          tasks: specTasks,
+          bundle: ctx.bundle,
+          tokenResult: ctx.tokenResult,
+          ghGraph: ctx.ghGraph,
+          settings
+        })
         for (const rid of runIds) {
           for (const task of ctx.bundle.tasksByRun.get(rid) ?? []) {
             if (!task.id) continue
@@ -1440,28 +1449,41 @@ export function createWorkerRuntime(
             const dispatches = ds.map((d) => {
               const metric = ctx.tokenResult.byDispatch.get(d.dispatchId)
               if (metric?.sessionId) scopeSessionIds.add(metric.sessionId)
-              const usage = computeTimelineTokenUsage(ctx.tokenResult, {
-                dispatchIds: [d.dispatchId],
-                windowStart: null,
-                windowEnd: null
-              })
-              const noMetric = !metric || metric.detail === 'missing' || metric.provenance === 'unknown_missing'
-              const summaryOnly = !noMetric && (metric?.detail === 'summary_only' || !metric?.events)
-              const tokensMissing = noMetric || usage.status === 'unknown'
-              const tokens = tokensMissing ? null : usage.bucket.total
+              const dc = dispatchClassById.get(d.dispatchId)
+              const tokenDetail: 'events' | 'summary_only' | 'missing' =
+                !metric || metric.detail === 'missing' || metric.provenance === 'unknown_missing'
+                  ? 'missing'
+                  : metric.detail === 'summary_only' || !Array.isArray(metric.events)
+                    ? 'summary_only'
+                    : 'events'
+              const tokenEvents =
+                tokenDetail === 'events'
+                  ? (metric?.events ?? []).map((ev) => ({
+                      key: ev.key ?? null,
+                      t: ev.t,
+                      input: ev.input,
+                      output: ev.output,
+                      cacheRead: ev.cacheRead,
+                      cacheWrite: ev.cacheWrite
+                    }))
+                  : []
               return {
                 dispatchId: d.dispatchId,
                 startTs: d.startTs,
                 endTs: d.endTs,
                 status: d.status,
-                tokens,
-                tokensPartial: !tokensMissing && Boolean(summaryOnly),
-                model: metric?.model || usage.bucket.primaryModel || d.dockModel || null,
-                agent: metric?.provider || 'unknown',
-                isRework: Boolean(dispatchClassById.get(d.dispatchId)?.isRework),
-                retryOrFollowUp: Boolean(d.retryOfDispatchId || d.followUpOfDispatchId)
+                model: metric?.model || metric?.usage?.primaryModel || d.dockModel || null,
+                agent: metric?.provider && metric.provider !== 'unknown' ? metric.provider : null,
+                isRework: Boolean(dc?.isRework),
+                retryOrFollowUp: Boolean(d.retryOfDispatchId || d.followUpOfDispatchId),
+                workload: dc?.workload ?? 'unknown',
+                tokenDetail,
+                tokenEvents,
+                eventSessionKey: metric?.sessionId ?? null,
+                summaryTotal: tokenDetail === 'summary_only' ? metric?.usage?.total ?? null : null
               }
             })
+            const qp = qualityByTask.get(taskKey)
             tasks.push({
               taskKey,
               runId: rid,
@@ -1471,6 +1493,15 @@ export function createWorkerRuntime(
               depsCount: task.deps.length,
               taskType: cls.category,
               isRework: cls.isRework,
+              qualityUnit: qp
+                ? {
+                    key: qp.unitKey,
+                    firstResult: qp.firstResult,
+                    firstPass: qp.firstPass,
+                    reopened: qp.reopened,
+                    reopenNote: qp.reopenNote
+                  }
+                : null,
               dispatches,
               statsVersion: task.statsVersion ?? null
             })

@@ -40,13 +40,16 @@ const STRATEGY_LABELS: Record<ComparisonStrategy, string> = {
   single_pass: '单派发直通',
   multi_dispatch: '多派发推进',
   retry_rework: '重试/返工修复',
+  sync_collaboration: '协作同步',
   no_dispatch: '未派发',
   unknown: '未知'
 }
 
 const METRIC_LABELS: Record<string, string> = {
-  durationMedian: '中位耗时',
-  durationP90: 'P90 耗时',
+  durationMedian: '实际历时中位数',
+  durationP90: '实际历时 P90',
+  dispatchSumMedian: '累计派发中位数',
+  dispatchSumP90: '累计派发 P90',
   tokensMedian: 'Token 中位数',
   tokensP90: 'Token P90',
   firstPass: '一次通过',
@@ -352,40 +355,48 @@ function GroupResultCard({ group }: { group: ComparisonGroupResult }) {
       </div>
       <div className="ov-compare-metrics" data-ov-compare-metrics={group.key}>
         <div className="ov-compare-metric">
-          <span className="k">中位耗时</span>
+          <span className="k">实际历时中位数</span>
           <span className="v" data-ov-compare-value={`${group.key}:durationMedian`}>
             {fmtDurLong(group.durationSec.median)}
           </span>
           <span className="s">P90 {fmtDurLong(group.durationSec.p90)} · n={group.durationSec.count}</span>
+          <span className="s" data-ov-compare-value={`${group.key}:dispatchSumMedian`}>
+            累计派发中位 {fmtDurLong(group.dispatchSumSec.median)} · P90 {fmtDurLong(group.dispatchSumSec.p90)}
+          </span>
         </div>
         <div className="ov-compare-metric">
-          <span className="k">Token 中位数</span>
+          <span className="k">Token 中位数（按事件裁剪）</span>
           <span className="v" data-ov-compare-value={`${group.key}:tokensMedian`}>
             {fmtTok(group.tokens.median)}
           </span>
           <span className="s">P90 {fmtTok(group.tokens.p90)} · n={group.tokens.count}</span>
         </div>
-        <div className="ov-compare-metric">
-          <span className="k">一次通过</span>
+        <div className="ov-compare-metric" title={group.firstPass.note || undefined}>
+          <span className="k">一次通过（业务单元）</span>
           <span className="v" data-ov-compare-value={`${group.key}:firstPass`}>
-            {fmtPctCell(group.firstPass.pct, group.firstPass.numerator, group.firstPass.denominator)}
+            {group.firstPass.pct === null ? '未知' : fmtPctCell(group.firstPass.pct, group.firstPass.numerator, group.firstPass.denominator)}
           </span>
+          <span className="s">
+            可确认 {group.firstPass.numerator}/{group.firstPass.denominator} · 未知单元 {group.firstPassUnknownUnits}
+          </span>
+          {group.firstPass.note ? <span className="s">{group.firstPass.note}</span> : null}
         </div>
         <div className="ov-compare-metric">
-          <span className="k">失败</span>
+          <span className="k">失败（终态任务）</span>
           <span className="v" data-ov-compare-value={`${group.key}:failedRate`}>
-            {fmtPctCell(group.failed.rate.pct, group.failed.count, group.includedCount)}
+            {fmtPctCell(group.failed.rate.pct, group.failed.count, group.qualityTaskCount)}
           </span>
-          <span className="s">失败派发 {group.failedDispatches}</span>
+          <span className="s">失败派发 {group.failedDispatches} · 不因缺用量隐藏失败</span>
         </div>
         <div className="ov-compare-metric">
-          <span className="k">返工</span>
+          <span className="k">返工（已确认派发）</span>
           <span className="v" data-ov-compare-value={`${group.key}:reworkRate`}>
-            {fmtPctCell(group.rework.rate.pct, group.rework.count, group.includedCount)}
+            {fmtPctCell(group.rework.rate.pct, group.rework.count, group.qualityTaskCount)}
           </span>
+          <span className="s">仅按确认返工派发，不因多次派发整项判返工</span>
         </div>
         <div className="ov-compare-metric">
-          <span className="k">重开</span>
+          <span className="k">重开（业务单元）</span>
           <span className="v" data-ov-compare-value={`${group.key}:reopenRate`} title={group.reopen.note}>
             {reopenPct !== null ? `${reopenPct}% · ${group.reopen.reopened}/${group.reopen.recorded}` : '未知'}
           </span>
@@ -418,14 +429,20 @@ function GroupResultCard({ group }: { group: ComparisonGroupResult }) {
                 {s.taskKey} · {s.taskTypeLabel} · 依赖 {s.depsCount}
               </span>
               <span>
-                {fmtDurLong(s.durationSec)} · {s.tokens !== null ? fmtTok(s.tokens) : '未知'} Token ·{' '}
+                实际历时 {fmtDurLong(s.durationSec)} · 累计派发 {fmtDurLong(s.dispatchSumSec)} · {s.tokens !== null ? fmtTok(s.tokens) : '未知'} Token ·{' '}
                 {s.models.join('、') || '模型未知'} / {s.agents.join('、') || 'Agent 未知'} · {s.strategyLabel}
               </span>
               <span className="ov-compare-sample-flags">
                 {s.incomplete ? <span className="tag tag-orange">未完成</span> : null}
                 {s.failed ? <span className="tag tag-failed">失败</span> : null}
                 {s.rework ? <span className="tag tag-orange">返工</span> : null}
-                {s.firstPass ? <span className="tag tag-completed">一次通过</span> : <span className="tag tag-neutral">{s.firstPassReason}</span>}
+                {s.firstPass === null ? (
+                  <span className="tag tag-orange">一次通过未知：{s.firstPassReason}</span>
+                ) : s.firstPass ? (
+                  <span className="tag tag-completed">一次通过</span>
+                ) : (
+                  <span className="tag tag-neutral">{s.firstPassReason}</span>
+                )}
                 {s.reopened === null ? <span className="tag tag-neutral" title={s.reopenNote}>重开未知</span> : null}
                 {!s.included ? (
                   <span className="tag tag-orange">排除：{s.exclusionReasons.join('、') || '未知原因'}</span>

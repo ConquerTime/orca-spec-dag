@@ -2,6 +2,10 @@ import type {
   ComparisonGroupInput,
   ComparisonPayload,
   ComparisonStrategy,
+  DispatchWorkload,
+  QualityFirstPass,
+  QualityFirstResult,
+  QualityReopenState,
   StepCategory
 } from './protocol.ts'
 
@@ -10,17 +14,37 @@ export declare const COMPARISON_MIN_SAMPLES: number
 export declare const COMPARISON_STRATEGY_LABELS: Record<ComparisonStrategy, string>
 export declare const COMPARISON_STRATEGIES: ComparisonStrategy[]
 
+export type ComparisonTokenEvent = {
+  key?: string | null
+  t: number | null
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+}
+
 export type ComparisonDispatchInput = {
   dispatchId: string
   startTs: number | null
   endTs: number | null
   status: string
-  tokens: number | null
-  tokensPartial: boolean
   model: string | null
   agent: string | null
   isRework: boolean
   retryOrFollowUp: boolean
+  workload?: DispatchWorkload
+  tokenDetail: 'events' | 'summary_only' | 'missing'
+  tokenEvents?: ComparisonTokenEvent[]
+  eventSessionKey?: string | null
+  summaryTotal?: number | null
+}
+
+export type ComparisonQualityUnitInput = {
+  key: string
+  firstResult: QualityFirstResult
+  firstPass: QualityFirstPass
+  reopened: QualityReopenState
+  reopenNote?: string | null
 }
 
 export type ComparisonTaskInput = {
@@ -32,6 +56,7 @@ export type ComparisonTaskInput = {
   depsCount: number
   taskType: StepCategory
   isRework: boolean
+  qualityUnit?: ComparisonQualityUnitInput | null
   dispatches: ComparisonDispatchInput[]
   statsVersion?: string | null
   reopened?: boolean | null

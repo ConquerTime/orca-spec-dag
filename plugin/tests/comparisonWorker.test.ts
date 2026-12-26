@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createWorkerRuntime, type WorkerRuntimeController } from '../src/worker.ts'
-import type { ComparisonPayload, SnapshotCreateResponse } from '../src/protocol.ts'
+import type { ComparisonLoadInput, ComparisonPayload, SnapshotCreateResponse } from '../src/protocol.ts'
 
 type SqliteDb = {
   exec(sql: string): void
@@ -38,6 +38,21 @@ function fileHash(path: string): string {
   return createHash('sha256').update(readFileSync(path, 'utf8')).digest('hex')
 }
 
+type SeedDef = {
+  runId: string
+  taskId: string
+  dispatchId?: string
+  title: string
+  status: string
+  start: number
+  end: number
+  tokens?: number | null
+  model?: string
+  events?: Array<{ at: number; input: number }>
+  noLog?: boolean
+  deps?: string[]
+}
+
 function seedComparisonEnv(root: string) {
   const sqlite = getSqlite()
   if (!sqlite) return null
@@ -61,28 +76,38 @@ function seedComparisonEnv(root: string) {
   `)
   const insRun = oconn.prepare('INSERT INTO runs VALUES (?,?,?,?,?)')
   insRun.run('run_r1', 'Alpha R1 baseline', 'sess-coord', iso(at(9, 0)), iso(at(9, 50)))
-  insRun.run('run_r2', 'Alpha R2 optimized', 'sess-coord', iso(at(9, 50)), iso(at(10, 20)))
+  insRun.run('run_r2', 'Alpha R2 candidate', 'sess-coord', iso(at(10, 0)), iso(at(10, 30)))
+
+  const defs: SeedDef[] = [
+    { runId: 'run_r1', taskId: 'task_a1', dispatchId: 'ctx_a1', title: '#101@dev 基线任务一', status: 'completed', start: at(9, 15), end: at(9, 25), tokens: 1000 },
+    { runId: 'run_r1', taskId: 'task_a2', dispatchId: 'ctx_a2', title: '#101@dev 基线任务二', status: 'completed', start: at(9, 15), end: at(9, 35), tokens: 2000 },
+    { runId: 'run_r1', taskId: 'task_a3', dispatchId: 'ctx_a3', title: '#101@dev 基线任务三', status: 'completed', start: at(9, 15), end: at(9, 45), tokens: 3000 },
+    { runId: 'run_r1', taskId: 'task_a_acc', title: '#101@accept 验收', status: 'completed', start: at(9, 46), end: at(9, 49), tokens: null },
+    {
+      runId: 'run_r1',
+      taskId: 'task_cross',
+      dispatchId: 'ctx_cross',
+      title: '#103@dev 跨窗任务',
+      status: 'completed',
+      start: at(9, 20),
+      end: at(9, 40),
+      tokens: 1000,
+      model: 'window-m',
+      events: [
+        { at: at(9, 25), input: 600 },
+        { at: at(9, 35), input: 400 }
+      ]
+    },
+    { runId: 'run_r2', taskId: 'task_b1', dispatchId: 'ctx_b1', title: '#102@dev 优化任务一', status: 'failed', start: at(10, 0), end: at(10, 2), tokens: 300, deps: ['dep_x', 'dep_y'] },
+    { runId: 'run_r2', taskId: 'task_b2', dispatchId: 'ctx_b2', title: '#102@dev 优化任务二', status: 'failed', start: at(10, 0), end: at(10, 3), tokens: 400, deps: ['dep_x', 'dep_y'] },
+    { runId: 'run_r2', taskId: 'task_b3', dispatchId: 'ctx_b3', title: '#102@dev 优化任务三（缺日志）', status: 'failed', start: at(10, 0), end: at(10, 4), tokens: null, noLog: true, deps: ['dep_x', 'dep_y'] },
+    { runId: 'run_r2', taskId: 'task_unacc', dispatchId: 'ctx_unacc', title: '#105@dev 完成未确认任务', status: 'completed', start: at(10, 10), end: at(10, 12), tokens: 500, model: 'other-m' }
+  ]
+
   const insTask = oconn.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)')
   const insDisp = oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)')
   const insWd = oconn.prepare('INSERT INTO worker_dispatches VALUES (?,?,?,?,?)')
   const insDock = oconn.prepare('INSERT INTO worker_dock_facts VALUES (?,?)')
-  const defs: Array<{
-    runId: string
-    taskId: string
-    dispatchId: string
-    title: string
-    status: string
-    start: number
-    end: number
-    tokens: number
-  }> = [
-    { runId: 'run_r1', taskId: 'task_a1', dispatchId: 'ctx_a1', title: '#1@dev 基线任务一', status: 'completed', start: at(9, 15), end: at(9, 25), tokens: 1000 },
-    { runId: 'run_r1', taskId: 'task_a2', dispatchId: 'ctx_a2', title: '#2@dev 基线任务二', status: 'completed', start: at(9, 15), end: at(9, 35), tokens: 2000 },
-    { runId: 'run_r1', taskId: 'task_a3', dispatchId: 'ctx_a3', title: '#3@dev 基线任务三', status: 'completed', start: at(9, 15), end: at(9, 45), tokens: 3000 },
-    { runId: 'run_r2', taskId: 'task_b1', dispatchId: 'ctx_b1', title: '#4@review 优化任务一', status: 'failed', start: at(10, 0), end: at(10, 2), tokens: 300 },
-    { runId: 'run_r2', taskId: 'task_b2', dispatchId: 'ctx_b2', title: '#5@review 优化任务二', status: 'failed', start: at(10, 0), end: at(10, 3), tokens: 400 },
-    { runId: 'run_r2', taskId: 'task_b3', dispatchId: 'ctx_b3', title: '#6@review 优化任务三', status: 'failed', start: at(10, 0), end: at(10, 4), tokens: 500 }
-  ]
   for (const def of defs) {
     insTask.run(
       def.taskId,
@@ -92,14 +117,15 @@ function seedComparisonEnv(root: string) {
       null,
       'Spec #100',
       def.status,
-      '["task_missing_dep"]',
+      JSON.stringify(def.deps ?? []),
       'ok',
       iso(def.start - 120),
       iso(def.end)
     )
+    if (!def.dispatchId) continue
     insDisp.run(def.dispatchId, def.runId, def.taskId, `sid-${def.taskId}`, null, def.status, iso(def.start), iso(def.end), null, null, null)
     insWd.run(def.dispatchId, `repo1::/work/alpha-${def.dispatchId}`, `term-${def.dispatchId}`, null, iso(def.start - 60))
-    insDock.run(def.dispatchId, 'claude-m')
+    insDock.run(def.dispatchId, def.model || 'claude-m')
   }
   oconn.close()
 
@@ -107,11 +133,12 @@ function seedComparisonEnv(root: string) {
   sconn.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)')
   const insSession = sconn.prepare('INSERT INTO agent_session_records VALUES (?,?)')
   for (const def of defs) {
+    if (def.taskId === 'task_a_acc') continue
     insSession.run(
       `sid-${def.taskId}`,
       JSON.stringify({
         provider: 'claude',
-        options: { model: 'claude-m' },
+        options: { model: def.model || 'claude-m' },
         providerHandleChain: [{ handle: { sessionId: `csid-sid-${def.taskId}` } }]
       })
     )
@@ -127,19 +154,25 @@ function seedComparisonEnv(root: string) {
   sconn.close()
 
   for (const def of defs) {
-    const mid = Math.round((def.start + def.end) / 2)
-    const row = JSON.stringify({
-      type: 'assistant',
-      requestId: `req-${def.dispatchId}`,
-      timestamp: iso(mid),
-      message: {
-        id: `msg-${def.dispatchId}`,
-        model: 'claude-m',
-        usage: { input_tokens: def.tokens, output_tokens: 0, cache_read_input_tokens: 0 }
-      }
-    })
-    writeFileSync(join(claudeDir, `csid-sid-${def.taskId}.jsonl`), row + '\n', 'utf8')
+    if (def.taskId === 'task_a_acc' || def.noLog || !def.dispatchId) continue
+    const model = def.model || 'claude-m'
+    const rows = (def.events ?? [{ at: Math.round((def.start + def.end) / 2), input: def.tokens ?? 0 }])
+      .map((ev, idx) =>
+        JSON.stringify({
+          type: 'assistant',
+          requestId: `req-${def.dispatchId}-${idx}`,
+          timestamp: iso(ev.at),
+          message: {
+            id: `msg-${def.dispatchId}-${idx}`,
+            model,
+            usage: { input_tokens: ev.input, output_tokens: 0, cache_read_input_tokens: 0 }
+          }
+        })
+      )
+      .join('\n')
+    writeFileSync(join(claudeDir, `csid-sid-${def.taskId}.jsonl`), rows + '\n', 'utf8')
   }
+  // 缺日志任务保留会话记录但没有 JSONL 文件，确保 provider/model 已知而用量为缺失。
 
   const fakeCli = {
     async runJson<T>(args: string[]): Promise<T | null> {
@@ -193,6 +226,15 @@ function seedComparisonEnv(root: string) {
     }
   }
 
+  const subIssue = (number: number, title: string) => ({
+    number,
+    title,
+    state: 'OPEN',
+    url: `https://github.com/acme/alpha/issues/${number}`,
+    labels: [],
+    blockedBy: [],
+    linkedPrs: []
+  })
   const fakeGh = {
     async graphql(): Promise<unknown> {
       return {
@@ -202,8 +244,11 @@ function seedComparisonEnv(root: string) {
             title: '[Epic] Alpha delivery',
             state: 'OPEN',
             url: 'https://github.com/acme/alpha/issues/100',
-            updatedAt: iso(at(10, 15)),
-            subIssues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
+            updatedAt: iso(at(10, 25)),
+            subIssues: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [subIssue(101, 'Build baseline'), subIssue(102, 'Build candidate'), subIssue(103, 'Cross window'), subIssue(105, 'Unaccepted')]
+            }
           },
           pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }
         }
@@ -269,7 +314,48 @@ const EMPTY_FILTER = {
   taskTypes: []
 }
 
-test('worker comparison.load compares two time windows and CLI compare reproduces the same groups read-only', async () => {
+function compareNumbers(p: ComparisonPayload) {
+  const pickGroup = (g: ComparisonPayload['groups']['A']) => ({
+    sampleCount: g.sampleCount,
+    includedCount: g.includedCount,
+    incompleteCount: g.incompleteCount,
+    durationSec: g.durationSec,
+    dispatchSumSec: g.dispatchSumSec,
+    tokens: g.tokens,
+    firstPass: g.firstPass,
+    firstPassUnknownUnits: g.firstPassUnknownUnits,
+    qualityTaskCount: g.qualityTaskCount,
+    failed: g.failed,
+    rework: g.rework,
+    reopen: g.reopen,
+    samples: g.samples.map((s) => [
+      s.taskKey,
+      s.durationSec,
+      s.dispatchSumSec,
+      s.tokens,
+      s.tokensPartial,
+      s.included,
+      s.exclusionReasons,
+      s.completionCondition,
+      s.qualityCounted,
+      s.firstPass,
+      s.qualityFirstResult,
+      s.rework,
+      s.failed
+    ])
+  })
+  return {
+    A: pickGroup(p.groups.A),
+    B: pickGroup(p.groups.B),
+    deltas: p.deltas,
+    qualityGuard: p.qualityGuard,
+    confounders: p.confounders.map((c) => [c.code, c.detected]),
+    report: p.report.markdown,
+    ai: p.ai
+  }
+}
+
+test('worker comparison.load and CLI compare agree on window clipping, unaccepted completion, missing-usage failure and insufficient baseline', async () => {
   const root = mkdtempSync(join(tmpdir(), 'specdag-comparison-worker-'))
   const env = seedComparisonEnv(root)
   if (!env) {
@@ -283,133 +369,201 @@ test('worker comparison.load compares two time windows and CLI compare reproduce
     const orchHashBefore = fileHash(orchDb)
     const sessionHashBefore = fileHash(sessionDb)
 
-    const input = {
-      entityKind: 'bot' as const,
+    const mainInput: ComparisonLoadInput = {
+      entityKind: 'bot',
       botName: 'alpha-bot',
       timezone: 'UTC',
       groupA: {
         label: '优化前',
-        filter: { ...EMPTY_FILTER, windowStart: env.at(9, 0), windowEnd: env.at(10, 0) }
+        filter: { ...EMPTY_FILTER, windowStart: env.at(9, 0), windowEnd: env.at(10, 0), models: ['claude-m'] }
       },
       groupB: {
         label: '优化后',
-        filter: { ...EMPTY_FILTER, windowStart: env.at(10, 0), windowEnd: env.at(11, 0) }
+        filter: { ...EMPTY_FILTER, windowStart: env.at(10, 0), windowEnd: env.at(11, 0), models: ['claude-m'] }
       }
     }
-    const payload = await worker.request('comparison.load', input)
+    const payload = await worker.request('comparison.load', mainInput)
+    assert.equal(payload.statsVersion, 'comparison-2026-12.v2')
+    // 组 A 只含 3 个基线开发任务；验收任务无派发不进入样本，但复用业务单元口径确认首轮通过。
     assert.equal(payload.groups.A.sampleCount, 3)
     assert.equal(payload.groups.A.includedCount, 3)
     assert.deepEqual(payload.groups.A.samples.map((s) => s.taskId).sort(), ['task_a1', 'task_a2', 'task_a3'])
     assert.equal(payload.groups.A.durationSec.median, 1200)
     assert.equal(payload.groups.A.durationSec.p90, 1800)
+    assert.equal(payload.groups.A.dispatchSumSec.median, 1200)
     assert.equal(payload.groups.A.tokens.median, 2000)
     assert.equal(payload.groups.A.tokens.p90, 3000)
+    assert.equal(payload.groups.A.firstPass.numerator, 1)
+    assert.equal(payload.groups.A.firstPass.denominator, 1)
     assert.equal(payload.groups.A.firstPass.pct, 100)
-    assert.equal(payload.groups.A.failed.rate.pct, 0)
-    assert.equal(payload.groups.A.reopen.reopened, null)
     assert.ok(payload.groups.A.samples.every((s) => s.taskType === 'core_dev' && s.agents.includes('claude')))
+    assert.ok(payload.groups.A.samples.every((s) => s.qualityUnitKey === payload.groups.A.samples[0].qualityUnitKey))
+    assert.equal(payload.groups.A.reopen.recorded, 0)
+    assert.equal(payload.groups.A.reopen.reopened, null)
+    assert.ok(payload.groups.A.reopen.note.includes('缺少重开事件记录'))
 
+    // 组 B：3 个失败任务，其中一个缺日志；缺日志不隐藏已确认失败，也不进入 Token 分布。
     assert.equal(payload.groups.B.sampleCount, 3)
-    assert.equal(payload.groups.B.durationSec.median, 180)
-    assert.equal(payload.groups.B.durationSec.p90, 240)
-    assert.equal(payload.groups.B.tokens.median, 400)
-    assert.equal(payload.groups.B.tokens.p90, 500)
-    assert.equal(payload.groups.B.firstPass.pct, 0)
+    assert.equal(payload.groups.B.includedCount, 2)
+    assert.equal(payload.groups.B.qualityTaskCount, 3)
+    assert.equal(payload.groups.B.firstPass.denominator, 0)
+    assert.equal(payload.groups.B.firstPass.pct, null)
+    assert.ok(payload.groups.B.firstPass.note?.includes('首轮验收结果不可确认'))
+    assert.equal(payload.groups.B.failed.count, 3)
+    assert.equal(payload.groups.B.failed.rate.numerator, 3)
+    assert.equal(payload.groups.B.failed.rate.denominator, 3)
     assert.equal(payload.groups.B.failed.rate.pct, 100)
-    assert.ok(payload.groups.B.samples.every((s) => s.taskType === 'core_review' && s.strategy === 'retry_rework'))
+    assert.equal(payload.groups.B.rework.count, 0)
+    assert.equal(payload.groups.B.rework.rate.denominator, 3)
+    assert.equal(payload.groups.B.tokens.count, 2)
+    assert.equal(payload.groups.B.tokens.median, 350)
+    assert.equal(payload.groups.B.tokens.p90, 400)
+    const b3 = payload.groups.B.samples.find((s) => s.taskId === 'task_b3')!
+    assert.equal(b3.tokens, null)
+    assert.equal(b3.included, false)
+    assert.equal(b3.qualityCounted, true)
+    assert.equal(b3.failed, true)
+    assert.ok(b3.exclusionReasons.includes('usage_missing'))
 
     const dur = payload.deltas.find((d) => d.metric === 'durationMedian')
     assert.equal(dur?.kind, 'pct_change')
     if (dur?.kind !== 'pct_change') return
-    assert.equal(dur.deltaPct, -85)
+    assert.equal(dur.baseline, 1200)
+    assert.equal(dur.candidate, 150)
+    assert.equal(dur.deltaPct, -87.5)
     const fp = payload.deltas.find((d) => d.metric === 'firstPass')
     assert.equal(fp?.kind, 'pp_diff')
     if (fp?.kind !== 'pp_diff') return
-    assert.equal(fp.deltaPp, -100)
-    const failedRate = payload.deltas.find((d) => d.metric === 'failedRate')
-    assert.equal(failedRate?.kind, 'pp_diff')
-    if (failedRate?.kind !== 'pp_diff') return
-    assert.equal(failedRate.deltaPp, 100)
+    assert.equal(fp.deltaPp, null)
+    assert.ok(fp.note?.includes('首轮验收'))
     assert.equal(payload.qualityGuard.efficiencyClaimAllowed, false)
-    assert.ok(payload.qualityGuard.reasons.some((r) => r.includes('不能判定为高效')))
+    assert.ok(payload.qualityGuard.reasons.some((r) => r.includes('全部失败') && r.includes('不能判定为高效')))
+    assert.ok(payload.qualityGuard.reasons.some((r) => r.includes('样本不足') && r.includes('不能判定为高效')))
+    assert.ok(payload.qualityGuard.reasons.some((r) => r.includes('首轮验收结果不可确认') && r.includes('不能判定为高效')))
     assert.ok(payload.confounders.find((c) => c.code === 'complexity')?.detected)
-    assert.ok(payload.confounders.find((c) => c.code === 'strategy_change')?.detected)
-    assert.ok(payload.report.markdown.includes('干扰因素'))
+    assert.ok(payload.report.markdown.includes('数据不足'))
+    assert.ok(payload.report.markdown.includes('累计派发'))
     assert.ok(payload.report.markdown.includes('不构成因果'))
-    assert.ok(payload.ai.prompt.includes('$analyze-task'))
+    assert.ok(payload.ai.prompt.includes('首轮验收'))
     assert.ok(payload.available.models.includes('claude-m'))
-    assert.ok(payload.available.agents.includes('claude'))
     assert.ok(payload.available.tasks.some((t) => t.taskKey === 'run_r1::task_a1' && t.taskType === 'core_dev'))
     assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') < 500 * 1024)
     assert.equal(analysisCalls.length, 0)
-    assert.equal(fileHash(orchDb), orchHashBefore)
-    assert.equal(fileHash(sessionDb), sessionHashBefore)
 
-    // 不可命中筛选明确返回空样本与限制，不伪造样本。
-    const empty = await worker.request('comparison.load', {
-      ...input,
-      groupA: { label: '空组', filter: { ...EMPTY_FILTER, models: ['no-such-model'] } }
-    })
-    assert.equal(empty.groups.A.sampleCount, 0)
-    assert.equal(empty.groups.A.durationSec.median, null)
-    assert.ok(empty.groups.A.limits.some((l) => l.includes('无可比样本')))
+    // 跨窗同一派发两次用量：按事件裁剪到各自时段，不能在两边各计全量。
+    const crossInput: ComparisonLoadInput = {
+      entityKind: 'bot',
+      botName: 'alpha-bot',
+      timezone: 'UTC',
+      groupA: {
+        label: '前半窗',
+        filter: { ...EMPTY_FILTER, windowStart: env.at(9, 20), windowEnd: env.at(9, 30), taskKeys: ['run_r1::task_cross'] }
+      },
+      groupB: {
+        label: '后半窗',
+        filter: { ...EMPTY_FILTER, windowStart: env.at(9, 30), windowEnd: env.at(9, 40), taskKeys: ['run_r1::task_cross'] }
+      }
+    }
+    const crossPayload = await worker.request('comparison.load', crossInput)
+    assert.equal(crossPayload.groups.A.sampleCount, 1)
+    assert.equal(crossPayload.groups.B.sampleCount, 1)
+    assert.equal(crossPayload.groups.A.tokens.median, 600)
+    assert.equal(crossPayload.groups.B.tokens.median, 400)
+    assert.equal(crossPayload.groups.A.durationSec.median, 600)
+    assert.equal(crossPayload.groups.B.durationSec.median, 600)
+    assert.equal(crossPayload.groups.A.samples[0].firstPass, null)
+    assert.ok(['unaccepted', 'missing'].includes(crossPayload.groups.A.samples[0].qualityFirstResult || ''))
 
-    // 固定项目快照后，只读 CLI compare 与面板 Worker 使用同一统计内核复核数值。
+    // 完成后没有验收记录：一次通过为未知，不被当作通过。
+    const unaccInput: ComparisonLoadInput = {
+      entityKind: 'bot',
+      botName: 'alpha-bot',
+      timezone: 'UTC',
+      groupA: { label: '未验收完成', filter: { ...EMPTY_FILTER, taskKeys: ['run_r2::task_unacc'] } },
+      groupB: { label: '空组', filter: { ...EMPTY_FILTER, taskKeys: ['run_r2::task_none'] } }
+    }
+    const unaccPayload = await worker.request('comparison.load', unaccInput)
+    assert.equal(unaccPayload.groups.A.samples.length, 1)
+    assert.equal(unaccPayload.groups.A.samples[0].firstPass, null)
+    assert.ok(['unaccepted', 'missing'].includes(unaccPayload.groups.A.samples[0].qualityFirstResult || ''))
+    assert.equal(unaccPayload.groups.A.firstPass.denominator, 0)
+    assert.equal(unaccPayload.groups.A.firstPass.pct, null)
+    assert.ok(unaccPayload.groups.A.firstPass.note?.includes('首轮验收结果不可确认'))
+    assert.ok(unaccPayload.report.markdown.includes('数据不足'))
+
+    // 基线样本过少：任一组样本不足都不能判高效。
+    const lowBaselineInput: ComparisonLoadInput = {
+      entityKind: 'bot',
+      botName: 'alpha-bot',
+      timezone: 'UTC',
+      groupA: { label: '基线少', filter: { ...EMPTY_FILTER, taskKeys: ['run_r1::task_a1', 'run_r1::task_a2'], models: ['claude-m'] } },
+      groupB: {
+        label: '基线全',
+        filter: { ...EMPTY_FILTER, taskKeys: ['run_r1::task_a1', 'run_r1::task_a2', 'run_r1::task_a3'], models: ['claude-m'] }
+      }
+    }
+    const lowBaseline = await worker.request('comparison.load', lowBaselineInput)
+    assert.equal(lowBaseline.groups.A.includedCount, 2)
+    assert.equal(lowBaseline.qualityGuard.efficiencyClaimAllowed, false)
+    assert.ok(lowBaseline.qualityGuard.reasons.some((r) => r.includes('样本不足') && r.includes('不能判定为高效')))
+
+    // 固定项目快照后，只读 CLI compare 对每个场景返回与 Worker 相同的样本、质量、差值与报告。
     const snapInput = { kind: 'project' as const, entityKind: 'bot' as const, botName: 'alpha-bot', range: 'all' as const, timezone: 'UTC' }
     const created = (await worker.request('snapshot.create', snapInput)) as SnapshotCreateResponse
-    const cliRes = await runCli([
-      'compare',
-      '--index-dir',
-      env.indexDir,
-      '--snapshot',
-      created.meta.snapshotId,
-      '--revision',
-      String(created.meta.versions.revision),
-      '--a-label',
-      '优化前',
-      '--a-window-start',
-      String(env.at(9, 0)),
-      '--a-window-end',
-      String(env.at(10, 0)),
-      '--b-label',
-      '优化后',
-      '--b-window-start',
-      String(env.at(10, 0)),
-      '--b-window-end',
-      String(env.at(11, 0))
+    const cliBase = ['compare', '--index-dir', env.indexDir, '--snapshot', created.meta.snapshotId, '--revision', String(created.meta.versions.revision)]
+    const runCompare = async (args: string[]): Promise<ComparisonPayload> => {
+      const res = await runCli([...cliBase, ...args])
+      assert.equal(res.code, 0, res.stderr || res.stdout)
+      const parsed = JSON.parse(res.stdout) as { meta: { snapshotId: string }; kind: string; data: ComparisonPayload }
+      assert.equal(parsed.kind, 'compare')
+      assert.equal(parsed.meta.snapshotId, created.meta.snapshotId)
+      return parsed.data
+    }
+
+    const cliMain = await runCompare([
+      '--a-label', '优化前',
+      '--a-window-start', String(env.at(9, 0)),
+      '--a-window-end', String(env.at(10, 0)),
+      '--a-model', 'claude-m',
+      '--b-label', '优化后',
+      '--b-window-start', String(env.at(10, 0)),
+      '--b-window-end', String(env.at(11, 0)),
+      '--b-model', 'claude-m'
     ])
-    assert.equal(cliRes.code, 0, cliRes.stderr || cliRes.stdout)
-    const cli = JSON.parse(cliRes.stdout) as { meta: { snapshotId: string }; kind: string; data: ComparisonPayload }
-    assert.equal(cli.kind, 'compare')
-    assert.equal(cli.meta.snapshotId, created.meta.snapshotId)
-    const compareNumbers = (p: ComparisonPayload) => ({
-      A: {
-        sampleCount: p.groups.A.sampleCount,
-        includedCount: p.groups.A.includedCount,
-        durationSec: p.groups.A.durationSec,
-        tokens: p.groups.A.tokens,
-        firstPass: p.groups.A.firstPass,
-        failed: p.groups.A.failed,
-        rework: p.groups.A.rework,
-        reopen: p.groups.A.reopen,
-        samples: p.groups.A.samples.map((s) => [s.taskKey, s.durationSec, s.tokens, s.taskType, s.strategy, s.completionCondition, s.included])
-      },
-      B: {
-        sampleCount: p.groups.B.sampleCount,
-        includedCount: p.groups.B.includedCount,
-        durationSec: p.groups.B.durationSec,
-        tokens: p.groups.B.tokens,
-        firstPass: p.groups.B.firstPass,
-        failed: p.groups.B.failed,
-        rework: p.groups.B.rework,
-        reopen: p.groups.B.reopen,
-        samples: p.groups.B.samples.map((s) => [s.taskKey, s.durationSec, s.tokens, s.taskType, s.strategy, s.completionCondition, s.included])
-      },
-      deltas: p.deltas,
-      qualityGuard: p.qualityGuard,
-      confounders: p.confounders.map((c) => [c.code, c.detected])
-    })
-    assert.deepEqual(compareNumbers(cli.data), compareNumbers(payload))
+    assert.deepEqual(compareNumbers(cliMain), compareNumbers(payload))
+
+    const cliCross = await runCompare([
+      '--a-label', '前半窗',
+      '--a-window-start', String(env.at(9, 20)),
+      '--a-window-end', String(env.at(9, 30)),
+      '--a-task', 'run_r1::task_cross',
+      '--b-label', '后半窗',
+      '--b-window-start', String(env.at(9, 30)),
+      '--b-window-end', String(env.at(9, 40)),
+      '--b-task', 'run_r1::task_cross'
+    ])
+    assert.deepEqual(compareNumbers(cliCross), compareNumbers(crossPayload))
+    assert.equal(cliCross.groups.A.tokens.median, 600)
+    assert.equal(cliCross.groups.B.tokens.median, 400)
+
+    const cliUnacc = await runCompare([
+      '--a-label', '未验收完成',
+      '--a-task', 'run_r2::task_unacc',
+      '--b-label', '空组',
+      '--b-task', 'run_r2::task_none'
+    ])
+    assert.deepEqual(compareNumbers(cliUnacc), compareNumbers(unaccPayload))
+
+    const cliLow = await runCompare([
+      '--a-label', '基线少',
+      '--a-task', 'run_r1::task_a1,run_r1::task_a2',
+      '--a-model', 'claude-m',
+      '--b-label', '基线全',
+      '--b-task', 'run_r1::task_a1,run_r1::task_a2,run_r1::task_a3',
+      '--b-model', 'claude-m'
+    ])
+    assert.deepEqual(compareNumbers(cliLow), compareNumbers(lowBaseline))
+
     assert.equal(fileHash(orchDb), orchHashBefore)
     assert.equal(fileHash(sessionDb), sessionHashBefore)
   } finally {

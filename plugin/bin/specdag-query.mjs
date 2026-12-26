@@ -69,7 +69,7 @@ const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|sequen
   --b-model <m[,m]>   compare：B 组模型筛选
   --a-agent <a[,a]>   compare：A 组 Agent 筛选
   --b-agent <a[,a]>   compare：B 组 Agent 筛选
-  --a-strategy <s[,s]> compare：A 组编排策略筛选（single_pass/multi_dispatch/retry_rework/no_dispatch/unknown）
+  --a-strategy <s[,s]> compare：A 组编排策略筛选（single_pass/multi_dispatch/retry_rework/sync_collaboration/no_dispatch/unknown）
   --b-strategy <s[,s]> compare：B 组编排策略筛选
   --a-task <k[,k]>    compare：A 组多选任务 taskKey（runId::taskId）
   --b-task <k[,k]>    compare：B 组多选任务 taskKey
@@ -593,36 +593,67 @@ function groupFlags(flags, p, fallbackLabel) {
 }
 
 function comparisonTasksFromSnapshot(tasks) {
-  return tasks.map((task) => ({
-    taskKey: String(task.taskKey ?? `${task.runId}::${task.taskId}`),
-    runId: String(task.runId ?? ''),
-    taskId: String(task.taskId ?? ''),
-    title: String(task.label ?? task.taskId ?? ''),
-    status: String(task.status ?? ''),
-    depsCount: Array.isArray(task.deps) ? task.deps.length : 0,
-    taskType: task.taskType || 'unclassified',
-    isRework: Boolean(task.isRework),
-    dispatches: (Array.isArray(task.dispatches) ? task.dispatches : []).map((d) => {
-      const missingReason = typeof d.missingReason === 'string' ? d.missingReason : ''
-      const noMetric = d.provenance === 'unknown_missing' || missingReason.includes('缺少可用日志') || missingReason.includes('用量未知')
-      const summaryOnly = !noMetric && missingReason.includes('汇总')
-      const rawTotal = d.tokens && typeof d.tokens.total === 'number' && Number.isFinite(d.tokens.total) ? d.tokens.total : 0
-      const tokens = noMetric || (summaryOnly && rawTotal === 0) ? null : rawTotal
-      return {
-        dispatchId: String(d.dispatchId ?? ''),
-        startTs: typeof d.startTs === 'number' && Number.isFinite(d.startTs) ? d.startTs : null,
-        endTs: typeof d.endTs === 'number' && Number.isFinite(d.endTs) ? d.endTs : null,
-        status: String(d.status ?? ''),
-        tokens,
-        tokensPartial: !noMetric && summaryOnly,
-        model: d.model && d.model !== 'unknown' ? String(d.model) : null,
-        agent: d.provider && d.provider !== 'unknown' ? String(d.provider) : null,
-        isRework: Boolean(d.isRework),
-        retryOrFollowUp: Boolean(d.retryOf || d.followUp)
-      }
-    }),
-    statsVersion: typeof task.statsVersion === 'string' && task.statsVersion.trim() ? task.statsVersion.trim() : null
-  }))
+  return tasks.map((task) => {
+    const qualityUnit =
+      task.qualityUnitKey && task.qualityFirstResult
+        ? {
+            key: String(task.qualityUnitKey),
+            firstResult: task.qualityFirstResult,
+            firstPass: task.qualityFirstPass || 'excluded',
+            reopened: task.qualityReopened || 'unknown',
+            reopenNote: typeof task.qualityReopenNote === 'string' ? task.qualityReopenNote : null
+          }
+        : null
+    return {
+      taskKey: String(task.taskKey ?? `${task.runId}::${task.taskId}`),
+      runId: String(task.runId ?? ''),
+      taskId: String(task.taskId ?? ''),
+      title: String(task.label ?? task.taskId ?? ''),
+      status: String(task.status ?? ''),
+      depsCount: Array.isArray(task.deps) ? task.deps.length : 0,
+      taskType: task.taskType || 'unclassified',
+      isRework: Boolean(task.isRework),
+      qualityUnit,
+      dispatches: (Array.isArray(task.dispatches) ? task.dispatches : []).map((d) => {
+        const missingReason = typeof d.missingReason === 'string' ? d.missingReason : ''
+        const legacyNoMetric =
+          d.provenance === 'unknown_missing' || missingReason.includes('缺少可用日志') || missingReason.includes('用量未知')
+        let tokenDetail = d.tokenDetail
+        if (tokenDetail !== 'events' && tokenDetail !== 'summary_only' && tokenDetail !== 'missing') {
+          // 旧快照未保存事件明细：无用量为 missing；其余按汇总处理（不限定时可用全量，时段有界时不猜跨界）。
+          tokenDetail = legacyNoMetric ? 'missing' : 'summary_only'
+        }
+        const rawTotal = d.tokens && typeof d.tokens.total === 'number' && Number.isFinite(d.tokens.total) ? d.tokens.total : null
+        const tokenEvents =
+          tokenDetail === 'events' && Array.isArray(d.tokenEvents)
+            ? d.tokenEvents.map((ev) => ({
+                key: typeof ev.key === 'string' ? ev.key : null,
+                t: typeof ev.t === 'number' && Number.isFinite(ev.t) ? ev.t : null,
+                input: Number.isFinite(Number(ev.input)) ? Number(ev.input) : 0,
+                output: Number.isFinite(Number(ev.output)) ? Number(ev.output) : 0,
+                cacheRead: Number.isFinite(Number(ev.cacheRead)) ? Number(ev.cacheRead) : 0,
+                cacheWrite: Number.isFinite(Number(ev.cacheWrite)) ? Number(ev.cacheWrite) : 0
+              }))
+            : []
+        return {
+          dispatchId: String(d.dispatchId ?? ''),
+          startTs: typeof d.startTs === 'number' && Number.isFinite(d.startTs) ? d.startTs : null,
+          endTs: typeof d.endTs === 'number' && Number.isFinite(d.endTs) ? d.endTs : null,
+          status: String(d.status ?? ''),
+          model: d.model && d.model !== 'unknown' ? String(d.model) : null,
+          agent: d.provider && d.provider !== 'unknown' ? String(d.provider) : null,
+          isRework: Boolean(d.isRework),
+          retryOrFollowUp: Boolean(d.retryOf || d.followUp),
+          workload: d.workload || 'unknown',
+          tokenDetail,
+          tokenEvents,
+          eventSessionKey: typeof d.sessionKey === 'string' ? d.sessionKey : null,
+          summaryTotal: tokenDetail === 'summary_only' ? rawTotal : null
+        }
+      }),
+      statsVersion: typeof task.statsVersion === 'string' && task.statsVersion.trim() ? task.statsVersion.trim() : null
+    }
+  })
 }
 const db = openIndex(resolveDbPath(opts.flags))
 let response
@@ -698,9 +729,12 @@ try {
     const tasks = taskRows.map((r) => JSON.parse(String(r.payload_json)))
     const scope = meta.scope || {}
     const projectLabel =
-      scope.kind === 'project'
+      scope.entityKind === 'project'
         ? `项目 ${scope.projectKey || scope.botName || '当前范围'}`
-        : `固定范围 ${scope.label || scope.kind || '快照'}`
+        : scope.entityKind === 'bot'
+          ? `Bot ${scope.botName || '当前 Bot'}`
+          : `固定范围 ${scope.label || scope.kind || '快照'}`
+    const snapSummary = JSON.parse(String(row.summary_json))
     const data = buildComparison({
       groupA: groupFlags(opts.flags, 'a', 'A 组'),
       groupB: groupFlags(opts.flags, 'b', 'B 组'),
@@ -708,7 +742,9 @@ try {
       nowSec: Number(meta.asOf) || Math.round(Date.now() / 1000),
       projectKey: scope.projectKey ?? null,
       projectLabel,
-      timezone: meta.tz ?? null
+      timezone: meta.tz ?? null,
+      pendingTokens: Number(snapSummary?.worker?.pending?.total) || 0,
+      pendingEvents: Number(snapSummary?.worker?.pendingEvents) || 0
     })
     const page = buildPage('compare', 1, 0, 1, 1)
     response = finalizeBytes({ meta, kind: 'compare', page, data })

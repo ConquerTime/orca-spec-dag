@@ -59,6 +59,7 @@ import { computeTimelineTokenUsage } from './tokenUsage.ts'
 import { buildTraceIndex } from './traceEvidence.ts'
 import { buildWaterfallView, type WaterfallBuildResult } from './waterfall.ts'
 import { buildCommunicationSequence } from './communicationSequence.ts'
+import { projectTaskQuality, type TaskQualityProjection } from './quality.ts'
 
 const round1 = (v: number): number => Math.round(v * 10) / 10
 
@@ -743,6 +744,22 @@ export function buildSnapshotData(opts: BuildContext): {
   const reworkTokensPct = workerTotal > 0 ? round1((reworkTokens / workerTotal) * 100) : null
 
   const allById = allTasksById(opts.bundle)
+  const qualityByTaskKey = new Map<string, TaskQualityProjection>()
+  for (const spec of opts.dashboard.specs) {
+    const specRunIds = [spec.currentRunId, ...spec.historicalRunIds].filter((x): x is string => Boolean(x))
+    const specTasks = specRunIds.flatMap((rid) => opts.bundle.tasksByRun.get(rid) ?? [])
+    const projected = projectTaskQuality({
+      lane: spec,
+      tasks: specTasks,
+      bundle: opts.bundle,
+      tokenResult: opts.tokenResult,
+      ghGraph: opts.ghGraph,
+      settings: opts.settings
+    })
+    for (const [key, value] of projected) {
+      if (!qualityByTaskKey.has(key)) qualityByTaskKey.set(key, value)
+    }
+  }
   const taskItems: SnapshotTaskItem[] = tasks.map((task) => {
     const cls = classifyTask(task, dispatches.filter((d) => d.taskId === task.id))
     const taskDispatches = dispatches
@@ -759,6 +776,24 @@ export function buildSnapshotData(opts: BuildContext): {
         windowStart,
         windowEnd
       })
+      const tokenDetail: 'events' | 'summary_only' | 'missing' =
+        !metric || metric.detail === 'missing' || metric.provenance === 'unknown_missing'
+          ? 'missing'
+          : metric.detail === 'summary_only' || !Array.isArray(metric.events)
+            ? 'summary_only'
+            : 'events'
+      const sessionId = metric?.sessionId ?? d.assigneeSessionId ?? ''
+      const tokenEvents =
+        tokenDetail === 'events'
+          ? (metric?.events ?? []).map((ev, idx) => ({
+              key: hashId(`event|${sessionId}|${ev.key ?? `idx:${idx}`}`),
+              t: ev.t,
+              input: ev.input,
+              output: ev.output,
+              cacheRead: ev.cacheRead,
+              cacheWrite: ev.cacheWrite
+            }))
+          : []
       let missingReason: string | null = null
       if (!metric) missingReason = '缺少可用日志或会话记录，用量未知'
       else if (metric.detail === 'missing' || metric.provenance === 'unknown_missing') missingReason = '缺少可用日志或会话记录，用量未知'
@@ -781,10 +816,14 @@ export function buildSnapshotData(opts: BuildContext): {
         reason: safeToken(dc?.reason, '无法分类', 200),
         tokens: usage.bucket,
         turns: usage.bucket.turns,
-        missingReason
+        missingReason,
+        sessionKey: sessionId ? hashId(`session|${sessionId}`) : null,
+        tokenDetail,
+        tokenEvents
       }
     })
     const taskKeyRaw = `${task.runId}::${task.id}`
+    const taskQuality = qualityByTaskKey.get(taskKeyRaw) ?? null
     const deps: SnapshotTaskDependency[] = task.deps.map((ref) => {
       const hit = allById.get(ref)
       return {
@@ -803,6 +842,11 @@ export function buildSnapshotData(opts: BuildContext): {
       status: safeToken(task.status, 'unknown', 40),
       nodeStatus: nodeStatusOf(task.status),
       taskType: cls.category,
+      qualityUnitKey: taskQuality?.unitKey ?? null,
+      qualityFirstResult: taskQuality?.firstResult ?? null,
+      qualityFirstPass: taskQuality?.firstPass ?? null,
+      qualityReopened: taskQuality?.reopened ?? null,
+      qualityReopenNote: taskQuality?.reopenNote ?? null,
       deps,
       parentId: task.parentId ? safeId(task.parentId) : null,
       createdAt: parseTsSec(task.createdAt),

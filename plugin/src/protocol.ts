@@ -1204,7 +1204,13 @@ export type PeerBenchmarksPayload = {
 
 // ── 优化前后对比：两组筛选、实际样本、分布与质量差异 ──────────────────────
 
-export type ComparisonStrategy = 'single_pass' | 'multi_dispatch' | 'retry_rework' | 'no_dispatch' | 'unknown'
+export type ComparisonStrategy =
+  | 'single_pass'
+  | 'multi_dispatch'
+  | 'retry_rework'
+  | 'sync_collaboration'
+  | 'no_dispatch'
+  | 'unknown'
 
 export type ComparisonGroupFilter = {
   /** 左闭右开时段 [windowStart, windowEnd)，秒；null 表示不限。 */
@@ -1246,7 +1252,9 @@ export type ComparisonSample = {
   incomplete: boolean
   included: boolean
   exclusionReasons: string[]
+  /** 组内所选派发的最早开始到最晚结束（实际执行历时）；累计派发单独列在 dispatchSumSec。 */
   durationSec: number | null
+  dispatchSumSec: number | null
   tokens: number | null
   tokensPartial: boolean
   models: string[]
@@ -1256,8 +1264,15 @@ export type ComparisonSample = {
   failed: boolean
   failedDispatchCount: number
   rework: boolean
-  firstPass: boolean
+  reworkDispatches: number
+  /** 业务单元首轮验收结果；null 表示未验收/历史缺失，不能当作通过。 */
+  firstPass: boolean | null
   firstPassReason: string
+  qualityUnitKey: string | null
+  qualityFirstResult: QualityFirstResult | null
+  qualityFirstPass: QualityFirstPass | null
+  /** 是否进入任务级质量比率（失败/返工）分母：终态且统计版本一致，与用量是否缺失无关。 */
+  qualityCounted: boolean
   /** null 表示缺少重开事件记录（未知），不得当作未重开。 */
   reopened: boolean | null
   reopenNote: string
@@ -1290,8 +1305,11 @@ export type ComparisonGroupResult = {
   excludedCount: number
   missingCount: number
   durationSec: ComparisonDistribution
+  dispatchSumSec: ComparisonDistribution
   tokens: ComparisonDistribution
   firstPass: ComparisonRate
+  firstPassUnknownUnits: number
+  qualityTaskCount: number
   failed: { count: number; rate: ComparisonRate }
   failedDispatches: number
   rework: { count: number; rate: ComparisonRate }
@@ -1313,7 +1331,7 @@ export type ComparisonGroupResult = {
 }
 
 export type ComparisonContinuousDelta = {
-  metric: 'durationMedian' | 'durationP90' | 'tokensMedian' | 'tokensP90'
+  metric: 'durationMedian' | 'durationP90' | 'dispatchSumMedian' | 'dispatchSumP90' | 'tokensMedian' | 'tokensP90'
   kind: 'pct_change'
   unit: 'sec' | 'tokens'
   baseline: number | null
@@ -2405,6 +2423,16 @@ export type SnapshotTaskDependency = {
   crossRun: boolean
 }
 
+export type SnapshotTaskTokenEvent = {
+  /** 脱敏哈希事件键，仅用于去重；不保存原生日志标识。 */
+  key: string | null
+  t: number | null
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+}
+
 export type SnapshotTaskDispatch = {
   dispatchId: string
   status: string
@@ -2423,6 +2451,10 @@ export type SnapshotTaskDispatch = {
   tokens: TokenBucket
   turns: number
   missingReason: string | null
+  /** 脱敏哈希会话键，与 tokenEvents 一起支持按组时段重算与去重。 */
+  sessionKey?: string | null
+  tokenDetail?: 'events' | 'summary_only' | 'missing'
+  tokenEvents?: SnapshotTaskTokenEvent[]
 }
 
 export type SnapshotTaskItem = {
@@ -2433,6 +2465,11 @@ export type SnapshotTaskItem = {
   status: string
   nodeStatus: NodeStatus
   taskType?: StepCategory
+  qualityUnitKey?: string | null
+  qualityFirstResult?: QualityFirstResult | null
+  qualityFirstPass?: QualityFirstPass | null
+  qualityReopened?: QualityReopenState | null
+  qualityReopenNote?: string | null
   deps: SnapshotTaskDependency[]
   parentId: string | null
   createdAt: number | null

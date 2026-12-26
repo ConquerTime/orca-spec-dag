@@ -9,32 +9,62 @@ import type {
 
 const BASE = 1_800_000_000
 
-function dispatch(
-  id: string,
-  overrides: Partial<ComparisonTaskInput['dispatches'][number]> & { startSec: number; durationSec: number } = {
-    startSec: BASE,
-    durationSec: 600
-  }
-) {
-  const { startSec, durationSec, ...rest } = overrides
+type DispatchOverrides = Partial<ComparisonTaskInput['dispatches'][number]> & {
+  startSec?: number
+  durationSec?: number | null
+  /** 便捷写法：按默认事件把 tokens 放在派发中点；显式 tokenEvents/tokenDetail 优先。 */
+  tokens?: number | null
+}
+
+function dispatch(id: string, overrides: DispatchOverrides = {}) {
+  const { startSec = BASE, durationSec = 600, tokens = 1000, tokenDetail, tokenEvents, ...rest } = overrides
+  const endTs = durationSec === null ? null : startSec + (durationSec as number)
+  const detail = tokenDetail ?? (tokens === null ? 'missing' : 'events')
+  const events =
+    tokenEvents ??
+    (detail === 'events' && tokens !== null
+      ? [
+          {
+            key: `${id}-ev`,
+            t: startSec + Math.min(1, Math.max(0, ((durationSec ?? 1) as number) / 2)),
+            input: tokens,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0
+          }
+        ]
+      : [])
   return {
     dispatchId: id,
     startTs: startSec,
-    endTs: durationSec === null ? null : startSec + durationSec,
+    endTs,
     status: 'completed',
     model: 'claude-m',
     agent: 'claude',
     isRework: false,
     retryOrFollowUp: false,
-    tokens: 1000,
-    tokensPartial: false,
+    workload: 'normal' as const,
+    tokenDetail: detail,
+    tokenEvents: events,
+    eventSessionKey: `${id}-session`,
+    summaryTotal: detail === 'summary_only' && tokens !== null ? tokens : null,
     ...rest
   }
 }
 
+function unit(
+  key: string,
+  firstResult: 'passed' | 'failed' | 'unaccepted' | 'missing',
+  firstPass: 'passed' | 'not_first_pass' | 'failed_first' | 'excluded',
+  reopened: 'reopened' | 'none' | 'unknown' = 'unknown',
+  reopenNote = '缺少重开事件记录，无法确认是否重新打开'
+) {
+  return { key, firstResult, firstPass, reopened, reopenNote }
+}
+
 function task(
   key: string,
-  overrides: Partial<ComparisonTaskInput> & { durationSec?: number; tokens?: number; startSec?: number } = {}
+  overrides: Partial<ComparisonTaskInput> & { durationSec?: number; tokens?: number | null; startSec?: number } = {}
 ): ComparisonTaskInput {
   const { durationSec = 600, tokens = 1000, startSec = BASE, ...rest } = overrides
   const id = key.split('::')[1]
@@ -90,7 +120,7 @@ test('comparison exposes filter conditions, actual samples, median and P90 per g
     tasks,
     nowSec: BASE + 4000
   })
-  assert.equal(payload.statsVersion, 'comparison-2026-12.v1')
+  assert.equal(payload.statsVersion, 'comparison-2026-12.v2')
   assert.equal(payload.groups.A.label, '优化前')
   assert.equal(payload.groups.A.sampleCount, 3)
   assert.equal(payload.groups.A.includedCount, 3)
@@ -116,35 +146,40 @@ test('comparison exposes filter conditions, actual samples, median and P90 per g
 
 test('comparison separates percentage change from percentage-point difference, marks incomplete samples, and never calls a fast failing group efficient', () => {
   const tasks: ComparisonTaskInput[] = [
-    task('run_a::a1', { durationSec: 600, tokens: 1000 }),
-    task('run_a::a2', { durationSec: 1200, tokens: 2000 }),
-    task('run_a::a3', { durationSec: 1800, tokens: 3000 }),
+    task('run_a::a1', { durationSec: 600, tokens: 1000, qualityUnit: unit('u_a1', 'passed', 'passed') }),
+    task('run_a::a2', { durationSec: 1200, tokens: 2000, qualityUnit: unit('u_a2', 'passed', 'passed') }),
+    task('run_a::a3', { durationSec: 1800, tokens: 3000, qualityUnit: unit('u_a3', 'passed', 'passed') }),
     task('run_a::a4', {
       durationSec: 2400,
       tokens: 4000,
       isRework: true,
-      dispatches: [dispatch('a4-d', { startSec: BASE, durationSec: 2400, tokens: 4000, isRework: true })]
+      qualityUnit: unit('u_a4', 'passed', 'not_first_pass'),
+      dispatches: [dispatch('a4-d', { startSec: BASE, durationSec: 2400, tokens: 4000, isRework: true, workload: 'rework' })]
     }),
     task('run_b::b1', {
       durationSec: 120,
       tokens: 300,
       status: 'failed',
+      qualityUnit: unit('u_b1', 'failed', 'failed_first'),
       dispatches: [dispatch('b1-d', { startSec: BASE, durationSec: 120, tokens: 300, model: 'codex-m', agent: 'codex', status: 'failed' })]
     }),
     task('run_b::b2', {
       durationSec: 180,
       tokens: 400,
       status: 'failed',
+      qualityUnit: unit('u_b2', 'failed', 'failed_first'),
       dispatches: [dispatch('b2-d', { startSec: BASE, durationSec: 180, tokens: 400, model: 'codex-m', agent: 'codex', status: 'failed' })]
     }),
     task('run_b::b3', {
       durationSec: 240,
       tokens: 500,
+      qualityUnit: unit('u_b3', 'passed', 'not_first_pass'),
       dispatches: [dispatch('b3-d', { startSec: BASE, durationSec: 240, tokens: 500, model: 'codex-m', agent: 'codex', status: 'failed' })]
     }),
     task('run_b::b4', {
       durationSec: 360,
       tokens: 700,
+      qualityUnit: unit('u_b4', 'passed', 'passed'),
       dispatches: [dispatch('b4-d', { startSec: BASE, durationSec: 360, tokens: 700, model: 'codex-m', agent: 'codex' })]
     }),
     task('run_b::b5', {
@@ -276,14 +311,14 @@ test('comparison applies time window, model/agent/strategy/task filters, shows z
       tokens: 700,
       depsCount: 2,
       taskType: 'core_review',
-      dispatches: [dispatch('b2-d', { startSec: BASE + 5200, durationSec: 400, tokens: 700, model: 'codex-m', agent: 'omp', retryOrFollowUp: true })]
+      dispatches: [dispatch('b2-d', { startSec: BASE + 5200, durationSec: 400, tokens: 700, model: 'codex-m', agent: 'omp', isRework: true, workload: 'rework' })]
     }),
     task('run_b::b3', {
       durationSec: 500,
       tokens: 900,
       depsCount: 2,
       taskType: 'core_review',
-      dispatches: [dispatch('b3-d', { startSec: BASE + 5400, durationSec: 500, tokens: 900, model: 'codex-m', agent: 'omp', retryOrFollowUp: true })]
+      dispatches: [dispatch('b3-d', { startSec: BASE + 5400, durationSec: 500, tokens: 900, model: 'codex-m', agent: 'omp', isRework: true, workload: 'rework' })]
     })
   ]
   const payload = buildComparison({
@@ -346,6 +381,7 @@ test('comparison report explains confounders and verification suggestions withou
       tokens: 1000,
       depsCount: 0,
       taskType: 'core_dev',
+      qualityUnit: unit('u_a1', 'passed', 'passed'),
       dispatches: [dispatch('a1-d', { startSec: BASE, durationSec: 600, tokens: 1000, model: 'claude-m', agent: 'claude' })]
     }),
     task('run_a::a2', {
@@ -353,6 +389,7 @@ test('comparison report explains confounders and verification suggestions withou
       tokens: 1500,
       depsCount: 0,
       taskType: 'core_dev',
+      qualityUnit: unit('u_a2', 'passed', 'passed'),
       dispatches: [dispatch('a2-d', { startSec: BASE, durationSec: 900, tokens: 1500, model: 'claude-m', agent: 'claude' })]
     }),
     task('run_a::a3', {
@@ -360,6 +397,7 @@ test('comparison report explains confounders and verification suggestions withou
       tokens: 2000,
       depsCount: 0,
       taskType: 'core_dev',
+      qualityUnit: unit('u_a3', 'passed', 'passed'),
       dispatches: [dispatch('a3-d', { startSec: BASE, durationSec: 1200, tokens: 2000, model: 'claude-m', agent: 'claude' })]
     }),
     task('run_b::b1', {
@@ -367,14 +405,16 @@ test('comparison report explains confounders and verification suggestions withou
       tokens: 600,
       depsCount: 3,
       taskType: 'core_review',
-      dispatches: [dispatch('b1-d', { startSec: BASE + 5000, durationSec: 400, tokens: 600, model: 'codex-m', agent: 'omp', retryOrFollowUp: true })]
+      qualityUnit: unit('u_b1', 'passed', 'passed'),
+      dispatches: [dispatch('b1-d', { startSec: BASE + 5000, durationSec: 400, tokens: 600, model: 'codex-m', agent: 'omp', workload: 'rework', isRework: true })]
     }),
     task('run_b::b2', {
       durationSec: 500,
       tokens: 800,
       depsCount: 3,
       taskType: 'core_review',
-      dispatches: [dispatch('b2-d', { startSec: BASE + 5200, durationSec: 500, tokens: 800, model: 'codex-m', agent: 'omp', retryOrFollowUp: true })]
+      qualityUnit: unit('u_b2', 'passed', 'passed'),
+      dispatches: [dispatch('b2-d', { startSec: BASE + 5200, durationSec: 500, tokens: 800, model: 'codex-m', agent: 'omp', workload: 'rework', isRework: true })]
     }),
     task('run_b::b3', {
       durationSec: 700,
@@ -382,6 +422,7 @@ test('comparison report explains confounders and verification suggestions withou
       depsCount: 3,
       taskType: 'core_review',
       status: 'failed',
+      qualityUnit: unit('u_b3', 'failed', 'failed_first'),
       dispatches: [dispatch('b3-d', { startSec: BASE + 5400, durationSec: 700, tokens: 1000, model: 'codex-m', agent: 'omp', retryOrFollowUp: true, status: 'failed' })]
     })
   ]
@@ -450,4 +491,319 @@ test('comparison report explains confounders and verification suggestions withou
   assert.ok(payload.ai.summary.includes('优化前') && payload.ai.summary.includes('优化后'))
   assert.ok(payload.ai.summary.includes('百分点'))
   assert.ok(payload.ai.summary.includes('重开'))
+})
+
+test('comparison clips dedup token events to each group window, refuses to guess cross-boundary summaries, and separates actual elapsed from cumulative dispatch', () => {
+  const cross: ComparisonTaskInput = {
+    taskKey: 'run_x::cross',
+    runId: 'run_x',
+    taskId: 'cross',
+    title: '跨窗任务',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'core_dev',
+    isRework: false,
+    qualityUnit: unit('u_cross', 'passed', 'passed'),
+    dispatches: [
+      dispatch('cross-d', {
+        startSec: BASE,
+        durationSec: 3600,
+        eventSessionKey: 'sess-cross',
+        tokenEvents: [
+          { key: 'evt-1', t: BASE + 300, input: 600, output: 0, cacheRead: 0, cacheWrite: 0 },
+          { key: 'evt-2', t: BASE + 1800, input: 400, output: 0, cacheRead: 0, cacheWrite: 0 }
+        ]
+      })
+    ]
+  }
+  const split = buildComparison({
+    groupA: { label: '窗 A', filter: emptyFilter({ windowStart: BASE, windowEnd: BASE + 1800, taskKeys: ['run_x::cross'] }) as never },
+    groupB: { label: '窗 B', filter: emptyFilter({ windowStart: BASE + 1800, windowEnd: BASE + 3600, taskKeys: ['run_x::cross'] }) as never },
+    tasks: [cross],
+    nowSec: BASE + 4000
+  })
+  assert.equal(split.groups.A.sampleCount, 1)
+  assert.equal(split.groups.B.sampleCount, 1)
+  assert.equal(split.groups.A.tokens.median, 600)
+  assert.equal(split.groups.B.tokens.median, 400)
+  assert.equal(split.groups.A.tokens.median! + split.groups.B.tokens.median!, 1000)
+  assert.equal(split.groups.A.durationSec.median, 1800)
+  assert.equal(split.groups.B.durationSec.median, 1800)
+
+  // 同一派发/会话的重复事件只计一次：两份派发引用同一事件只得到 700 而非 1400。
+  const dedup: ComparisonTaskInput = {
+    taskKey: 'run_x::dedup',
+    runId: 'run_x',
+    taskId: 'dedup',
+    title: '重复事件任务',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'core_dev',
+    isRework: false,
+    qualityUnit: unit('u_dedup', 'passed', 'passed'),
+    dispatches: [
+      dispatch('dedup-d1', {
+        startSec: BASE,
+        durationSec: 100,
+        eventSessionKey: 'sess-dedup',
+        tokenEvents: [{ key: 'same-evt', t: BASE + 50, input: 700, output: 0, cacheRead: 0, cacheWrite: 0 }]
+      }),
+      dispatch('dedup-d2', {
+        startSec: BASE + 110,
+        durationSec: 100,
+        eventSessionKey: 'sess-dedup',
+        tokenEvents: [{ key: 'same-evt', t: BASE + 150, input: 700, output: 0, cacheRead: 0, cacheWrite: 0 }]
+      })
+    ]
+  }
+  const dedupPayload = buildComparison({
+    groupA: { label: '去重组', filter: emptyFilter({ taskKeys: ['run_x::dedup'] }) as never },
+    groupB: { label: '无样本组', filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never },
+    tasks: [cross, dedup],
+    nowSec: BASE + 4000
+  })
+  assert.equal(dedupPayload.groups.A.tokens.median, 700)
+  assert.equal(dedupPayload.groups.A.samples[0].dispatchSumSec, 200)
+  assert.equal(dedupPayload.groups.A.samples[0].durationSec, 210)
+
+  // 仅有会话汇总的派发：时段有界（跨界）不能猜，整段时间无限定时才可按全量账单计入。
+  const summaryOnly: ComparisonTaskInput = {
+    taskKey: 'run_x::summary',
+    runId: 'run_x',
+    taskId: 'summary',
+    title: '仅有汇总任务',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'core_dev',
+    isRework: false,
+    qualityUnit: unit('u_summary', 'passed', 'passed'),
+    dispatches: [
+      dispatch('summary-d', {
+        startSec: BASE,
+        durationSec: 3600,
+        tokenDetail: 'summary_only',
+        tokens: 1000
+      })
+    ]
+  }
+  const boundedSummary = buildComparison({
+    groupA: { label: '有界', filter: emptyFilter({ windowStart: BASE, windowEnd: BASE + 1800, taskKeys: ['run_x::summary'] }) as never },
+    groupB: { label: '有界二', filter: emptyFilter({ windowStart: BASE + 1800, windowEnd: BASE + 3600, taskKeys: ['run_x::summary'] }) as never },
+    tasks: [summaryOnly],
+    nowSec: BASE + 4000
+  })
+  const boundedSample = boundedSummary.groups.A.samples[0]
+  assert.equal(boundedSample.tokens, null)
+  assert.equal(boundedSample.tokensPartial, true)
+  assert.equal(boundedSample.included, false)
+  assert.ok(boundedSample.exclusionReasons.some((r) => r === 'usage_missing' || r === 'usage_partial'))
+  assert.equal(boundedSummary.groups.A.tokens.median, null)
+  assert.ok(boundedSummary.filterRules.some((r) => r.includes('汇总') && (r.includes('未知') || r.includes('不能'))))
+  assert.ok(boundedSummary.report.markdown.includes('数据不足'))
+  const unboundedSummary = buildComparison({
+    groupA: { label: '全量', filter: emptyFilter({ taskKeys: ['run_x::summary'] }) as never },
+    groupB: { label: '全量二', filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never },
+    tasks: [summaryOnly],
+    nowSec: BASE + 4000
+  })
+  assert.equal(unboundedSummary.groups.A.samples[0].tokens, 1000)
+  assert.equal(unboundedSummary.groups.A.samples[0].included, true)
+  assert.equal(unboundedSummary.groups.A.tokens.median, 1000)
+
+  // 实际历时取最早起点到最晚终点；累计派发另列，二者不同。
+  const gapTask: ComparisonTaskInput = {
+    taskKey: 'run_x::gap',
+    runId: 'run_x',
+    taskId: 'gap',
+    title: '有间隔派发任务',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'core_dev',
+    isRework: false,
+    qualityUnit: unit('u_gap', 'passed', 'passed'),
+    dispatches: [
+      dispatch('gap-d1', { startSec: BASE, durationSec: 600, tokens: 1000 }),
+      dispatch('gap-d2', { startSec: BASE + 1200, durationSec: 600, tokens: 1000 })
+    ]
+  }
+  const gapPayload = buildComparison({
+    groupA: { label: '有间隔', filter: emptyFilter({ taskKeys: ['run_x::gap'] }) as never },
+    groupB: { label: '无', filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never },
+    tasks: [gapTask],
+    nowSec: BASE + 4000
+  })
+  const gapSample = gapPayload.groups.A.samples[0]
+  assert.equal(gapSample.durationSec, 1800)
+  assert.equal(gapSample.dispatchSumSec, 1200)
+  assert.equal(gapPayload.groups.A.durationSec.median, 1800)
+  assert.equal(gapPayload.groups.A.dispatchSumSec.median, 1200)
+  assert.ok(gapPayload.filterRules.some((r) => r.includes('累计派发')))
+  assert.ok(gapPayload.deltas.some((d) => d.metric === 'dispatchSumMedian'))
+
+  // 多次派发不等于返工；只有已确认返工派发计为返工，协作为独立策略。
+  const multiTask: ComparisonTaskInput = {
+    taskKey: 'run_x::multi',
+    runId: 'run_x',
+    taskId: 'multi',
+    title: '多次派发任务',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'core_dev',
+    isRework: true,
+    qualityUnit: unit('u_multi', 'passed', 'passed'),
+    dispatches: [
+      dispatch('multi-d1', { startSec: BASE, durationSec: 100, tokens: 100, workload: 'normal' }),
+      dispatch('multi-d2', { startSec: BASE + 110, durationSec: 100, tokens: 100, workload: 'normal' })
+    ]
+  }
+  const syncTask: ComparisonTaskInput = {
+    taskKey: 'run_x::sync',
+    runId: 'run_x',
+    taskId: 'sync',
+    title: '同步任务',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'sync_wave',
+    isRework: false,
+    qualityUnit: unit('u_sync', 'passed', 'passed'),
+    dispatches: [dispatch('sync-d', { startSec: BASE, durationSec: 100, tokens: 100, workload: 'sync' })]
+  }
+  const confirmedReworkTask: ComparisonTaskInput = {
+    taskKey: 'run_x::fix',
+    runId: 'run_x',
+    taskId: 'fix',
+    title: '确认返工任务',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'rework_fix',
+    isRework: true,
+    qualityUnit: unit('u_fix', 'passed', 'not_first_pass'),
+    dispatches: [dispatch('fix-d', { startSec: BASE, durationSec: 100, tokens: 100, workload: 'rework', isRework: true })]
+  }
+  const strategyPayload = buildComparison({
+    groupA: { label: '全部', filter: emptyFilter() as never },
+    groupB: { label: '无', filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never },
+    tasks: [multiTask, syncTask, confirmedReworkTask],
+    nowSec: BASE + 4000
+  })
+  const byTask = new Map(strategyPayload.groups.A.samples.map((s) => [s.taskId, s]))
+  assert.equal(byTask.get('multi')?.rework, false)
+  assert.equal(byTask.get('multi')?.strategy, 'multi_dispatch')
+  assert.equal(byTask.get('sync')?.rework, false)
+  assert.equal(byTask.get('sync')?.strategy, 'sync_collaboration')
+  assert.equal(byTask.get('fix')?.rework, true)
+  assert.equal(byTask.get('fix')?.strategy, 'retry_rework')
+  assert.equal(strategyPayload.groups.A.rework.count, 1)
+  assert.equal(strategyPayload.groups.A.rework.rate.denominator, 3)
+})
+
+test('comparison quality uses confirmed business-unit acceptance, counts known failures without usage, and blocks efficiency for insufficient, incomparable or all-failed groups', () => {
+  const a1 = task('run_a::a1', { durationSec: 600, tokens: 1000, qualityUnit: unit('u1', 'passed', 'passed') })
+  const a2 = task('run_a::a2', { durationSec: 1200, tokens: 2000, qualityUnit: unit('u2', 'passed', 'passed') })
+  const a3 = task('run_a::a3', { durationSec: 1800, tokens: 3000, qualityUnit: unit('u3', 'passed', 'passed') })
+  const a4 = task('run_a::a4', { durationSec: 2400, tokens: 4000, qualityUnit: unit('u4', 'missing', 'excluded') })
+  const b1 = task('run_b::b1', {
+    durationSec: 40,
+    tokens: 200,
+    status: 'failed',
+    qualityUnit: unit('ub1', 'failed', 'failed_first'),
+    dispatches: [dispatch('b1-d', { startSec: BASE, durationSec: 40, tokens: 200, model: 'codex-m', agent: 'codex', status: 'failed' })]
+  })
+  const b2 = task('run_b::b2', {
+    durationSec: 50,
+    tokens: 300,
+    status: 'failed',
+    qualityUnit: unit('ub2', 'failed', 'failed_first'),
+    dispatches: [dispatch('b2-d', { startSec: BASE, durationSec: 50, tokens: 300, model: 'codex-m', agent: 'codex', status: 'failed' })]
+  })
+  const b3Missing = task('run_b::b3', {
+    durationSec: 60,
+    tokens: null,
+    status: 'failed',
+    qualityUnit: unit('ub3', 'failed', 'failed_first'),
+    dispatches: [dispatch('b3-d', { startSec: BASE, durationSec: 60, model: 'codex-m', agent: 'codex', status: 'failed', tokenDetail: 'missing', tokens: null })]
+  })
+  const payload = buildComparison({
+    groupA: { label: '基线', filter: emptyFilter({ models: ['claude-m'] }) as never },
+    groupB: { label: '候选', filter: emptyFilter({ models: ['codex-m'] }) as never },
+    tasks: [a1, a2, a3, a4, b1, b2, b3Missing],
+    nowSec: BASE + 5000
+  })
+  const a = payload.groups.A
+  const b = payload.groups.B
+  // 未验收/历史缺失的业务单元不进入一次通过分母，也不被当作通过。
+  assert.equal(a.firstPass.numerator, 3)
+  assert.equal(a.firstPass.denominator, 3)
+  assert.equal(a.firstPass.pct, 100)
+  assert.ok(a.firstPass.note?.includes('未验收') || a.firstPass.note?.includes('缺失'))
+  const a4Sample = a.samples.find((s) => s.taskId === 'a4')!
+  assert.equal(a4Sample.firstPass, null)
+  assert.equal(a4Sample.qualityFirstResult, 'missing')
+  assert.equal(a4Sample.qualityCounted, true)
+  assert.ok(a4Sample.firstPassReason.includes('验收') || a4Sample.firstPassReason.includes('未知'))
+  // 重开缺少记录时显示未知，而非未重开。
+  assert.equal(a.reopen.recorded, 0)
+  assert.equal(a.reopen.reopened, null)
+  assert.equal(a.reopen.rate, null)
+  assert.ok(a.reopen.note.includes('缺少重开事件记录'))
+  assert.equal(a4Sample.reopened, null)
+
+  // 失败任务即使缺日志也计入已确认失败与失败率，只是不进入 Token 分布。
+  assert.equal(b.failed.count, 3)
+  assert.equal(b.failed.rate.numerator, 3)
+  assert.equal(b.failed.rate.denominator, 3)
+  assert.equal(b.failed.rate.pct, 100)
+  assert.equal(b.qualityTaskCount, 3)
+  assert.equal(b.tokens.count, 2)
+  assert.equal(b.tokens.median, 250)
+  const b3Sample = b.samples.find((s) => s.taskId === 'b3')!
+  assert.equal(b3Sample.tokens, null)
+  assert.equal(b3Sample.included, false)
+  assert.equal(b3Sample.qualityCounted, true)
+  assert.equal(b3Sample.failed, true)
+  assert.ok(b3Sample.exclusionReasons.includes('usage_missing'))
+  // 候选组全部失败，即使更快也不能判为高效。
+  assert.equal(payload.qualityGuard.candidateFaster, true)
+  assert.equal(payload.qualityGuard.efficiencyClaimAllowed, false)
+  assert.ok(payload.qualityGuard.reasons.some((r) => r.includes('全部失败') && r.includes('不能判定为高效')))
+
+  // 基线样本不足：任一组不足都不能判高效。
+  const insufficient = buildComparison({
+    groupA: { label: '基线少', filter: emptyFilter({ taskKeys: ['run_a::a1', 'run_a::a2'] }) as never },
+    groupB: {
+      label: '候选正常',
+      filter: emptyFilter({ taskKeys: ['run_a::a1', 'run_a::a2', 'run_a::a3'] }) as never
+    },
+    tasks: [
+      task('run_a::a1', { durationSec: 600, tokens: 1000, qualityUnit: unit('u1', 'passed', 'passed') }),
+      task('run_a::a2', { durationSec: 1200, tokens: 2000, qualityUnit: unit('u2', 'passed', 'passed') }),
+      task('run_a::a3', { durationSec: 120, tokens: 500, qualityUnit: unit('u3', 'passed', 'passed') })
+    ],
+    nowSec: BASE + 5000,
+    minSamples: 3
+  })
+  assert.equal(insufficient.qualityGuard.candidateFaster, true)
+  assert.equal(insufficient.qualityGuard.efficiencyClaimAllowed, false)
+  assert.ok(insufficient.qualityGuard.reasons.some((r) => r.includes('样本不足') && r.includes('不能判定为高效')))
+
+  // 统计版本/口径不一致：即使两组质量未恶化也不能判高效。
+  const incomparable = buildComparison({
+    groupA: { label: '基线', filter: emptyFilter({ taskKeys: ['run_a::a1', 'run_a::a2', 'run_a::a3', 'run_a::old'] }) as never },
+    groupB: { label: '候选', filter: emptyFilter({ taskKeys: ['run_b::b1', 'run_b::b2', 'run_b::b3', 'run_b::b4'] }) as never },
+    tasks: [
+      task('run_a::a1', { durationSec: 600, tokens: 1000, qualityUnit: unit('u1', 'passed', 'passed') }),
+      task('run_a::a2', { durationSec: 1200, tokens: 2000, qualityUnit: unit('u2', 'passed', 'passed') }),
+      task('run_a::a3', { durationSec: 1800, tokens: 3000, qualityUnit: unit('u3', 'passed', 'passed') }),
+      task('run_a::old', { durationSec: 600, tokens: 1000, statsVersion: 'comparison-2025-01.v0', qualityUnit: unit('uold', 'passed', 'passed') }),
+      task('run_b::b1', { durationSec: 120, tokens: 500, qualityUnit: unit('v1', 'passed', 'passed') }),
+      task('run_b::b2', { durationSec: 180, tokens: 600, qualityUnit: unit('v2', 'passed', 'passed') }),
+      task('run_b::b3', { durationSec: 240, tokens: 700, qualityUnit: unit('v3', 'passed', 'passed') }),
+      task('run_b::b4', { durationSec: 300, tokens: 800, qualityUnit: unit('v4', 'passed', 'passed') })
+    ],
+    nowSec: BASE + 5000
+  })
+  assert.equal(incomparable.confounders.find((c) => c.code === 'stats_version')?.detected, true)
+  assert.ok(incomparable.groups.A.samples.find((s) => s.taskId === 'old')?.exclusionReasons.includes('version_mismatch'))
+  assert.equal(incomparable.qualityGuard.efficiencyClaimAllowed, false)
+  assert.ok(incomparable.qualityGuard.reasons.some((r) => (r.includes('版本') || r.includes('口径')) && r.includes('不能判定为高效')))
 })
