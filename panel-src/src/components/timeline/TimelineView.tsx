@@ -15,6 +15,7 @@ import {
 } from '../../store/useDashboardStore'
 import {
   dispatchTip,
+  fmtAbsTs,
   fmtDurLong,
   fmtTok,
   primaryDurationShort,
@@ -431,6 +432,41 @@ export default function TimelineView() {
               ) : null}
             </div>
             <div className="tl-tok-split">{tokenBreakdownText(validPay.tokens.bucket)}</div>
+          </div>
+        </div>
+      ) : null}
+      {validPay.coordinator && validPay.coordinator.status !== 'unassigned' ? (
+        <div
+          className="tl-metric"
+          title={[
+            '协调者估算（区间近似，与 Worker 分列，跨 Run 交叠只计一次）',
+            ` Worker ${fmtTok(validPay.coordinator.workerTotal)} + 协调者 ${fmtTok(validPay.coordinator.bucket.total)} = ${fmtTok(validPay.coordinator.combinedTotal)} · 协调占比 ${validPay.coordinator.sharePct === null ? '—' : `${validPay.coordinator.sharePct}%`}`,
+            ` 无法区分 ${fmtTok(validPay.coordinator.unidentifiable.total)}（${validPay.coordinator.unidentifiableEvents} 条）`,
+            ...validPay.coordinator.notes.map((n) => `\n${n}`)
+          ].join('\n')}
+        >
+          <Icon name="approx" size={13} />
+          <div>
+            <div className="k">
+              协调者估算 · 占比{' '}
+              {validPay.coordinator.sharePct === null ? '—' : `${validPay.coordinator.sharePct}%`}
+            </div>
+            <div className="v">
+              {validPay.coordinator.status === 'unknown' && validPay.coordinator.bucket.total === 0
+                ? '未知'
+                : fmtTok(validPay.coordinator.bucket.total)}
+              {validPay.coordinator.unidentifiable.total > 0 ? (
+                <span className="tl-tok-pending">
+                  {' '}
+                  · 无法区分 {fmtTok(validPay.coordinator.unidentifiable.total)}
+                </span>
+              ) : null}
+            </div>
+            <div className="tl-tok-split">
+              {validPay.coordinator.windowStart !== null || validPay.coordinator.windowEnd !== null
+                ? `${fmtAbsTs(validPay.coordinator.windowStart)} → ${fmtAbsTs(validPay.coordinator.windowEnd)}`
+                : '估算区间未知'}
+            </div>
           </div>
         </div>
       ) : null}

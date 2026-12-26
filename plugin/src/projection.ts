@@ -3,6 +3,7 @@
 // cross-Run deduplicated Token ledgers, large-Spec auto-folding, and manager alerts.
 
 import type { DiscoveredSpec } from './discovery.ts'
+import { computeCoordinatorLedger } from './coordinatorUsage.ts'
 import type { GhPrNode, GhRepoGraph, GhSubIssueNode } from './githubSync.ts'
 import type {
   HostSnapshot,
@@ -973,6 +974,7 @@ function buildDashboardSummary(opts: {
   dispatchWorkloads: Map<string, DispatchWorkload>
   reworkTaskKeys: Set<string>
   totalTaskKeys: number
+  nowSec: number
 }): DashboardSummary {
   let totalTasks = 0
   let completed = 0
@@ -1035,12 +1037,18 @@ function buildDashboardSummary(opts: {
     else normalTokens += m.usage.total
   }
 
-  let coordinatorApproxTokens = 0
-  let coordinatorApproxTurns = 0
-  for (const cm of opts.tokenResult.byCoordinatorSessionRun.values()) {
-    coordinatorApproxTokens += cm.bucket.total
-    coordinatorApproxTurns += cm.bucket.turns
+  const scopedRunIds = new Set<string>()
+  for (const s of opts.specs) {
+    if (s.currentRunId) scopedRunIds.add(s.currentRunId)
+    for (const rid of s.historicalRunIds) scopedRunIds.add(rid)
   }
+  const coordinatorLedger = computeCoordinatorLedger(opts.tokenResult, {
+    runIds: scopedRunIds,
+    workerTotal: historicalTotalTokens,
+    asOf: opts.nowSec
+  })
+  const coordinatorApproxTokens = coordinatorLedger.bucket.total
+  const coordinatorApproxTurns = coordinatorLedger.bucket.turns
 
   return {
     totalTasks,
@@ -1508,6 +1516,12 @@ export function projectSpecDashboard(opts: {
       tokenResult: opts.tokenResult,
       dispatchWorkloads: globalDispatchWorkloads
     })
+    const specRunIds = [sp.currentRunId, ...sp.historicalRunIds].filter((x): x is string => Boolean(x))
+    const coordinatorUsage = computeCoordinatorLedger(opts.tokenResult, {
+      runIds: specRunIds,
+      workerTotal: specLedger.historicalTotal.total,
+      asOf: nowSec
+    })
 
     let coordinatorApprox: CoordinatorApproxSummary | null = null
     if (sp.currentRunId) {
@@ -1527,7 +1541,6 @@ export function projectSpecDashboard(opts: {
 
     const foldMeta = computeFoldMeta(nodes, intraEdges)
     const displayTitle = parentGraph?.title ?? sp.itemTitle
-    const specRunIds = [sp.currentRunId, ...sp.historicalRunIds].filter((x): x is string => Boolean(x))
     const durationMetrics = computeRequirementDurations({
       scope: 'requirement',
       evidence: sp.timeEvidence,
@@ -1561,6 +1574,7 @@ export function projectSpecDashboard(opts: {
       counts,
       tokens: specLedger,
       coordinatorApprox,
+      coordinatorUsage,
       nodes,
       intraEdges,
       foldMeta,
@@ -1596,7 +1610,8 @@ export function projectSpecDashboard(opts: {
     tokenResult: opts.tokenResult,
     dispatchWorkloads: globalDispatchWorkloads,
     reworkTaskKeys: globalReworkTaskKeys,
-    totalTaskKeys: globalTotalTaskKeys
+    totalTaskKeys: globalTotalTaskKeys,
+    nowSec
   })
 
   return {
@@ -1735,6 +1750,21 @@ export function projectRunDashboard(opts: {
       }
     }
   }
+  const runLedger = run
+    ? aggregateLedgerFromDispatches({
+        currentDispatches: dispatches,
+        allDispatches: dispatches,
+        tokenResult: opts.tokenResult,
+        dispatchWorkloads
+      })
+    : null
+  const coordinatorUsage = run
+    ? computeCoordinatorLedger(opts.tokenResult, {
+        runIds: [run.id],
+        workerTotal: runLedger?.historicalTotal.total ?? 0,
+        asOf: nowSec
+      })
+    : null
 
   const lane: SpecSwimlane | null = run
     ? {
@@ -1756,13 +1786,9 @@ export function projectRunDashboard(opts: {
         currentRunObjective: run.objective,
         historicalRunIds: [],
         counts: summarizeCounts(nodes),
-        tokens: aggregateLedgerFromDispatches({
-          currentDispatches: dispatches,
-          allDispatches: dispatches,
-          tokenResult: opts.tokenResult,
-          dispatchWorkloads
-        }),
+        tokens: runLedger!,
         coordinatorApprox,
+        ...(coordinatorUsage ? { coordinatorUsage } : {}),
         nodes,
         intraEdges,
         foldMeta: computeFoldMeta(nodes, intraEdges),
@@ -1800,7 +1826,8 @@ export function projectRunDashboard(opts: {
     tokenResult: opts.tokenResult,
     dispatchWorkloads,
     reworkTaskKeys,
-    totalTaskKeys: tasks.length
+    totalTaskKeys: tasks.length,
+    nowSec
   })
 
   return {

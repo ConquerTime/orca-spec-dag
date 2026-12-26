@@ -2,6 +2,7 @@
 // Reuses already-projected Spec swimlanes for row identity & status sovereignty,
 // then attaches window-clipped timing metrics derived from local dispatch windows.
 
+import { computeCoordinatorLedger } from './coordinatorUsage.ts'
 import type { GhRepoGraph } from './githubSync.ts'
 import type { LocalDispatchRecord, LocalRunsBundle, LocalTaskRecord } from './localOrchestration.ts'
 import { classifyStep, compileReworkRegex, matchTaskToSubIssues, type StepClassification } from './projection.ts'
@@ -106,6 +107,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
   }
 
   const allScopeDispatches = new Map<string, LocalDispatchRecord>()
+  const allScopeRunIds = new Set<string>()
   const dispatchWorkload = (dispatchId: string): DispatchWorkload =>
     classByDispatch.get(dispatchId)?.workload ?? 'unknown'
   const tasksByKey: Record<string, TimelineTask> = {}
@@ -119,6 +121,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     const laneRunIds = isRunLane
       ? (lane.currentRunId ? [lane.currentRunId] : [])
       : [lane.currentRunId, ...lane.historicalRunIds].filter((x): x is string => Boolean(x))
+    for (const rid of laneRunIds) allScopeRunIds.add(rid)
 
     const laneTasks: LocalTaskRecord[] = []
     const laneDispatches: LocalDispatchRecord[] = []
@@ -321,6 +324,18 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
       })
     }
 
+    const laneTokens = computeTimelineTokenUsage(opts.tokenResult, {
+      dispatchIds: laneDispatches.map((d) => d.dispatchId),
+      windowStart,
+      windowEnd
+    })
+    const laneCoordinator = computeCoordinatorLedger(opts.tokenResult, {
+      runIds: laneRunIds,
+      workerTotal: laneTokens.bucket.total,
+      windowStart,
+      windowEnd,
+      asOf: opts.dashboard.asOf ?? nowSec
+    })
     lanes.push({
       specKey: lane.specKey,
       title: lane.title,
@@ -331,11 +346,8 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
       metrics: laneMetrics,
       activeSegments: laneSegments,
       nodes,
-      tokens: computeTimelineTokenUsage(opts.tokenResult, {
-        dispatchIds: laneDispatches.map((d) => d.dispatchId),
-        windowStart,
-        windowEnd
-      }),
+      tokens: laneTokens,
+      coordinator: laneCoordinator,
       ...(lane.timeEvidence !== undefined ? { timeEvidence: lane.timeEvidence } : {}),
       durations: laneDurations
     })
@@ -398,6 +410,18 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
       ? opts.dashboard.emptyMessage || '当前项目暂无可用的本地执行时间数据'
       : null
 
+  const projectTokens = computeTimelineTokenUsage(opts.tokenResult, {
+    dispatchIds: allScopeDispatches.keys(),
+    windowStart,
+    windowEnd
+  })
+  const projectCoordinator = computeCoordinatorLedger(opts.tokenResult, {
+    runIds: allScopeRunIds,
+    workerTotal: projectTokens.bucket.total,
+    windowStart,
+    windowEnd,
+    asOf: opts.dashboard.asOf ?? nowSec
+  })
   return {
     range,
     runId: opts.runId ?? null,
@@ -410,11 +434,8 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     completions: completions.slice().sort((a, b) => a - b),
     tasks: tasksByKey,
     lanes,
-    tokens: computeTimelineTokenUsage(opts.tokenResult, {
-      dispatchIds: allScopeDispatches.keys(),
-      windowStart,
-      windowEnd
-    }),
+    tokens: projectTokens,
+    coordinator: projectCoordinator,
     emptyMessage
   }
 }

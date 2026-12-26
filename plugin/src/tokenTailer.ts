@@ -73,12 +73,58 @@ export type DispatchTokenMetric = {
   durationSec: number | null
 }
 
+export type CoordinatorGapReason = 'missing_start' | 'missing_end' | 'missing_source'
+
+export type CoordinatorWindowInput = {
+  runId: string
+  sessionId: string
+  startTs: number | null
+  endTs: number | null
+  extendedToAsOf?: boolean
+  gapReason?: CoordinatorGapReason | null
+}
+
+export type CoordinatorWindowInfo = {
+  runId: string
+  sessionId: string
+  startTs: number | null
+  endTs: number | null
+  extendedToAsOf: boolean
+  gapReason: CoordinatorGapReason | null
+}
+
+export type CoordinatorPendingReason =
+  | 'overlapping_runs'
+  | 'no_matching_run'
+  | 'missing_event_time'
+  | 'missing_start'
+  | 'missing_end'
+
+export type PendingCoordinatorEvent = TokenEvent & {
+  sessionId: string
+  provider: string
+  runIds: string[]
+  reason: CoordinatorPendingReason
+}
+
+export type CoordinatorWindowGap = {
+  runId: string
+  sessionId: string
+  reason: CoordinatorGapReason
+}
+
 export type CoordinatorTokenMetric = {
   sessionId: string
   provider: string
   model: string | null
   provenance: 'interval_approx'
   bucket: TokenBucket
+  runId?: string
+  startTs?: number | null
+  endTs?: number | null
+  extendedToAsOf?: boolean
+  events?: TokenEvent[]
+  gapReason?: CoordinatorGapReason | null
 }
 
 export type TokenCollectionResult = {
@@ -86,6 +132,9 @@ export type TokenCollectionResult = {
   byCoordinatorSessionRun: Map<string, CoordinatorTokenMetric> // key: `${runId}:${sessionId}`
   /** Deduped usage events that could not be attributed to a single dispatch (listed as pending). */
   pending?: PendingTokenEvent[]
+  coordinatorWindows?: CoordinatorWindowInfo[]
+  coordinatorPending?: PendingCoordinatorEvent[]
+  coordinatorWindowGaps?: CoordinatorWindowGap[]
   coveragePct: number
   cacheHits: number
   totalSessions: number
@@ -753,7 +802,7 @@ export class TokenTailer {
 
   async collect(opts: {
     dispatches: LocalDispatchRecord[]
-    coordinatorWindows: Array<{ runId: string; sessionId: string; startTs: number; endTs: number }>
+    coordinatorWindows: CoordinatorWindowInput[]
     storage?: StoragePort
     allowRescan?: boolean
   }): Promise<TokenCollectionResult> {
@@ -979,35 +1028,153 @@ export class TokenTailer {
       }
     }
 
-    // Coordinator sessions (approximate interval attribution — kept strictly separate from Worker totals)
-    const byCoordinatorSessionRun = new Map<string, CoordinatorTokenMetric>()
-    const coordEventsCache = new Map<string, { provider: string; optModel: string | null; events: TokenEvent[] }>()
+    // Coordinator sessions (approximate interval attribution — kept strictly separate from Worker totals).
+    // Attribution happens once over every coordinator window in the complete related set:
+    // a single event belongs to at most one Run window, overlapping runs leave it pending
+    // (counted once at the parent scope), and a missing start never guesses a lookback window.
+    const coordinatorWindows: CoordinatorWindowInfo[] = []
+    const seenCoordWin = new Set<string>()
     for (const cw of opts.coordinatorWindows) {
-      const rec = records.get(cw.sessionId)
-      if (!rec) continue
-      let loaded = coordEventsCache.get(cw.sessionId)
-      if (!loaded) {
-        const resolved = this.resolveSessionFiles(rec, false)
-        if (resolved.paths.length === 0) continue
-        const evs: TokenEvent[] = []
-        for (const p of resolved.paths) {
-          const read = this.fileTailer.readFileEvents(resolved.provider, p)
-          if (read) evs.push(...read.events)
-        }
-        loaded = { provider: resolved.provider, optModel: resolved.optModel, events: evs }
-        coordEventsCache.set(cw.sessionId, loaded)
+      if (!cw.runId || !cw.sessionId) continue
+      const key = `${cw.runId}:${cw.sessionId}`
+      if (seenCoordWin.has(key)) continue
+      seenCoordWin.add(key)
+      const startTs = typeof cw.startTs === 'number' && Number.isFinite(cw.startTs) ? cw.startTs : null
+      const endTs = typeof cw.endTs === 'number' && Number.isFinite(cw.endTs) ? cw.endTs : null
+      let gapReason: CoordinatorGapReason | null = cw.gapReason ?? null
+      if (!gapReason) {
+        if (startTs === null) gapReason = 'missing_start'
+        else if (endTs === null || endTs <= startTs) gapReason = 'missing_end'
       }
-      const winStart = cw.startTs - 60
-      const winEnd = cw.endTs + 300
-      const windowEvents = loaded.events.filter((e) => e.t !== null && e.t >= winStart && e.t <= winEnd)
-      const bucket = sumTokenEvents(windowEvents)
-      byCoordinatorSessionRun.set(`${cw.runId}:${cw.sessionId}`, {
+      coordinatorWindows.push({
+        runId: cw.runId,
         sessionId: cw.sessionId,
-        provider: loaded.provider,
-        model: bucket.primaryModel ?? loaded.optModel,
-        provenance: 'interval_approx',
-        bucket
+        startTs,
+        endTs,
+        extendedToAsOf: Boolean(cw.extendedToAsOf),
+        gapReason
       })
+    }
+    const byCoordinatorSessionRun = new Map<string, CoordinatorTokenMetric>()
+    const coordinatorPending: PendingCoordinatorEvent[] = []
+    const coordWindowGaps = new Map<string, CoordinatorWindowGap>()
+    for (const w of coordinatorWindows) {
+      if (w.gapReason) {
+        coordWindowGaps.set(`${w.runId}:${w.sessionId}`, {
+          runId: w.runId,
+          sessionId: w.sessionId,
+          reason: w.gapReason
+        })
+      }
+    }
+    const coordWindowsBySession = new Map<string, CoordinatorWindowInfo[]>()
+    for (const w of coordinatorWindows) {
+      const arr = coordWindowsBySession.get(w.sessionId) ?? []
+      arr.push(w)
+      coordWindowsBySession.set(w.sessionId, arr)
+    }
+    for (const [sessionId, windows] of coordWindowsBySession) {
+      const rec = records.get(sessionId)
+      const markMissingSource = (): void => {
+        for (const w of windows) {
+          coordWindowGaps.set(`${w.runId}:${w.sessionId}`, {
+            runId: w.runId,
+            sessionId,
+            reason: 'missing_source'
+          })
+        }
+      }
+      if (!rec) {
+        markMissingSource()
+        continue
+      }
+      const resolved = this.resolveSessionFiles(rec, false)
+      if (resolved.paths.length === 0) {
+        markMissingSource()
+        continue
+      }
+      const rawEvents: TokenEvent[] = []
+      for (const p of resolved.paths) {
+        const read = this.fileTailer.readFileEvents(resolved.provider, p)
+        if (read) rawEvents.push(...read.events)
+      }
+      const events = dedupeSessionEvents(rawEvents)
+      const validWindows = windows.filter(
+        (w): w is CoordinatorWindowInfo & { startTs: number; endTs: number } =>
+          !w.gapReason && w.startTs !== null && w.endTs !== null
+      )
+      const missingStartWindows = windows.filter((w) => w.gapReason === 'missing_start')
+      const missingEndWindows = windows.filter((w) => w.gapReason === 'missing_end')
+      const runEvents = new Map<string, TokenEvent[]>()
+      for (const w of windows) runEvents.set(w.runId, [])
+
+      for (const ev of events) {
+        if (ev.t === null) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: windows.map((w) => w.runId),
+            reason: 'missing_event_time'
+          })
+          continue
+        }
+        const t = ev.t
+        const matches = validWindows.filter((w) => t >= w.startTs && t < w.endTs)
+        if (matches.length === 1) {
+          runEvents.get(matches[0].runId)!.push(ev)
+        } else if (matches.length > 1) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: matches.map((w) => w.runId),
+            reason: 'overlapping_runs'
+          })
+        } else if (missingStartWindows.length > 0) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: missingStartWindows.map((w) => w.runId),
+            reason: 'missing_start'
+          })
+        } else if (missingEndWindows.length > 0) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: missingEndWindows.map((w) => w.runId),
+            reason: 'missing_end'
+          })
+        } else {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: windows.map((w) => w.runId),
+            reason: 'no_matching_run'
+          })
+        }
+      }
+
+      for (const w of windows) {
+        const dEvents = runEvents.get(w.runId) ?? []
+        const bucket = sumTokenEvents(dEvents)
+        byCoordinatorSessionRun.set(`${w.runId}:${sessionId}`, {
+          sessionId,
+          provider: resolved.provider,
+          model: bucket.primaryModel ?? resolved.optModel,
+          provenance: 'interval_approx',
+          bucket,
+          runId: w.runId,
+          startTs: w.startTs,
+          endTs: w.endTs,
+          extendedToAsOf: w.extendedToAsOf,
+          events: dEvents,
+          ...(w.gapReason ? { gapReason: w.gapReason } : {})
+        })
+      }
     }
 
     if (cacheDirty) {
@@ -1019,6 +1186,9 @@ export class TokenTailer {
       byDispatch,
       byCoordinatorSessionRun,
       pending,
+      coordinatorWindows,
+      coordinatorPending,
+      coordinatorWindowGaps: [...coordWindowGaps.values()],
       coveragePct: totalDispatches > 0 ? Math.round((attributedDispatches / totalDispatches) * 1000) / 10 : 100,
       cacheHits,
       totalSessions,

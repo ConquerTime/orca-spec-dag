@@ -74,6 +74,19 @@ export function timelineRangeLabel(range: TimelineRange | string): string {
   return ({ '1h': '最近 1 小时', '7d': '7天', '30d': '30天', all: '全部' } as Record<string, string>)[range] || '全部'
 }
 
+export function coordinatorGapTip(reason: string): string {
+  return (
+    ({
+      missing_start: '缺少起点，不估算回看窗口',
+      missing_end: '缺少可确认的结束事件',
+      missing_source: '缺少会话记录或日志',
+      missing_event_time: '用量事件缺少时间戳',
+      overlapping_runs: '跨 Run 交叠，只计一次且无法归入单个 Run',
+      outside_window: '未命中任何 Run 时段'
+    } as Record<string, string>)[reason] || reason
+  )
+}
+
 export function pendingReasonTip(reason: TokenAttributionReason | string): string {
   return (
     ({

@@ -543,7 +543,7 @@ export default function LeftInspectorRail() {
         <div className="section-title">
           <span>Spec 汇总账单</span>
         </div>
-        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} />
+        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} coordUsage={sp.coordinatorUsage} />
       </div>
       {sp.itemWaitText || sp.itemQuestion ? (
         <div className="pane-section">

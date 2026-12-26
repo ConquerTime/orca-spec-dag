@@ -299,6 +299,62 @@ export type CoordinatorApproxSummary = {
   runId: string
 }
 
+export type CoordinatorGapReason =
+  | 'missing_start'
+  | 'missing_end'
+  | 'missing_source'
+  | 'missing_event_time'
+  | 'overlapping_runs'
+  | 'outside_window'
+
+export type CoordinatorGap = {
+  reason: CoordinatorGapReason
+  runId: string | null
+  sessionId: string | null
+  events: number
+  tokens: number
+  /** False when the source log/record is missing and the gap amount is unknown. */
+  amountKnown: boolean
+}
+
+export type CoordinatorRunUsage = {
+  runId: string
+  sessionId: string
+  startTs: number | null
+  endTs: number | null
+  /** Window ends at the fixed as-of cutoff because work in this Run is still active. */
+  extendedToAsOf: boolean
+  estimated: boolean
+  bucket: TokenBucket
+  events: number
+  provider: string
+  model: string | null
+  gapReason: CoordinatorGapReason | null
+}
+
+/**
+ * Requirement-level coordinator bill, kept separate from the Worker ledger.
+ * `bucket` = unique events inside valid Run windows (cross-Run overlaps counted once).
+ * `unidentifiable` = events that cannot be assigned to one Run (overlap / no match / untimed / missing start).
+ */
+export type CoordinatorUsageLedger = {
+  workerTotal: number
+  bucket: TokenBucket
+  combinedTotal: number
+  /** coordinator ÷ (Worker + coordinator), 1 decimal; null when combinedTotal is 0. */
+  sharePct: number | null
+  estimated: boolean
+  windowStart: number | null
+  windowEnd: number | null
+  asOf: number
+  status: 'ok' | 'partial' | 'unknown' | 'unassigned'
+  runs: CoordinatorRunUsage[]
+  unidentifiable: TokenBucket
+  unidentifiableEvents: number
+  gaps: CoordinatorGap[]
+  notes: string[]
+}
+
 export type FoldMeta = {
   autoFold: boolean
   completedBaselineIds: string[]
@@ -326,6 +382,7 @@ export type SpecSwimlane = {
   counts: SpecCounts
   tokens: DualTokenLedger
   coordinatorApprox: CoordinatorApproxSummary | null
+  coordinatorUsage?: CoordinatorUsageLedger
   nodes: SubTaskNode[]
   intraEdges: Array<{ from: string; to: string; isCycle?: boolean }>
   foldMeta: FoldMeta
@@ -801,6 +858,7 @@ export type TimelineLane = {
   activeSegments: Array<{ s: number; e: number }>
   nodes: TimelineNode[]
   tokens?: TimelineTokenUsage
+  coordinator?: CoordinatorUsageLedger
   timeEvidence?: SpecTimeEvidence
   durations?: RequirementTimeMetrics
 }
@@ -840,6 +898,8 @@ export type TimelinePayload = {
   lanes: TimelineLane[]
   /** Deduplicated window-scoped Worker token usage for all dispatches in the selected scope. */
   tokens?: TimelineTokenUsage
+  /** Deduplicated coordinator estimate over the same Run scope and window. */
+  coordinator?: CoordinatorUsageLedger
   emptyMessage: string | null
 }
 

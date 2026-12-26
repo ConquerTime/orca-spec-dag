@@ -299,6 +299,10 @@ function makeSessionEnv(nowMs = 20_000 * 1000) {
     'sid-excl',
     JSON.stringify({ provider: 'claude', options: { model: 'claude-e' }, providerHandleChain: [{ handle: { sessionId: 'csid-excl' } }] })
   )
+  ins.run(
+    'sid-coord',
+    JSON.stringify({ provider: 'claude', options: { model: 'claude-c' }, providerHandleChain: [{ handle: { sessionId: 'csid-coord' } }] })
+  )
   db.close()
   const writeClaude = (
     csid: string,
@@ -353,6 +357,54 @@ function makeSessionEnv(nowMs = 20_000 * 1000) {
   }
   return { root, claudeDir, writeClaude, mkDispatch, tailerEnv }
 }
+
+test('coordinator windows count cross-run overlapping events once and leave gaps when start or attribution is missing', async () => {
+  const env = makeSessionEnv()
+  if (!env) return
+  try {
+    env.writeClaude('csid-coord', [
+      { id: 'c1', reqId: 'r1', timestamp: new Date(1100 * 1000).toISOString(), input: 100 },
+      { id: 'c2', reqId: 'r2', timestamp: new Date(2500 * 1000).toISOString(), input: 200 },
+      { id: 'c3', reqId: 'r3', timestamp: new Date(3500 * 1000).toISOString(), input: 300 },
+      { id: 'c4', reqId: 'r4', timestamp: new Date(5000 * 1000).toISOString(), input: 400 },
+      { id: 'c5', reqId: 'r5', input: 500 }
+    ])
+    const tailer = new TokenTailer(env.tailerEnv)
+    const res = await tailer.collect({
+      dispatches: [],
+      coordinatorWindows: [
+        { runId: 'run1', sessionId: 'sid-coord', startTs: 1000, endTs: 3000 },
+        { runId: 'run2', sessionId: 'sid-coord', startTs: 2000, endTs: 4000 }
+      ],
+      allowRescan: false
+    })
+    // [1000,3000) and [2000,4000) overlap at [2000,3000): c2 is counted once, never in either Run.
+    assert.equal(res.byCoordinatorSessionRun.get('run1:sid-coord')?.bucket.total, 100)
+    assert.equal(res.byCoordinatorSessionRun.get('run2:sid-coord')?.bucket.total, 300)
+    const pending = res.coordinatorPending ?? []
+    const sumByReason = new Map<string, number>()
+    for (const ev of pending) {
+      sumByReason.set(ev.reason, (sumByReason.get(ev.reason) ?? 0) + ev.input + ev.output + ev.cacheRead + ev.cacheWrite)
+    }
+    assert.equal(sumByReason.get('overlapping_runs'), 200)
+    assert.equal(sumByReason.get('no_matching_run'), 400)
+    assert.equal(sumByReason.get('missing_event_time'), 500)
+
+    // A window without a start is never guessed: it stays a gap and cannot claim events.
+    const noStart = await tailer.collect({
+      dispatches: [],
+      coordinatorWindows: [{ runId: 'run3', sessionId: 'sid-coord', startTs: null, endTs: 6000 }],
+      allowRescan: false
+    })
+    assert.equal(noStart.byCoordinatorSessionRun.get('run3:sid-coord')?.bucket.total, 0)
+    assert.ok(noStart.coordinatorWindowGaps?.some((g) => g.runId === 'run3' && g.reason === 'missing_start'))
+    const noStartPending = noStart.coordinatorPending ?? []
+    assert.ok(noStartPending.some((e) => e.reason === 'missing_start'))
+    assert.ok(noStartPending.filter((e) => e.reason !== 'missing_event_time').every((e) => e.reason === 'missing_start'))
+  } finally {
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
 
 test('shared-session attribution keeps unique-window events, leaves overlap/no-match/missing-time pending, and dedupes references', async () => {
   const env = makeSessionEnv()
