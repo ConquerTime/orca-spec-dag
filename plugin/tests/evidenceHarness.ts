@@ -444,4 +444,3 @@ export async function mountEvidenceWorker(env: EvidenceFixture, options?: MountE
   const worker = await mountWorker(customModule, { host })
   return { worker, host, runtimeHolder }
 }
-
