@@ -3,7 +3,8 @@
 // calls, no external network requests; browsing and refreshing stay local.
 
 import type { GhRepoGraph } from './githubSync.ts'
-import type { LocalDispatchRecord, LocalRunsBundle } from './localOrchestration.ts'
+import type { LocalDispatchRecord, LocalRunsBundle, LocalTaskRecord } from './localOrchestration.ts'
+import { sanitizeText } from './localOrchestration.ts'
 import { classifyStep, compileReworkRegex } from './projection.ts'
 import { aggregateQualitySummaries, computeRequirementQuality } from './quality.ts'
 import type {
@@ -17,6 +18,10 @@ import type {
   OverviewCoverageState,
   OverviewHint,
   OverviewPayload,
+  OverviewRankItem,
+  OverviewRankMetric,
+  OverviewRanking,
+  OverviewRankings,
   OverviewRequirement,
   OverviewRun,
   OverviewState,
@@ -232,6 +237,141 @@ function dispatchOverlapsWindow(
   return (ws === null || end > ws) && (we === null || d.start < we)
 }
 
+type RankMetricFact = {
+  value: number | null
+  basis: string | null
+  partial: boolean
+  note: string | null
+}
+
+const RANK_METRICS: OverviewRankMetric[] = ['duration', 'tokens', 'rework', 'wait', 'coordinator', 'repeated']
+
+const RANK_DEFINITIONS: Record<
+  OverviewRankMetric,
+  { label: string; unit: 'sec' | 'tokens' | 'count'; note: string }
+> = {
+  duration: {
+    label: '历时',
+    unit: 'sec',
+    note: '按历时降序：优先交付历时，缺少可靠交付边界时改用执行历时并标明口径；均缺失列为未知。'
+  },
+  tokens: {
+    label: 'Token',
+    unit: 'tokens',
+    note: '按窗口内已归属、去重的 Worker Token 降序；协调者另计；缺日志或未派发列为未知，部分覆盖保留已知小计。'
+  },
+  rework: {
+    label: '返工',
+    unit: 'sec',
+    note: '按确认返工耗时降序：仅明确失败重试或可核实修复目标，不含首次开发、复审与同步；无有效派发列为未知。'
+  },
+  wait: {
+    label: '等待',
+    unit: 'sec',
+    note: '按派发间空窗降序（执行历时 − 活跃执行）；不含首派前与验收等待；无有效派发列为未知。'
+  },
+  coordinator: {
+    label: '协调开销',
+    unit: 'tokens',
+    note: '按协调者估算 Token 降序（单列，不与 Worker 相加）；缺少协调者时段或日志列为未知，估算缺口标为部分。'
+  },
+  repeated: {
+    label: '重复调用',
+    unit: 'count',
+    note: '按重复调用候选数降序：同一任务后续派发或带 retry/follow_up 的派发；仅为调查线索，不直接判为浪费；无执行记录列为未知。'
+  }
+}
+
+function countRepeatedCalls(
+  tasks: LocalTaskRecord[],
+  bundle: LocalRunsBundle,
+  scopeDispatchIds: Set<string>
+): { count: number; taskCount: number } | null {
+  if (scopeDispatchIds.size === 0) return null
+  let count = 0
+  let taskCount = 0
+  for (const task of tasks) {
+    const ds = (bundle.dispatchesByTask.get(task.id) ?? [])
+      .filter((d) => scopeDispatchIds.has(d.dispatchId))
+      .slice()
+      .sort((a, b) => {
+        const sa = a.startTs !== null && Number.isFinite(a.startTs) ? a.startTs : Number.POSITIVE_INFINITY
+        const sb = b.startTs !== null && Number.isFinite(b.startTs) ? b.startTs : Number.POSITIVE_INFINITY
+        return sa - sb || a.dispatchId.localeCompare(b.dispatchId)
+      })
+    if (ds.length === 0) continue
+    const candidates = new Set<string>()
+    ds.forEach((d, idx) => {
+      if (idx > 0) candidates.add(d.dispatchId)
+      if (d.retryOfDispatchId || d.followUpOfDispatchId) candidates.add(d.dispatchId)
+    })
+    if (candidates.size > 0) {
+      taskCount++
+      count += candidates.size
+    }
+  }
+  return { count, taskCount }
+}
+
+function buildRankings(opts: {
+  requirements: OverviewRequirement[]
+  facts: Map<string, { order: number; facts: Record<OverviewRankMetric, RankMetricFact> }>
+  scopeLabel: string
+  scopeNote: string
+}): OverviewRankings {
+  const metrics = {} as Record<OverviewRankMetric, OverviewRanking>
+  for (const metric of RANK_METRICS) {
+    const def = RANK_DEFINITIONS[metric]
+    const entries = opts.requirements.map((req) => {
+      const fact = opts.facts.get(req.specKey)?.facts[metric] ?? {
+        value: null,
+        basis: null,
+        partial: false,
+        note: '无可用数据'
+      }
+      const order = opts.facts.get(req.specKey)?.order ?? 0
+      const unknown = fact.value === null
+      return {
+        order,
+        item: {
+          specKey: req.specKey,
+          shortLabel: req.shortLabel,
+          title: req.title,
+          color: req.color,
+          rank: null as number | null,
+          value: fact.value,
+          basis: fact.basis,
+          unknown,
+          partial: fact.partial,
+          note: fact.note
+        } satisfies OverviewRankItem
+      }
+    })
+    entries.sort((a, b) => {
+      if (a.item.unknown !== b.item.unknown) return a.item.unknown ? 1 : -1
+      if (!a.item.unknown && a.item.value !== b.item.value) return (b.item.value ?? 0) - (a.item.value ?? 0)
+      return a.order - b.order
+    })
+    let nextRank = 0
+    for (const entry of entries) {
+      entry.item.rank = entry.item.unknown ? null : ++nextRank
+    }
+    const items = entries.map((e) => e.item)
+    metrics[metric] = {
+      metric,
+      label: def.label,
+      unit: def.unit,
+      scopeLabel: opts.scopeLabel,
+      scopeNote: opts.scopeNote,
+      note: def.note,
+      unknownCount: items.filter((i) => i.unknown).length,
+      partialCount: items.filter((i) => i.partial).length,
+      items
+    }
+  }
+  return metrics
+}
+
 export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
   const nowSec = Math.round(opts.nowSec)
   const tz = resolveOverviewTimezone(opts.timezone)
@@ -322,6 +462,8 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
   let requirementsCompleted = 0
   let subtasksTotal = 0
   let subtasksCompleted = 0
+
+  const rankFacts = new Map<string, { order: number; facts: Record<OverviewRankMetric, RankMetricFact> }>()
 
   dashboard.specs.forEach((spec, idx) => {
     const lane = timeline.lanes.find((l) => l.specKey === spec.specKey) ?? null
@@ -442,6 +584,96 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
       deliveredInWindow: delivered,
       quality
     }
+    const specScopeDispatchIds = new Set<string>()
+    for (const rid of specRunIds.get(spec.specKey) ?? []) {
+      for (const d of opts.bundle.dispatchesByRun.get(rid) ?? []) {
+        if (d.dispatchId) specScopeDispatchIds.add(d.dispatchId)
+      }
+    }
+    const repeatedCalls = countRepeatedCalls(specTasks, opts.bundle, specScopeDispatchIds)
+    let durationValue: number | null = null
+    let durationBasis: string | null = null
+    if (
+      req.deliverySec !== null &&
+      req.deliveryState !== 'missing' &&
+      req.deliveryState !== 'anomalous'
+    ) {
+      durationValue = req.deliverySec
+      durationBasis = '交付历时'
+    } else if (req.executionSec !== null) {
+      durationValue = req.executionSec
+      durationBasis = '执行历时'
+    }
+    const tokenUnknown = req.coverageState === 'no_logs' || req.dispatchCount === 0
+    const ledger = lane?.coordinator ?? null
+    let coordinatorValue: number | null = null
+    let coordinatorPartial = false
+    let coordinatorNote: string | null = null
+    if (!ledger || ledger.status === 'unassigned') {
+      coordinatorValue = null
+      coordinatorNote = '未找到协调者记录或时段，协调开销未知'
+    } else if (ledger.status === 'unknown') {
+      coordinatorValue = null
+      coordinatorNote = ledger.notes[0] || '协调者缺少可用时段或日志，协调开销未知'
+    } else {
+      coordinatorValue = ledger.bucket.total
+      coordinatorPartial = ledger.status === 'partial'
+      coordinatorNote =
+        ledger.status === 'partial'
+          ? ledger.notes[0] || '协调者估算存在缺口，显示已知小计'
+          : '协调者区间估算（单列，不与 Worker 相加）'
+    }
+    rankFacts.set(spec.specKey, {
+      order: idx,
+      facts: {
+        duration: {
+          value: durationValue,
+          basis: durationBasis,
+          partial: false,
+          note: durationValue === null ? '缺少交付与执行历时边界' : null
+        },
+        tokens: {
+          value: tokenUnknown ? null : req.workerTokens,
+          basis: 'Worker Token',
+          partial: req.coverageState === 'partial',
+          note: tokenUnknown
+            ? req.dispatchCount === 0
+              ? '无执行记录'
+              : '缺少本地 Token 日志，用量未知'
+            : req.coverageState === 'partial'
+              ? '部分派发缺少日志或逐轮明细，显示已知小计'
+              : null
+        },
+        rework: {
+          value: req.reworkSec,
+          basis: '确认返工',
+          partial: false,
+          note: req.reworkSec === null ? '无有效派发，返工耗时未知' : req.reworkTokens > 0 ? `返工 Token ${req.reworkTokens}` : null
+        },
+        wait: {
+          value: req.waitSec,
+          basis: '派发间空窗',
+          partial: false,
+          note: req.waitSec === null ? '无有效派发，等待未知' : null
+        },
+        coordinator: {
+          value: coordinatorValue,
+          basis: '协调者估算',
+          partial: coordinatorPartial,
+          note: coordinatorNote
+        },
+        repeated: {
+          value: repeatedCalls ? repeatedCalls.count : null,
+          basis: '重复调用候选',
+          partial: Boolean(repeatedCalls && repeatedCalls.count > 0),
+          note: repeatedCalls
+            ? repeatedCalls.count > 0
+              ? `${repeatedCalls.taskCount} 个任务存在重复派发/重试/跟进候选，仅作调查线索，不直接判为浪费`
+              : '未发现重复派发/重试/跟进候选'
+            : '无执行记录，重复调用候选未知'
+        }
+      }
+    })
     rawRequirements.push({ req, order: idx })
   })
 
@@ -453,6 +685,19 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     return a.order - b.order
   })
   const requirements = rawRequirements.map((x) => x.req)
+  const rangeText =
+    range === '1h' ? '最近 1 小时' : range === '7d' ? '7 天' : range === '30d' ? '30 天' : '全部'
+  const entityText =
+    opts.entityKind === 'project'
+      ? dashboard.projectKey || '当前项目'
+      : dashboard.botName || '当前 Bot'
+  const rankings = buildRankings({
+    requirements,
+    facts: rankFacts,
+    scopeLabel: `${opts.entityKind === 'project' ? '项目' : 'Bot'} ${entityText} · 窗口 ${rangeText} · 纳入 ${requirements.length} 个需求（当前与历史 Run）`,
+    scopeNote: '仅统计当前项目关联需求及其当前/历史 Run；临时 Run 不单独纳入；未知项单独列在末尾，不按 0 计。'
+  })
+
 
   // Rework tokens across the project: dedupe dispatches shared across specs.
   let reworkTokens = 0
@@ -482,23 +727,38 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     if (dispatchOverlapsWindow(norm, windowStart, windowEnd, nowSec)) windowDispatchIds.add(d.dispatchId)
   }
 
-  const attentionRaw: OverviewAttention[] = dashboard.alerts.map((a) => ({
-    id: a.id,
-    severity: a.severity,
-    kind: a.kind,
-    anchor: a.anchor,
-    summary: a.summary,
-    tooltip: a.tooltip,
-    pendingHuman: Boolean(PENDING_HUMAN_KINDS[a.kind]),
-    specKey: a.specKey ?? null,
-    nodeId: a.nodeId ?? null,
-    runId: a.runId ?? null,
-    taskId: a.taskId ?? null,
-    itemNumber: a.itemNumber ?? null,
-    workspaceId: a.workspaceId ?? null,
-    terminalId: a.terminalId ?? null,
-    url: a.url ?? null
-  }))
+  const specLabelByKey = new Map(requirements.map((r) => [r.specKey, r.shortLabel]))
+  const attentionRaw: OverviewAttention[] = dashboard.alerts.map((a) => {
+    const rawSummary =
+      a.kind === 'item_waiting'
+        ? (a.specKey ? dashboard.specs.find((s) => s.specKey === a.specKey)?.itemQuestion ?? null : null) ||
+          (a.specKey ? dashboard.specs.find((s) => s.specKey === a.specKey)?.itemWaitText ?? null : null) ||
+          a.summary
+        : a.summary
+    const summary = sanitizeText(rawSummary, 80)
+    return {
+      id: a.id,
+      severity: a.severity,
+      kind: a.kind,
+      anchor: a.anchor,
+      summary,
+      tooltip: sanitizeText(a.tooltip, 240),
+      pendingHuman: Boolean(PENDING_HUMAN_KINDS[a.kind]),
+      specKey: a.specKey ?? null,
+      specLabel: a.specKey ? specLabelByKey.get(a.specKey) ?? null : null,
+      nodeId: a.nodeId ?? null,
+      runId: a.runId ?? null,
+      taskId: a.taskId ?? null,
+      itemNumber: a.itemNumber ?? null,
+      workspaceId: a.workspaceId ?? null,
+      terminalId: a.terminalId ?? null,
+      url: a.url ?? null,
+      analyzeQuestion: sanitizeText(
+        `围绕「${summary}」说明发生了什么、可能原因和下一步检查；区分已验证事实、合理推断与数据不足。`,
+        400
+      )
+    }
+  })
   const attentionScore = (a: OverviewAttention): number => {
     if (a.severity === 'P0') return 0
     if (a.pendingHuman) return 1
@@ -612,6 +872,7 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     primaryState: states[0],
     summary,
     requirements,
+    rankings,
     attention,
     hints,
     trend,

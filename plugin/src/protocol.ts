@@ -1041,6 +1041,7 @@ export type OverviewAttention = {
   tooltip: string
   pendingHuman: boolean
   specKey?: string | null
+  specLabel?: string | null
   nodeId?: string | null
   runId?: string | null
   taskId?: string | null
@@ -1048,7 +1049,38 @@ export type OverviewAttention = {
   workspaceId?: string | null
   terminalId?: string | null
   url?: string | null
+  /** 脱敏后的专项分析问题；用于从异常直接发起分析。 */
+  analyzeQuestion: string
 }
+
+export type OverviewRankMetric = 'duration' | 'tokens' | 'rework' | 'wait' | 'coordinator' | 'repeated'
+
+export type OverviewRankItem = {
+  specKey: string
+  shortLabel: string
+  title: string
+  color: string
+  rank: number | null
+  value: number | null
+  basis: string | null
+  unknown: boolean
+  partial: boolean
+  note: string | null
+}
+
+export type OverviewRanking = {
+  metric: OverviewRankMetric
+  label: string
+  unit: 'sec' | 'tokens' | 'count'
+  scopeLabel: string
+  scopeNote: string
+  note: string
+  unknownCount: number
+  partialCount: number
+  items: OverviewRankItem[]
+}
+
+export type OverviewRankings = Record<OverviewRankMetric, OverviewRanking>
 
 export type OverviewTrendPoint = {
   key: string
@@ -1223,6 +1255,7 @@ export type OverviewPayload = {
   primaryState: OverviewState
   summary: OverviewSummary
   requirements: OverviewRequirement[]
+  rankings: OverviewRankings
   attention: OverviewAttention[]
   hints: OverviewHint[]
   trend: OverviewTrendPoint[]
@@ -1727,7 +1760,7 @@ export const SNAPSHOT_RULES_VERSION = 'metrics-2026-12.v1'
 export const PANEL_RESPONSE_BUDGET_BYTES = 500 * 1024
 export const PUSH_BUDGET_BYTES = 200 * 1024
 
-export type SnapshotScopeKind = 'requirement' | 'run' | 'task' | 'dispatch'
+export type SnapshotScopeKind = 'project' | 'requirement' | 'run' | 'task' | 'dispatch'
 
 export type SnapshotScopeRequest = {
   kind: SnapshotScopeKind
@@ -1744,6 +1777,12 @@ export type SnapshotScopeRequest = {
 
 export type SnapshotCreateInput = SnapshotScopeRequest
 
+export type SnapshotIncludedObject = {
+  kind: 'requirement' | 'run'
+  id: string
+  label: string
+}
+
 export type SnapshotResolvedScope = {
   kind: SnapshotScopeKind
   label: string
@@ -1757,6 +1796,8 @@ export type SnapshotResolvedScope = {
   runIds: string[]
   taskIds: string[]
   dispatchIds: string[]
+  /** 项目分析明确列出的纳入对象（需求与 Run）；其他范围可省略。 */
+  included?: SnapshotIncludedObject[]
   windowStart: number | null
   windowEnd: number | null
   range: TimelineRange

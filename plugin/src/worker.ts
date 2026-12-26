@@ -1694,7 +1694,7 @@ export function createWorkerRuntime(
 
   async function resolveSnapshotContext(input: SnapshotCreateInput) {
     const timezone = input.timezone ?? null
-    if (input.kind === 'requirement') {
+    if (input.kind === 'requirement' || input.kind === 'project') {
       const entityKind: EntityKind =
         input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
           ? 'project'

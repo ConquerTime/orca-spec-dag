@@ -526,3 +526,100 @@ test('analysis entry freezes a click-time snapshot version, passes selected mode
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('project analysis fixes all project requirements and runs as included objects independent of any UI search', async () => {
+  const sqlite = getSqlite()
+  if (!sqlite) return
+  const root = mkdtempSync(join(tmpdir(), 'specdag-project-analysis-'))
+  const env = seedFlowEnv(root)
+  if (!env) {
+    rmSync(root, { recursive: true, force: true })
+    return
+  }
+  const skillDir = join(root, 'home', '.agents', 'skills', 'analyze-task')
+  mkdirSync(skillDir, { recursive: true })
+  writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: analyze-task\nversion: 1.0.0\n---\n# test\n', 'utf8')
+
+  const mounted = await mountFlowWorker(env)
+  try {
+    const prepared = (await mounted.worker.request('analysis.prepare' as never, {
+      scope: {
+        kind: 'project',
+        entityKind: 'bot',
+        botName: 'alpha-bot',
+        range: 'all',
+        timezone: 'UTC'
+      },
+      questionType: '综合复盘'
+    } as never)) as unknown as AnalysisPrepareResult
+    assert.equal(prepared.scope.kind, 'project')
+    assert.deepEqual(prepared.scope.runIds, ['run_r1', 'run_r2'])
+    assert.deepEqual(prepared.scope.dispatchIds, ['ctx_a', 'ctx_b', 'ctx_c', 'ctx_d'])
+    assert.ok(prepared.scope.label.includes('项目'))
+    assert.ok(prepared.scope.label.includes('1 个需求'))
+    assert.ok(prepared.scope.label.includes('Alpha delivery'))
+    const included = prepared.scope.included || []
+    assert.ok(included.some((o) => o.kind === 'requirement' && o.id === 'acme/alpha#100'))
+    assert.ok(included.some((o) => o.kind === 'run' && o.id === 'run_r1'))
+    assert.ok(included.some((o) => o.kind === 'run' && o.id === 'run_r2'))
+    assert.ok(prepared.summary.includes('【纳入对象】'))
+    assert.ok(prepared.summary.includes('Alpha delivery'))
+    assert.ok(prepared.summary.includes('run_r1'))
+    assert.ok(prepared.summary.includes('run_r2'))
+    assert.ok(prepared.summary.includes('170,000'))
+    assert.ok(prepared.summary.includes('30,000'))
+    assert.equal(prepared.summary.includes(SECRET), false)
+    assert.equal(prepared.summary.includes(LOCAL_PATH), false)
+
+    const summaryResp = (await mounted.worker.request('snapshot.query', {
+      snapshotId: prepared.snapshotId,
+      revision: prepared.revision,
+      kind: 'summary'
+    })) as SnapshotQueryResponse<SnapshotSummaryData>
+    assert.equal(summaryResp.data.scope.kind, 'project')
+    assert.equal(summaryResp.data.tokens.workerTotal, 170000)
+    assert.equal(summaryResp.data.tokens.coordinatorTotal, 30000)
+    assert.equal(summaryResp.data.tokens.combinedTotal, 200000)
+
+    // A second project prepare with a different question type still includes every requirement/run,
+    // even when a caller had previously searched/filtered the overview list on the panel side.
+    const searched = (await mounted.worker.request('analysis.prepare' as never, {
+      scope: {
+        kind: 'project',
+        entityKind: 'bot',
+        botName: 'alpha-bot',
+        range: 'all',
+        timezone: 'UTC'
+      },
+      questionType: '耗时'
+    } as never)) as unknown as AnalysisPrepareResult
+    assert.deepEqual(searched.scope.runIds, prepared.scope.runIds)
+    assert.deepEqual(searched.scope.dispatchIds, prepared.scope.dispatchIds)
+    assert.equal(searched.questionType, '耗时')
+
+    const started = await mounted.worker.request('analysis.chat.start', {
+      analysisId: prepared.analysisId,
+      agent: 'omp',
+      model: 'mock/flow-model',
+      workspaceId: 'wt-safe',
+      prompt: prepared.prompt,
+      summary: prepared.summary,
+      questionType: prepared.questionType,
+      scope: { kind: 'project', entityKind: 'bot', botName: 'alpha-bot', label: prepared.scopeLabel },
+      snapshotId: prepared.snapshotId,
+      revision: prepared.revision
+    })
+    assert.equal(started.status, 'accepted')
+    assert.equal(started.scope.kind, 'project')
+    assert.equal(started.scope.snapshotId, prepared.snapshotId)
+    assert.equal(started.snapshotStatus.state, 'available')
+    const sends = mounted.analysisCli.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'send')
+    assert.equal(sends.length, 1)
+    assert.ok(sends[0].args[3].includes('【纳入对象】'))
+    assert.ok(sends[0].args[3].includes('run_r2'))
+    assert.equal(sends[0].args[3].includes(SECRET), false)
+  } finally {
+    await mounted.worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

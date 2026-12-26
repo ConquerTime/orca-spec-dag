@@ -22,6 +22,7 @@ import type {
   OverviewAttention,
   OverviewHint,
   OverviewPayload,
+  OverviewRankMetric,
   PendingFocus,
   PluginSettings,
   ProjectsListResponse,
@@ -140,6 +141,7 @@ export type DashboardState = {
   overviewRange: TimelineRange
   overviewFilter: OverviewFilter
   overviewSearch: string
+  overviewRankMetric: OverviewRankMetric
   overviewScrollY: number
 
   // Requirement detail (independent page opened from the overview list)
@@ -216,6 +218,7 @@ const initialState: DashboardState = {
   overviewRange: '7d',
   overviewFilter: 'all',
   overviewSearch: '',
+  overviewRankMetric: 'duration',
   overviewScrollY: 0,
   detailSpecKey: null,
   detail: null,
@@ -906,6 +909,48 @@ async function handleOverviewAttention(item: OverviewAttention): Promise<void> {
   }
 }
 
+/** 从总览异常直接发起专项分析：范围和问题在点击时固定，不读取搜索/筛选条件。 */
+function openOverviewAnomalyAnalysis(item: OverviewAttention): void {
+  const ov = state.overview
+  const entityKind = ov?.entityKind ?? state.entityKind
+  const botName = entityKind === 'bot' ? ov?.botName ?? state.botName : null
+  const projectKey = entityKind === 'project' ? ov?.projectKey ?? state.projectKey : null
+  const common = {
+    entityKind,
+    botName,
+    projectKey,
+    range: ov?.range,
+    timezone: ov?.timezone ?? null
+  }
+  const question = item.analyzeQuestion || `围绕异常「${item.summary}」说明发生了什么、可能原因和下一步检查；区分已验证事实、合理推断与数据不足。`
+  let target: AnalysisEntryTarget | null = null
+  if (item.specKey) {
+    const req = ov?.requirements.find((r) => r.specKey === item.specKey)
+    target = {
+      ...common,
+      kind: 'requirement',
+      specKey: item.specKey,
+      label: `需求 ${req?.shortLabel || item.specLabel || item.specKey} · 异常：${item.summary}`,
+      questionType: '自定义问题',
+      question
+    }
+  } else if (item.runId) {
+    target = {
+      ...common,
+      kind: 'run',
+      runId: item.runId,
+      label: `Run ${item.runId} · 异常：${item.summary}`,
+      questionType: '自定义问题',
+      question
+    }
+  }
+  if (target) {
+    dashboardActions.openAnalysis(target)
+    return
+  }
+  if (item.url) openExternalUrl(item.url)
+}
+
 async function selectSubTask(specKey: string, nodeId: string): Promise<void> {
   setState({
     selectedKind: 'node',
@@ -1529,9 +1574,14 @@ export const dashboardActions = {
     setState({ overviewSearch: search })
   },
 
+  setOverviewRankMetric(metric: OverviewRankMetric) {
+    setState({ overviewRankMetric: metric })
+  },
+
   openSpecGraph,
   openRunFromOverview,
   handleOverviewAttention,
+  openOverviewAnomalyAnalysis,
   openRequirementDetail,
   closeRequirementDetail,
   loadRequirementDetail,

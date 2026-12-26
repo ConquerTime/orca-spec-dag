@@ -232,6 +232,50 @@ function resolveScopeEntities(opts: {
     })
   const sortedUnique = (list: string[]): string[] => [...new Set(list.filter(Boolean))].sort()
 
+  if (request.kind === 'project') {
+    const specs = dashboard.specs
+    const runIds = sortedUnique(
+      specs.flatMap((s) => [s.currentRunId ?? '', ...s.historicalRunIds])
+    )
+    const tasks = sortTasks(runIds.flatMap((rid) => bundle.tasksByRun.get(rid) ?? []))
+    const dispatches = dedupeDispatches(runIds.flatMap((rid) => bundle.dispatchesByRun.get(rid) ?? []))
+      .sort((a, b) => a.dispatchId.localeCompare(b.dispatchId))
+    const includedRequirements = specs.map((s) => ({
+      kind: 'requirement' as const,
+      id: safeId(s.specKey),
+      label: safeId(s.shortLabel || s.title || s.specKey, 80)
+    }))
+    const includedRuns = runIds.map((rid) => {
+      const run = bundle.runs.get(rid)
+      return {
+        kind: 'run' as const,
+        id: safeId(rid),
+        label: safeId(run?.objective || `Run ${rid}`, 80)
+      }
+    })
+    const entityKind = base.entityKind ?? dashboard.entityKind ?? 'bot'
+    const entityName = entityKind === 'project' ? base.projectKey || '当前项目' : base.botName || '当前 Bot'
+    const labels = includedRequirements.slice(0, 3).map((r) => r.label).join('、')
+    const suffix = includedRequirements.length > 0 ? `：${labels}${includedRequirements.length > 3 ? ' 等' : ''}` : ''
+    return {
+      scope: {
+        ...base,
+        kind: 'project',
+        label: safeId(`项目 ${entityName} · 纳入 ${includedRequirements.length} 个需求${suffix}`, 80),
+        specKey: null,
+        runId: null,
+        taskId: null,
+        dispatchId: null,
+        runIds,
+        taskIds: sortedUnique(tasks.map((t) => t.id)),
+        dispatchIds: sortedUnique(dispatches.map((d) => d.dispatchId)),
+        included: [...includedRequirements, ...includedRuns]
+      },
+      tasks,
+      dispatches
+    }
+  }
+
   if (request.kind === 'requirement') {
     const specKey = request.specKey || (dashboard.specs.length === 1 ? dashboard.specs[0].specKey : null)
     if (!specKey) {
@@ -561,6 +605,20 @@ export function buildSnapshotData(opts: BuildContext): {
       windowStart,
       windowEnd
     })
+  } else if (scope.kind === 'project') {
+    const base = computeRequirementDurations({
+      scope: 'run',
+      runCreatedAts: runIds.map((rid) => opts.bundle.runs.get(rid)?.createdAt ?? null),
+      taskCompletedAts: tasks.map((t) => t.completedAt),
+      dispatches: timedInputs,
+      nowSec,
+      windowStart,
+      windowEnd
+    })
+    durations = overrideNonExecutionDurations(
+      base,
+      '项目范围不包含单一需求的提出、验收与处理起点记录'
+    )
   } else {
     const base = computeRequirementDurations({
       scope: 'run',
@@ -594,7 +652,7 @@ export function buildSnapshotData(opts: BuildContext): {
         })
 
   const coordinator: CoordinatorUsageLedger | null =
-    scope.kind === 'requirement' || scope.kind === 'run'
+    scope.kind === 'requirement' || scope.kind === 'run' || scope.kind === 'project'
       ? (scope.kind === 'requirement' && lane?.coordinator
           ? lane.coordinator
           : computeCoordinatorLedger(opts.tokenResult, {

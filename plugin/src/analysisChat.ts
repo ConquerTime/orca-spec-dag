@@ -292,7 +292,7 @@ function defaultPromptFor(questionType: AnalysisQuestionType, question: string |
 function sanitizeScopeRef(raw: unknown): AnalysisScopeRef | null {
   if (!isObject(raw)) return null
   const kind = asString(raw.kind)
-  if (kind !== 'requirement' && kind !== 'run' && kind !== 'task' && kind !== 'dispatch') return null
+  if (kind !== 'project' && kind !== 'requirement' && kind !== 'run' && kind !== 'task' && kind !== 'dispatch') return null
   const pick = (key: string, max = 160): string | null => {
     const v = asString(raw[key])
     return v ? sanitizeText(v, max) : null

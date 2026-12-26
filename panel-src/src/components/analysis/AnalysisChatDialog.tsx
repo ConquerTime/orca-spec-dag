@@ -169,7 +169,8 @@ export default function AnalysisChatDialog() {
       ...(target.entityKind ? { entityKind: target.entityKind } : {}),
       botName: target.botName ?? null,
       projectKey: target.projectKey ?? null,
-      ...(target.range ? { range: target.range } : {})
+      ...(target.range ? { range: target.range } : {}),
+      ...(target.timezone ? { timezone: target.timezone } : {})
     }
     rpc('analysis.prepare', {
       scope: scopeInput,
@@ -199,7 +200,7 @@ export default function AnalysisChatDialog() {
     }
     // 对象、问题类型变化时重新固定点击时版本
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target?.kind, target?.specKey, target?.runId, target?.taskId, target?.dispatchId, target?.questionType, prepareNonce])
+  }, [target?.kind, target?.specKey, target?.runId, target?.taskId, target?.dispatchId, target?.questionType, target?.range, target?.entityKind, target?.botName, target?.projectKey, target?.timezone, prepareNonce])
 
   function changeQuestionType(next: AnalysisQuestionType) {
     setQuestionType(next)
@@ -610,6 +611,20 @@ export default function AnalysisChatDialog() {
                 <span className="analysis-meta-val">新增独立分析 Token；原任务账单不变</span>
               </div>
             </div>
+            {prepared?.scope.included && prepared.scope.included.length > 0 ? (
+              <div className="analysis-included" data-analysis-included="1">
+                <div className="analysis-meta-key">纳入对象（{prepared.scope.included.length}）</div>
+                <ul className="analysis-included-list">
+                  {prepared.scope.included.map((obj) => (
+                    <li key={`${obj.kind}:${obj.id}`} data-included-kind={obj.kind} data-included-id={obj.id}>
+                      <span className="tag tag-neutral">{obj.kind === 'requirement' ? '需求' : 'Run'}</span>{' '}
+                      {obj.label}
+                      <span className="analysis-muted"> · {obj.id}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
             <div className="analysis-meta-key">脱敏摘要</div>
             <pre id="analysis-confirm-summary" className="analysis-summary-preview">
               {summary || '（待生成脱敏摘要）'}

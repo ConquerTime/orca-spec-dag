@@ -2,6 +2,9 @@ import { useMemo } from 'react'
 import type {
   OverviewAttention,
   OverviewHint,
+  OverviewPayload,
+  OverviewRankMetric,
+  OverviewRanking,
   OverviewRequirement,
   OverviewState,
   TimelineRange
@@ -9,6 +12,7 @@ import type {
 import { dashboardActions, useDashboardStore, type OverviewFilter } from '../../store/useDashboardStore'
 import { fmtDurLong, fmtTok, timelineRangeLabel } from '../../lib/format'
 import { Icon, alertIcon } from '../icons/Icon'
+import AnalysisEntryButtons from '../analysis/AnalysisEntryButtons'
 
 const RANGES: Array<[TimelineRange, string]> = [
   ['1h', '1小时'],
@@ -23,6 +27,22 @@ const FILTERS: Array<[OverviewFilter, string]> = [
   ['active', '进行中'],
   ['completed', '已完成']
 ]
+
+const RANK_METRICS: Array<[OverviewRankMetric, string]> = [
+  ['duration', '历时'],
+  ['tokens', 'Token'],
+  ['rework', '返工'],
+  ['wait', '等待'],
+  ['coordinator', '协调开销'],
+  ['repeated', '重复调用']
+]
+
+function fmtRankValue(ranking: OverviewRanking, value: number | null): string {
+  if (value === null) return '未知'
+  if (ranking.unit === 'sec') return fmtDurLong(value)
+  if (ranking.unit === 'tokens') return fmtTok(value)
+  return `${value} 次`
+}
 
 const STATE_LABEL: Record<OverviewState, string> = {
   loading: '加载中',
@@ -135,30 +155,130 @@ function OverviewAttentionList({ items }: { items: OverviewAttention[] }) {
         </div>
       ) : (
         <div className="ov-attention-list">
-          {items.map((a) => (
-            <button
-              key={a.id}
-              className={`ov-attention-item ${severityClass(a.severity)}`}
-              data-ov-attention={a.id}
-              data-ov-pending-human={a.pendingHuman ? '1' : '0'}
-              type="button"
-              title={a.tooltip}
-              onClick={() => void dashboardActions.handleOverviewAttention(a)}
-            >
-              <span className="ov-attn-sev">{a.severity}</span>
-              <span className="ov-attn-ico">
-                <Icon name={alertIcon(a.kind)} size={12} />
-              </span>
-              <span className="ov-attn-anchor">{a.anchor}</span>
-              <span className="ov-attn-summary">{a.summary}</span>
-              {a.pendingHuman ? (
-                <span className="tag tag-ready">
-                  <Icon name="hand" size={10} /> 待人工
+          {items.map((a) => {
+            const canAnalyze = Boolean(a.specKey || a.runId)
+            return (
+              <div
+                key={a.id}
+                className={`ov-attention-item ${severityClass(a.severity)}`}
+                data-ov-attention-row={a.id}
+                data-ov-pending-human={a.pendingHuman ? '1' : '0'}
+              >
+                <button
+                  className="ov-attention-main"
+                  data-ov-attention={a.id}
+                  type="button"
+                  title={`${a.tooltip} · 点击直达证据`}
+                  onClick={() => void dashboardActions.handleOverviewAttention(a)}
+                >
+                  <span className="ov-attn-sev">{a.severity}</span>
+                  <span className="ov-attn-ico">
+                    <Icon name={alertIcon(a.kind)} size={12} />
+                  </span>
+                  <span className="ov-attn-anchor">{a.anchor}</span>
+                  <span className="ov-attn-summary">{a.summary}</span>
+                  {a.pendingHuman ? (
+                    <span className="tag tag-ready">
+                      <Icon name="hand" size={10} /> 待人工
+                    </span>
+                  ) : null}
+                  <span className="ov-attn-go">
+                    <Icon name={a.specKey || a.runId ? 'chevron-right' : a.url ? 'external-link' : 'arrow-up-right'} size={11} />
+                  </span>
+                </button>
+                <span className="ov-attention-actions">
+                  <button
+                    className="ov-attention-action"
+                    data-ov-attention-evidence={a.id}
+                    type="button"
+                    title="直达对应任务或 Run 证据"
+                    onClick={() => void dashboardActions.handleOverviewAttention(a)}
+                  >
+                    直达证据
+                  </button>
+                  {canAnalyze ? (
+                    <button
+                      className="ov-attention-action analyze"
+                      data-ov-attention-analyze={a.id}
+                      type="button"
+                      title="把该异常固定为专项问题并发起独立 AI 分析"
+                      onClick={() => dashboardActions.openOverviewAnomalyAnalysis(a)}
+                    >
+                      <Icon name="bot" size={10} /> 专项分析
+                    </button>
+                  ) : null}
                 </span>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function OverviewRankingSection({ ov }: { ov: OverviewPayload }) {
+  const state = useDashboardStore()
+  const ranking = ov.rankings?.[state.overviewRankMetric] ?? null
+  if (!ranking) return null
+  return (
+    <section id="ov-ranking" className="ov-section" aria-label="项目排行">
+      <div className="ov-section-head">
+        <h2 className="ov-section-title">
+          <Icon name="target" size={13} /> 项目排行
+        </h2>
+        <div className="seg-switch" role="group" aria-label="排行指标">
+          {RANK_METRICS.map(([metric, label]) => (
+            <button
+              key={metric}
+              className={`seg-btn${state.overviewRankMetric === metric ? ' active' : ''}`}
+              data-ov-rank-metric={metric}
+              type="button"
+              onClick={() => dashboardActions.setOverviewRankMetric(metric)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="ov-rank-meta">
+        <span data-ov-rank-scope="1">{ranking.scopeLabel}</span>
+        <span data-ov-rank-scope-note="1">{ranking.scopeNote}</span>
+        <span data-ov-rank-note="1">{ranking.note}</span>
+        <span className={`tag ${ranking.unknownCount > 0 ? 'tag-orange' : 'tag-neutral'}`} data-ov-rank-unknown={ranking.unknownCount}>
+          未知 {ranking.unknownCount}
+        </span>
+        {ranking.partialCount > 0 ? (
+          <span className="tag tag-orange" data-ov-rank-partial={ranking.partialCount}>
+            部分 / 线索 {ranking.partialCount}
+          </span>
+        ) : null}
+      </div>
+      {ranking.items.length === 0 ? (
+        <div className="ov-empty-inline">当前项目暂无需求可排行</div>
+      ) : (
+        <div className="ov-rank-list" role="list" aria-label={`${ranking.label} 排行`}>
+          {ranking.items.map((item) => (
+            <button
+              key={item.specKey}
+              className="ov-rank-row"
+              data-ov-rank-item={item.specKey}
+              data-ov-rank-unknown={item.unknown ? '1' : '0'}
+              type="button"
+              title={item.note || `查看 ${item.shortLabel} 详情`}
+              onClick={() => void dashboardActions.openRequirementDetail(item.specKey)}
+            >
+              <span className="ov-rank-pos">{item.rank !== null ? `#${item.rank}` : '—'}</span>
+              <span className="dot-sm" style={{ background: item.color }} />
+              <span className="ov-rank-name">{item.shortLabel}</span>
+              <span className="ov-rank-value">{item.unknown ? '未知' : fmtRankValue(ranking, item.value)}</span>
+              {item.basis ? <span className="ov-rank-basis">{item.basis}</span> : null}
+              {item.unknown ? (
+                <span className="tag tag-orange">未知</span>
+              ) : item.partial ? (
+                <span className="tag tag-orange">部分 / 线索</span>
               ) : null}
-              <span className="ov-attn-go">
-                <Icon name={a.specKey || a.runId ? 'chevron-right' : a.url ? 'external-link' : 'arrow-up-right'} size={11} />
-              </span>
+              {item.note ? <span className="ov-rank-item-note">{item.note}</span> : null}
             </button>
           ))}
         </div>
@@ -367,6 +487,25 @@ export default function OverviewView() {
       ? state.projectKey || '项目'
       : state.botName || dash?.botName || 'Bot'
 
+  // 项目范围只由当前项目与窗口决定，不读取搜索或筛选；搜索只影响列表展示。
+  const projectScope = useMemo(() => {
+    if (!ov) return null
+    return {
+      kind: 'project' as const,
+      entityKind: ov.entityKind,
+      botName: ov.entityKind === 'bot' ? ov.botName : null,
+      projectKey: ov.entityKind === 'project' ? ov.projectKey : null,
+      range: ov.range,
+      timezone: ov.timezone
+    }
+  }, [ov?.entityKind, ov?.botName, ov?.projectKey, ov?.range, ov?.timezone])
+
+  const projectAnalysisLabel = useMemo(() => {
+    const all = ov?.requirements ?? []
+    const names = all.slice(0, 3).map((r) => r.shortLabel)
+    return `项目 ${entityName} · 纳入 ${all.length} 个需求${names.length > 0 ? `：${names.join('、')}${all.length > 3 ? ' 等' : ''}` : ''}`
+  }, [ov?.requirements, entityName])
+
   const requirements = useMemo(() => {
     if (!ov) return []
     return ov.requirements.filter(
@@ -406,6 +545,9 @@ export default function OverviewView() {
           </div>
         </div>
         <div className="ov-head-actions">
+          {projectScope && ov && ov.requirements.length > 0 ? (
+            <AnalysisEntryButtons scope={projectScope} label={projectAnalysisLabel} />
+          ) : null}
           <div className="seg-switch" role="group" aria-label="总览时间窗口">
             {RANGES.map(([v, label]) => (
               <button
@@ -626,6 +768,8 @@ export default function OverviewView() {
                   </div>
                 )}
               </section>
+
+              {ov.rankings ? <OverviewRankingSection ov={ov} /> : null}
 
               <section id="ov-requirements" className="ov-section" aria-label="需求列表">
                 <div className="ov-section-head">
