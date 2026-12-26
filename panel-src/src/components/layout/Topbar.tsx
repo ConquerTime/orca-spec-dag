@@ -57,9 +57,10 @@ export default function Topbar() {
     .join('\n')
 
   const canOpenTab = !state.isEditorSurface && Boolean(getOrca())
+  const overviewLike = state.mode === 'overview' || state.mode === 'detail' || state.mode === 'sequence'
 
   return (
-    <header className="topbar" role="banner">
+    <header className={state.mode === 'overview' ? 'topbar ov-topbar' : 'topbar'} role="banner">
       <div className="tb-group tb-left">
         <span id="brand-mark" className="brand-mark" title="需求交付图">
           <Icon name="layers" size={14} />
@@ -113,6 +114,16 @@ export default function Topbar() {
         </select>
         <div className="seg-switch" role="tablist" aria-label="视角切换">
           <button
+            id="mode-overview"
+            className={`seg-btn${state.mode === 'overview' || state.mode === 'detail' ? ' active' : ''}`}
+            type="button"
+            role="tab"
+            title="项目总览：进度、趋势、待人工与消耗异常"
+            onClick={() => dashboardActions.setMode('overview')}
+          >
+            总览
+          </button>
+          <button
             id="mode-spec"
             className={`seg-btn${state.mode === 'spec' ? ' active' : ''}`}
             type="button"
@@ -140,10 +151,20 @@ export default function Topbar() {
           >
             时间轴
           </button>
+          <button
+            id="mode-sequence"
+            className={`seg-btn${state.mode === 'sequence' ? ' active' : ''}`}
+            type="button"
+            role="tab"
+            title="协作时序图：按参与者核对派发、提问、回复、返回与并行依据"
+            onClick={() => dashboardActions.setMode('sequence')}
+          >
+            时序
+          </button>
         </div>
         <select
           id="run-select"
-          className={`picker-select run-picker${state.mode === 'spec' ? ' hidden' : ''}`}
+          className={`picker-select run-picker${state.mode === 'spec' || overviewLike ? ' hidden' : ''}`}
           aria-label="选择底层 Run"
           value={runValue}
           onChange={(e) => dashboardActions.setRunSelect(e.target.value)}
@@ -159,37 +180,41 @@ export default function Topbar() {
         </select>
       </div>
 
-      <div id="filter-bar" className="filters" aria-label="五态筛选">
-        {filters.map((f) => (
-          <button
-            key={f.id}
-            className={`f-pill ${f.cls}${state.filter === f.id ? ' active' : ''}`}
-            data-filter={f.id}
-            title={f.tip}
-            type="button"
-            onClick={() => dashboardActions.setFilter(f.id)}
-          >
-            <Icon name={f.ico} size={11} />
-            <span>{f.cnt}</span>
-          </button>
-        ))}
-      </div>
+      {!overviewLike ? (
+        <div id="filter-bar" className="filters" aria-label="五态筛选">
+          {filters.map((f) => (
+            <button
+              key={f.id}
+              className={`f-pill ${f.cls}${state.filter === f.id ? ' active' : ''}`}
+              data-filter={f.id}
+              title={f.tip}
+              type="button"
+              onClick={() => dashboardActions.setFilter(f.id)}
+            >
+              <Icon name={f.ico} size={11} />
+              <span>{f.cnt}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       <div className="tb-group tb-right">
-        <div className="search-wrap">
-          <span id="search-ico" className="search-ico">
-            <Icon name="search" size={12} />
-          </span>
-          <input
-            id="search-input"
-            className="search-input"
-            type="search"
-            placeholder="#票号 / 模型…"
-            aria-label="搜索"
-            value={state.search}
-            onChange={(e) => dashboardActions.setSearch(e.target.value.trim())}
-          />
-        </div>
+        {!overviewLike ? (
+          <div className="search-wrap">
+            <span id="search-ico" className="search-ico">
+              <Icon name="search" size={12} />
+            </span>
+            <input
+              id="search-input"
+              className="search-input"
+              type="search"
+              placeholder="#票号 / 模型…"
+              aria-label="搜索"
+              value={state.search}
+              onChange={(e) => dashboardActions.setSearch(e.target.value.trim())}
+            />
+          </div>
+        ) : null}
         <div id="top-metrics" className="tb-group">
           <span
             className="metric-chip emerald"
@@ -207,7 +232,7 @@ export default function Topbar() {
           </span>
           <span
             className="metric-chip orange"
-            title={`返工与同步环节占比：${s.reworkSteps}/${s.totalSteps} 步 (${s.reworkStepsPct}%) · ${s.reworkTokensPct}% Token`}
+            title={`确认返工占比：${s.reworkSteps}/${s.totalSteps} 步 (${s.reworkStepsPct}%) · ${s.reworkTokensPct}% Token；不含首次开发、复审与同步（复审 ${fmtTok(s.reviewTokens ?? 0)} · 同步 ${fmtTok(s.syncTokens ?? 0)} · 待判定 ${fmtTok(s.unknownTokens ?? 0)}）`}
           >
             <Icon name="flame" size={11} />
             {s.reworkTokensPct}%
@@ -221,6 +246,17 @@ export default function Topbar() {
         >
           <span className={`sync-dot ${fr.githubStatus}`} />
           <span>{fmtTime(fr.githubSyncedAt || fr.localAt)}</span>
+        </button>
+        <button
+          id="btn-analysis"
+          className="icon-btn analysis-entry-btn"
+          type="button"
+          title="AI 分析：检测能力并安全发起独立原生对话"
+          aria-label={state.mode === 'overview' ? '分析选中项' : 'AI 分析'}
+          onClick={() => dashboardActions.openSelectedAnalysis()}
+        >
+          <Icon name="bot" size={13} />
+          <span>{state.mode === 'overview' ? '分析选中项' : 'AI 分析'}</span>
         </button>
         <button
           id="btn-refresh"
@@ -242,26 +278,30 @@ export default function Topbar() {
         >
           <Icon name="settings" size={13} />
         </button>
-        <button
-          id="btn-toggle-left"
-          className={`icon-btn${!state.leftCollapsed ? ' active' : ''}`}
-          type="button"
-          title="收起/展开左栏 ([)"
-          aria-label="切换左栏"
-          onClick={() => dashboardActions.toggleLeftCollapsed()}
-        >
-          <Icon name="panel-left" size={13} />
-        </button>
-        <button
-          id="btn-toggle-right"
-          className={`icon-btn${!state.rightCollapsed ? ' active' : ''}`}
-          type="button"
-          title="收起/展开右栏 (])"
-          aria-label="切换右栏"
-          onClick={() => dashboardActions.toggleRightCollapsed()}
-        >
-          <Icon name="panel-right" size={13} />
-        </button>
+        {!overviewLike ? (
+          <>
+            <button
+              id="btn-toggle-left"
+              className={`icon-btn${!state.leftCollapsed ? ' active' : ''}`}
+              type="button"
+              title="收起/展开左栏 ([)"
+              aria-label="切换左栏"
+              onClick={() => dashboardActions.toggleLeftCollapsed()}
+            >
+              <Icon name="panel-left" size={13} />
+            </button>
+            <button
+              id="btn-toggle-right"
+              className={`icon-btn${!state.rightCollapsed ? ' active' : ''}`}
+              type="button"
+              title="收起/展开右栏 (])"
+              aria-label="切换右栏"
+              onClick={() => dashboardActions.toggleRightCollapsed()}
+            >
+              <Icon name="panel-right" size={13} />
+            </button>
+          </>
+        ) : null}
         <button
           id="btn-theme"
           className="icon-btn"
@@ -280,8 +320,13 @@ export default function Topbar() {
           onClick={() =>
             void dashboardActions.openFullTab({
               mode: getDashboardMode(state),
+              appMode: state.mode === 'detail' ? 'overview' : state.mode,
               ...getEntityParams(),
-              runId: getActiveRunId(state) || undefined
+              runId: getActiveRunId(state) || undefined,
+              specKey: state.selectedSpecKey || undefined,
+              nodeId: state.selectedNodeId || undefined,
+              taskId: state.selectedKind === 'step' ? state.selectedStepId || undefined : undefined,
+              targetFrom: 'tab'
             })
           }
         >

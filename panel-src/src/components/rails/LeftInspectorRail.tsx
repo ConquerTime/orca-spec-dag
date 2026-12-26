@@ -12,12 +12,18 @@ import {
   fmtDurLong,
   fmtTok,
   provTip,
+  signalTip,
   statusTip,
-  timelineRangeLabel
+  timelineRangeLabel,
+  workloadTip
 } from '../../lib/format'
 import { timeMetricsFromDetail } from '../../lib/timelineMath'
+import { criticalEntry, criticalRole } from '../../lib/criticalPathUi'
 import { Icon, categoryIcon, provenanceIcon, statusIcon } from '../icons/Icon'
 import { MiniBadges } from '../MiniBadges'
+import CriticalPathCard from './CriticalPathCard'
+import RequirementTimeCard from './RequirementTimeCard'
+import SnapshotReviewCard from './SnapshotReviewCard'
 import TimeMetricsCard from './TimeMetricsCard'
 import TokenCard from './TokenCard'
 
@@ -29,7 +35,20 @@ export default function LeftInspectorRail() {
   // ── Step selected ───────────────────────────────────────────────────────
   if (state.selectedKind === 'step' && state.selectedStepId && state.stepsPayload) {
     const st = state.stepsPayload.nodes.find((x) => x.id === state.selectedStepId)
-    if (st) {
+    if (!st) {
+      return (
+        <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+          <div className="section-title">
+            <span>目标已失效</span>
+          </div>
+          <div className="preview-box">
+            {state.targetNotice || '目标执行任务已失效，已停留在上级对象，请重新选择。'}
+          </div>
+          <div className="prov-row">不会自动改用其他任务发起分析。</div>
+        </div>
+      )
+    }
+    {
       const det = state.taskDetailCache[`${st.runId}::${st.id}`]
       const stepMetrics = timeMetricsFromDetail(det)
       const preview =
@@ -56,7 +75,7 @@ export default function LeftInspectorRail() {
               </span>
               <span
                 className={`tag ${st.isRework ? 'tag-orange' : 'tag-neutral'}`}
-                title={`步骤分类：${categoryTip(st.category)}`}
+                title={`步骤分类：${categoryTip(st.category)}${st.classificationBasis ? ` · 依据：${st.classificationBasis}` : ''}`}
               >
                 <Icon name={categoryIcon(st.category)} size={10} />
                 {st.category}
@@ -67,6 +86,12 @@ export default function LeftInspectorRail() {
                 </span>
               ))}
             </div>
+            {(det?.classificationBasis || st.classificationBasis) ? (
+              <div className="prov-row" title="任务级分类依据；每次派发的分类与线索见「派发分类依据」">
+                <Icon name="help" size={12} />
+                <span>{det?.classificationBasis || st.classificationBasis}</span>
+              </div>
+            ) : null}
             <div className="jump-row">
               {st.workspaceId ? (
                 <button
@@ -132,6 +157,77 @@ export default function LeftInspectorRail() {
             )}
           </div>
 
+          <div className="pane-section" id="dispatch-class-list">
+            <div className="section-title">
+              <span>派发分类依据</span>
+              <span>{det ? `${det.dispatches.length} 次派发` : ''}</span>
+            </div>
+            {det ? (
+              det.dispatches.length > 0 ? (
+                det.dispatches.map((d, i) => (
+                  <div
+                    key={`${d.dispatchId}-${i}`}
+                    className="token-card"
+                    data-dispatch-id={d.dispatchId}
+                    data-dispatch-workload={d.workload}
+                    data-dispatch-rework={d.isRework ? '1' : '0'}
+                    style={{ marginBottom: 6 }}
+                  >
+                    <div className="meta-row">
+                      <span
+                        className={`tag ${
+                          d.workload === 'rework'
+                            ? 'tag-orange'
+                            : d.workload === 'sync'
+                              ? 'tag-cyan'
+                              : d.workload === 'unknown'
+                                ? 'tag-ready'
+                                : 'tag-neutral'
+                        }`}
+                        title={workloadTip(d.workload)}
+                      >
+                        {i + 1}/{det.dispatches.length} · {workloadTip(d.workload)}
+                      </span>
+                      <span className="tag tag-neutral">{d.status}</span>
+                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}>
+                        {d.dispatchId.slice(0, 12)}
+                      </span>
+                    </div>
+                    <div className="kv">
+                      <div className="k">分类依据</div>
+                      <div className="v" style={{ fontSize: 10.5, textAlign: 'left' }}>
+                        {d.classificationReason}
+                      </div>
+                    </div>
+                    {d.signals.length > 0 ? (
+                      <div className="prov-row warn" style={{ marginTop: 4 }}>
+                        <span>
+                          线索：{d.signals.map(signalTip).join(' · ')}（仅事实或规则提示，不单独判为浪费）
+                        </span>
+                      </div>
+                    ) : null}
+                    <div className="meta-row" style={{ marginTop: 4 }}>
+                      <span className="tag tag-neutral">{provTip(d.provenance)}</span>
+                      <span className="tag tag-neutral">{fmtTok(d.tokens.total)} Token</span>
+                      {d.retryOf ? <span className="tag tag-orange">retry_of {d.retryOf.slice(0, 8)}</span> : null}
+                      {d.followUpOf ? (
+                        <span className="tag tag-neutral">follow_up {d.followUpOf.slice(0, 8)}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="empty-state" style={{ padding: 8 }}>
+                  无派发记录
+                </div>
+              )
+            ) : (
+              <div className="empty-state" style={{ padding: 8 }}>
+                {state.loadingDetailKey ? '正在加载派发分类…' : '暂无派发详情'}
+              </div>
+            )}
+          </div>
+
           <div className="pane-section">
             <div className="section-title">
               <span>单步 Token 账单</span>
@@ -189,13 +285,36 @@ export default function LeftInspectorRail() {
             </div>
             <div className="preview-box">{preview}</div>
           </div>
+
+          <SnapshotReviewCard
+            entityKind={state.entityKind}
+            botName={state.botName}
+            projectKey={state.projectKey}
+            scope={{ kind: 'task', runId: st.runId, taskId: st.id }}
+            dispatchOptions={(det?.dispatches || []).map((d) => ({ id: d.dispatchId, label: d.dispatchId.slice(0, 10) }))}
+          />
         </>
       )
     }
   }
 
   // ── Sub-task node selected ──────────────────────────────────────────────
-  const sp = findSpec(dash, state.selectedSpecKey) || dash.specs[0]
+  const selectedSpec = findSpec(dash, state.selectedSpecKey)
+  if ((state.selectedSpecKey && !selectedSpec) || (!selectedSpec && state.targetNotice)) {
+    return (
+      <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+        <div className="section-title">
+          <span>目标已失效</span>
+        </div>
+        <div className="preview-box">
+          {state.targetNotice ||
+            `目标需求「${state.selectedSpecKey || ''}」已失效，已停留在当前项目，请重新选择。`}
+        </div>
+        <div className="prov-row">不会自动改用其他需求或任务发起分析。</div>
+      </div>
+    )
+  }
+  const sp = selectedSpec || dash.specs[0]
   if (!sp) {
     return <div className="empty-state">暂无可选中对象</div>
   }
@@ -205,11 +324,18 @@ export default function LeftInspectorRail() {
     const tlNode = state.mode === 'timeline' ? findTimelineNode(state.timeline, sp.specKey, node.id) : null
     const timeMetrics = tlNode?.metrics || node.time || null
     const timeScopeLabel = state.mode === 'timeline' ? timelineRangeLabel(state.timelineRange) : '全部'
-    return (
-      <>
-        <div className="pane-section">
-          <div className="section-title">
-            <span>子任务 · {node.issueNumber ? `#${node.issueNumber}` : 'TASK'}</span>
+    const cpEntry = criticalEntry(sp.criticalPath, node.id)
+    const cpRole = criticalRole(sp.criticalPath, node.id)
+  return (
+    <>
+      {state.targetNotice ? (
+        <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+          <div className="prov-row warn">{state.targetNotice}</div>
+        </div>
+      ) : null}
+      <div className="pane-section">
+        <div className="section-title">
+          <span>子任务 · {node.issueNumber ? `#${node.issueNumber}` : 'TASK'}</span>
             <span>{sp.shortLabel.slice(0, 12)}</span>
           </div>
           <div className="detail-title">{node.title}</div>
@@ -304,6 +430,55 @@ export default function LeftInspectorRail() {
           </div>
           <TimeMetricsCard m={timeMetrics} />
         </div>
+        {sp.criticalPath && cpRole ? (
+          <div className="pane-section" data-critical-node-role={cpRole}>
+            <div className="section-title">
+              <span>关键路径影响</span>
+              <span>
+                {cpEntry?.critical ? '关键路径 · 零余量' : cpRole === 'slack' ? '有余量分支' : '未参与'}
+              </span>
+            </div>
+            {cpEntry ? (
+              <div className="token-card cp-node-card">
+                <div className="tok-grid">
+                  <div className="kv" title="在不推迟路径长度的前提下可延迟的时间">
+                    <div className="k">可延迟时间</div>
+                    <div
+                      className="v"
+                      style={{ color: cpEntry.critical ? 'var(--amber)' : 'var(--emerald)' }}
+                    >
+                      {fmtDurLong(cpEntry.slackSec)}
+                    </div>
+                  </div>
+                  <div className="kv" title="本任务权重归零后路径长度的最大缩短量">
+                    <div className="k">归零影响</div>
+                    <div className="v">{fmtDurLong(cpEntry.impactSec)}</div>
+                  </div>
+                  <div className="kv">
+                    <div className="k">自身历时</div>
+                    <div className="v">{fmtDurLong(cpEntry.durationSec)}</div>
+                  </div>
+                  <div className="kv" title="最早开始 → 最早结束（相对路径起点）">
+                    <div className="k">最早窗口</div>
+                    <div className="v">
+                      {fmtDurLong(cpEntry.earliestStartSec)} → {fmtDurLong(cpEntry.earliestFinishSec)}
+                    </div>
+                  </div>
+                  <div className="kv" title="最晚开始 → 最晚结束（相对路径起点）">
+                    <div className="k">最晚窗口</div>
+                    <div className="v">
+                      {fmtDurLong(cpEntry.latestStartSec)} → {fmtDurLong(cpEntry.latestFinishSec)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="cp-empty">
+                未参与关键路径：数据缺口、时间冲突或环路；详见 Spec 概览中的缺口说明。
+              </div>
+            )}
+          </div>
+        ) : null}
         <div className="pane-section">
           <div className="section-title">
             <span>双账单 Token 归因</span>
@@ -396,9 +571,15 @@ export default function LeftInspectorRail() {
   // ── Spec summary inspector ──────────────────────────────────────────────
   const tlLane = state.mode === 'timeline' ? (state.timeline?.lanes.find((l) => l.specKey === sp.specKey) || null) : null
   const specTimeMetrics = tlLane?.metrics || sp.time || null
+  const specDurations = tlLane?.durations || sp.durationMetrics || null
   const specTimeScope = state.mode === 'timeline' ? timelineRangeLabel(state.timelineRange) : '全部'
   return (
     <>
+      {state.targetNotice ? (
+        <div className="pane-section target-invalid" data-target-invalid="1" role="status">
+          <div className="prov-row warn">{state.targetNotice}</div>
+        </div>
+      ) : null}
       <div className="pane-section">
         <div className="section-title">
           <span>需求 Spec 概览</span>
@@ -453,16 +634,23 @@ export default function LeftInspectorRail() {
       </div>
       <div className="pane-section">
         <div className="section-title">
-          <span>执行时间</span>
-          <span>{specTimeScope}</span>
+          <span>历时与并行</span>
+          <span>{specDurations?.scope === 'run' ? '单 Run' : '需求'} · {specTimeScope}</span>
         </div>
-        <TimeMetricsCard m={specTimeMetrics} />
+        {specDurations ? <RequirementTimeCard m={specDurations} /> : <TimeMetricsCard m={specTimeMetrics} />}
+      </div>
+      <div className="pane-section">
+        <div className="section-title">
+          <span>关键路径与余量</span>
+          <span>{sp.criticalPath ? (sp.criticalPath.provisional ? '暂估' : '路径影响') : '—'}</span>
+        </div>
+        <CriticalPathCard cp={sp.criticalPath} specKey={sp.specKey} />
       </div>
       <div className="pane-section">
         <div className="section-title">
           <span>Spec 汇总账单</span>
         </div>
-        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} />
+        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} coordUsage={sp.coordinatorUsage} />
       </div>
       {sp.itemWaitText || sp.itemQuestion ? (
         <div className="pane-section">
@@ -472,6 +660,18 @@ export default function LeftInspectorRail() {
           <div className="preview-box">{sp.itemQuestion || sp.itemWaitText}</div>
         </div>
       ) : null}
+      <SnapshotReviewCard
+        entityKind={state.entityKind}
+        botName={state.botName}
+        projectKey={state.projectKey}
+        scope={
+          state.mode === 'run' && (state.runId || dash.selectedRunId)
+            ? { kind: 'run', runId: state.runId || dash.selectedRunId }
+            : state.mode === 'timeline' && state.timelineRunId
+              ? { kind: 'run', runId: state.timelineRunId }
+              : { kind: 'requirement', specKey: sp.specKey }
+        }
+      />
     </>
   )
 }

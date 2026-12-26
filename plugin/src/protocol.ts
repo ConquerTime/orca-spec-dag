@@ -18,8 +18,42 @@ export type StepCategory =
   | 'sync_wave'
   | 'isolated_wave'
   | 'cross_check'
+  | 'unclassified'
 
 export type ReworkReason = 'none' | 'structural' | 'rule' | 'both'
+
+/** Mutually exclusive main workload class for one dispatch. */
+export type DispatchWorkload = 'normal' | 'quality' | 'rework' | 'sync' | 'unknown'
+
+/** Overlay facts/rules shown in task detail; never rework on their own. */
+export type DispatchSignalCode =
+  | 'retry'
+  | 'follow_up'
+  | 'failed'
+  | 'cancelled'
+  | 'high_turns'
+  | 'wordlist'
+  | 'repeated_dispatch'
+
+export type DispatchReasonCode =
+  | 'retry_of'
+  | 'explicit_fix'
+  | 'quality_review'
+  | 'collaboration_sync'
+  | 'first_dev'
+  | 'follow_up'
+  | 'normal_repeat'
+  | 'unclassified'
+
+export type DispatchClassification = {
+  dispatchId: string | null
+  workload: DispatchWorkload
+  category: StepCategory
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  reason: string
+  signals: DispatchSignalCode[]
+}
 
 export type TokenProvenance =
   | 'exact_exclusive'
@@ -50,6 +84,9 @@ export type AlertKind =
   | 'high_turns'
 
 export type ViewMode = 'spec' | 'run'
+
+/** 面板视角；用于显式跳转和上次视角恢复，兼容旧入口的 mode 字段。 */
+export type NavigationMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
 
 export type PluginSettings = {
   botRepoMap: Record<string, string>
@@ -88,6 +125,11 @@ export type DualTokenLedger = {
   dispatchCountTotal: number
   reworkTokensTotal: number
   reworkStepsTotal: number
+  /** Separate confirmed classes; unknown is never folded into normal. */
+  normalTokensTotal?: number
+  reviewTokensTotal?: number
+  syncTokensTotal?: number
+  unknownTokensTotal?: number
 }
 
 export type PrSummary = {
@@ -116,16 +158,150 @@ export type CrossSpecLink = {
 }
 
 export type TimeMetrics = {
+  /** 执行历时：首次有效派发 → 最后一段有效派发结束（`totalSec` 为兼容旧字段名）。 */
   totalSec: number | null
+  /** 活跃执行：派发区间并集，并行不重复计时。 */
   activeSec: number | null
+  /** 派发间空窗 = 执行历时 − 活跃执行；不含首派前等待或验收等待。 */
   waitSec: number | null
+  /** 累计派发时长：去重派发区间裁剪后求和，允许并行重叠。 */
+  dispatchSumSec: number | null
+  /** 派发峰值：同一时刻活跃派发的最大数量，同一时刻先结束再开始。 */
+  dispatchPeak: number
+  /** 派发平均并行度 = 累计派发时长 ÷ 执行历时。 */
+  avgParallelism: number | null
   reworkSec: number | null
   reworkPct: number | null
+  /** Confirmed dispatch classes kept separate from rework; unknown is not normal. */
+  normalSec?: number | null
+  reviewSec?: number | null
+  syncSec?: number | null
+  unknownSec?: number | null
   dispatchCount: number
   firstStart: number | null
   lastEnd: number | null
+  /** 统计截止时刻；进行中的派发固定以此收尾。 */
+  asOf: number
   ongoing: boolean
   unknown: boolean
+  /** 存在缺失或逆序时间戳；逆序时长记 0 且不参与关键路径。 */
+  anomalous?: boolean
+}
+
+export type DurationKey = 'delivery' | 'processing' | 'orchestration' | 'execution'
+
+export type DurationState = 'complete' | 'ongoing' | 'partial' | 'missing' | 'anomalous'
+
+export type NamedDuration = {
+  key: DurationKey
+  label: string
+  start: number | null
+  end: number | null
+  startLabel: string
+  endLabel: string
+  durationSec: number | null
+  state: DurationState
+  asOf: number | null
+  reason: string | null
+}
+
+export type TimeBoundaryKey =
+  | 'proposed'
+  | 'processingStart'
+  | 'runCreated'
+  | 'firstDispatch'
+  | 'lastDispatchEnd'
+  | 'accepted'
+
+export type TimeBoundary = {
+  key: TimeBoundaryKey
+  label: string
+  at: number | null
+  missingReason: string | null
+}
+
+/** 可核实的需求时间记录（秒或可解析时间字符串）；缺失时不得猜测或回退到 GitHub 创建/关闭时间。 */
+export type SpecTimeEvidence = {
+  proposedAt?: string | number | null
+  processingStartedAt?: string | number | null
+  acceptedAt?: string | number | null
+}
+
+export type RequirementTimeMetrics = {
+  scope: 'requirement' | 'run'
+  asOf: number
+  primaryKey: DurationKey | null
+  durations: Record<DurationKey, NamedDuration>
+  boundaries: TimeBoundary[]
+  dispatch: {
+    count: number
+    activeSec: number | null
+    totalSec: number | null
+    gapSec: number | null
+    cumulativeSec: number | null
+    peak: number
+    avgParallelism: number | null
+    firstStart: number | null
+    lastEnd: number | null
+    ongoing: boolean
+  }
+}
+
+export type CriticalPathStatus = 'complete' | 'partial' | 'unavailable'
+
+export type CriticalPathGapKind =
+  | 'cycle'
+  | 'missing_dependency'
+  | 'missing_duration'
+  | 'anomalous_time'
+  | 'time_conflict'
+  | 'external_dependency'
+
+export type CriticalPathGap = {
+  kind: CriticalPathGapKind
+  nodeIds: string[]
+  message: string
+}
+
+export type CriticalPathNodeEntry = {
+  nodeId: string
+  label: string
+  title: string
+  critical: boolean
+  durationSec: number
+  earliestStartSec: number
+  earliestFinishSec: number
+  latestStartSec: number
+  latestFinishSec: number
+  slackSec: number
+  /** 当前路径长度减去把本任务权重归零后重算的路径长度。 */
+  impactSec: number
+}
+
+export type CriticalPathParallelCandidate = {
+  beforeNodeId: string
+  afterNodeId: string
+  beforeLabel: string
+  afterLabel: string
+  gapSec: number
+  reason: string
+}
+
+export type CriticalPathAnalysis = {
+  status: CriticalPathStatus
+  provisional: boolean
+  pathLengthSec: number | null
+  measuredElapsedSec: number | null
+  /** 实测历时 − 路径长度；负值表示数据与依赖关系冲突。 */
+  unexplainedGapSec: number | null
+  criticalNodeIds: string[]
+  criticalPaths: string[][]
+  nodes: CriticalPathNodeEntry[]
+  slackByNode: Record<string, number | null>
+  excludedNodeIds: string[]
+  parallelCandidates: CriticalPathParallelCandidate[]
+  gaps: CriticalPathGap[]
+  asOf: number
 }
 
 export type SubTaskFlags = {
@@ -159,8 +335,11 @@ export type SubTaskNode = {
   historyStepCount: number
   flags: SubTaskFlags
   reworkCount: number
+  pendingCount?: number
   maxTurns: number
   isSpecLevelSlot?: boolean
+  /** 该业务子任务关联的执行任务 ID；用于把告警/跳转定位到具体子任务。 */
+  taskIds?: string[]
   time?: TimeMetrics
 }
 
@@ -184,6 +363,62 @@ export type CoordinatorApproxSummary = {
   runId: string
 }
 
+export type CoordinatorGapReason =
+  | 'missing_start'
+  | 'missing_end'
+  | 'missing_source'
+  | 'missing_event_time'
+  | 'overlapping_runs'
+  | 'outside_window'
+
+export type CoordinatorGap = {
+  reason: CoordinatorGapReason
+  runId: string | null
+  sessionId: string | null
+  events: number
+  tokens: number
+  /** False when the source log/record is missing and the gap amount is unknown. */
+  amountKnown: boolean
+}
+
+export type CoordinatorRunUsage = {
+  runId: string
+  sessionId: string
+  startTs: number | null
+  endTs: number | null
+  /** Window ends at the fixed as-of cutoff because work in this Run is still active. */
+  extendedToAsOf: boolean
+  estimated: boolean
+  bucket: TokenBucket
+  events: number
+  provider: string
+  model: string | null
+  gapReason: CoordinatorGapReason | null
+}
+
+/**
+ * Requirement-level coordinator bill, kept separate from the Worker ledger.
+ * `bucket` = unique events inside valid Run windows (cross-Run overlaps counted once).
+ * `unidentifiable` = events that cannot be assigned to one Run (overlap / no match / untimed / missing start).
+ */
+export type CoordinatorUsageLedger = {
+  workerTotal: number
+  bucket: TokenBucket
+  combinedTotal: number
+  /** coordinator ÷ (Worker + coordinator), 1 decimal; null when combinedTotal is 0. */
+  sharePct: number | null
+  estimated: boolean
+  windowStart: number | null
+  windowEnd: number | null
+  asOf: number
+  status: 'ok' | 'partial' | 'unknown' | 'unassigned'
+  runs: CoordinatorRunUsage[]
+  unidentifiable: TokenBucket
+  unidentifiableEvents: number
+  gaps: CoordinatorGap[]
+  notes: string[]
+}
+
 export type FoldMeta = {
   autoFold: boolean
   completedBaselineIds: string[]
@@ -203,6 +438,7 @@ export type SpecSwimlane = {
   itemStatus: string | null
   itemWaitText: string | null
   itemQuestion: string | null
+  itemDueAt?: string | null
   ownerName: string | null
   chatId: string | null
   currentRunId: string | null
@@ -211,11 +447,15 @@ export type SpecSwimlane = {
   counts: SpecCounts
   tokens: DualTokenLedger
   coordinatorApprox: CoordinatorApproxSummary | null
+  coordinatorUsage?: CoordinatorUsageLedger
   nodes: SubTaskNode[]
   intraEdges: Array<{ from: string; to: string; isCycle?: boolean }>
   foldMeta: FoldMeta
   hasCycle: boolean
   time?: TimeMetrics
+  timeEvidence?: SpecTimeEvidence
+  durationMetrics?: RequirementTimeMetrics
+  criticalPath?: CriticalPathAnalysis
 }
 
 export type CrossSpecEdge = {
@@ -254,6 +494,7 @@ export type AlertItem = {
   nodeId?: string
   runId?: string
   taskId?: string
+  dispatchId?: string
   itemNumber?: number
   workspaceId?: string
   terminalId?: string
@@ -269,6 +510,8 @@ export type StepNode = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload?: DispatchWorkload
+  classificationBasis?: string
   role: string | null
   issueNumber: number | null
   deps: string[]
@@ -341,11 +584,18 @@ export type TaskDetailDispatch = {
   durationSec: number | null
   retryOf: string | null
   followUpOf: string | null
+  workload: DispatchWorkload
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokens: TokenBucket
   lastFailure: string
 }
 
 export type TaskDetailPayload = {
+  /** 详情统计的固定截止时刻（秒），进行中派发以此收尾。 */
+  asOf?: number
   runId: string
   taskId: string
   title: string
@@ -353,6 +603,8 @@ export type TaskDetailPayload = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload: DispatchWorkload
+  classificationBasis: string
   specExcerpt: string
   resultSubject: string
   resultBody: string
@@ -395,6 +647,10 @@ export type DashboardSummary = {
   totalSteps: number
   reworkTokensPct: number
   reworkStepsPct: number
+  reviewTokens?: number
+  syncTokens?: number
+  unknownTokens?: number
+  normalTokens?: number
   coordinatorApproxTokens: number
   coordinatorApproxTurns: number
   conflictingPrs: number
@@ -427,6 +683,8 @@ export type CommunicationSession = {
 }
 
 export type DashboardPayload = {
+  /** 本次统计的固定截止时刻（秒）。 */
+  asOf?: number
   mode: ViewMode
   entityKind?: EntityKind
   projectKey?: string | null
@@ -469,14 +727,20 @@ export type ProjectsListResponse = {
 }
 
 export type PendingFocus = {
+  /** 旧入口只含 specKey / issueNumber 时继续等价于 spec 视角与 gh-<issueNumber> 节点。 */
   mode?: ViewMode
+  appMode?: NavigationMode
   entityKind?: EntityKind
   botName?: string
   projectKey?: string
   runId?: string
   specKey?: string
   issueNumber?: number
+  nodeId?: string
   taskId?: string
+  dispatchId?: string
+  /** 显式跳转保留筛选重建：旧入口缺省由目标面板按目标展开，不静默替换目标。 */
+  targetFrom?: 'narrow-alert' | 'narrow-spec' | 'tab'
 }
 
 export type PanelHelloInput = {
@@ -574,7 +838,41 @@ export type SyncPatchEvent = {
   reloadRequired?: boolean
 }
 
-export type TimelineRange = '7d' | '30d' | 'all'
+export type TimelineRange = '1h' | '7d' | '30d' | 'all'
+
+export type TokenAttributionReason =
+  | 'overlapping_dispatches'
+  | 'no_matching_dispatch'
+  | 'missing_event_time'
+  | 'missing_source'
+  | 'summary_only'
+
+export type TokenPendingReason = {
+  reason: TokenAttributionReason
+  events: number
+  tokens: number
+}
+
+export type TimelineTokenCoverage = {
+  dispatchTotal: number
+  dispatchWithEvents: number
+  dispatchSummaryOnly: number
+  dispatchMissing: number
+  notes: string[]
+}
+
+export type TimelineTokenUsage = {
+  windowStart: number | null
+  windowEnd: number | null
+  bucket: TokenBucket
+  pending: TokenBucket
+  pendingEvents: number
+  pendingReasons: TokenPendingReason[]
+  untimed: TokenBucket
+  untimedEvents: number
+  coverage: TimelineTokenCoverage
+  status: 'ok' | 'partial' | 'unknown'
+}
 
 export type TimelineDispatch = {
   id: string
@@ -584,9 +882,14 @@ export type TimelineDispatch = {
   anomalous: boolean
   invalid: boolean
   status: string
+  workload: DispatchWorkload
+  isRework: boolean
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokensTotal: number
   turns: number
   model: string | null
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineTask = {
@@ -597,8 +900,11 @@ export type TimelineTask = {
   rawStatus: string
   category: StepCategory
   isRework: boolean
+  workload: DispatchWorkload
+  classificationBasis: string
   isCurrentRun: boolean
   dispatches: TimelineDispatch[]
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineNode = {
@@ -611,6 +917,7 @@ export type TimelineNode = {
   isSpecLevelSlot?: boolean
   metrics: TimeMetrics
   taskKeys: string[]
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineLane = {
@@ -623,14 +930,26 @@ export type TimelineLane = {
   metrics: TimeMetrics
   activeSegments: Array<{ s: number; e: number }>
   nodes: TimelineNode[]
+  tokens?: TimelineTokenUsage
+  coordinator?: CoordinatorUsageLedger
+  timeEvidence?: SpecTimeEvidence
+  durations?: RequirementTimeMetrics
 }
 
 export type TimelineSummary = {
   activeSec: number
+  /** 兼容旧字段名；当前统计对象为派发，口径等同 `dispatchPeak`。 */
   peakConcurrency: number
+  dispatchSumSec: number
+  dispatchPeak: number
+  avgParallelism: number | null
   avgCycleSec: number | null
   reworkSec: number
   reworkPct: number | null
+  normalSec?: number
+  reviewSec?: number
+  syncSec?: number
+  unknownSec?: number
   completedCount: number
   dispatchCount: number
   nodeCount: number
@@ -650,6 +969,10 @@ export type TimelinePayload = {
   /** Shared task pool keyed by `${runId}::${taskId}` so tasks matched to multiple nodes stay deduplicated. */
   tasks: Record<string, TimelineTask>
   lanes: TimelineLane[]
+  /** Deduplicated window-scoped Worker token usage for all dispatches in the selected scope. */
+  tokens?: TimelineTokenUsage
+  /** Deduplicated coordinator estimate over the same Run scope and window. */
+  coordinator?: CoordinatorUsageLedger
   emptyMessage: string | null
 }
 
@@ -661,8 +984,18 @@ export type TimelineLoadInput = {
   range: TimelineRange
 }
 
+export * from './protocol_overview.ts'
+export * from './protocol_requirement.ts'
+export * from './protocol_analysis.ts'
+export * from './protocol_snapshot.ts'
+export * from './protocol_report.ts'
+
 declare module 'orca' {
   interface PluginRequests {
+    'panel.response.next': {
+      input: { responseId: string; offset: number }
+      output: import('./panelResponse.ts').ResponsePart
+    }
     'panel.hello': { input: PanelHelloInput; output: PanelHelloOutput }
     'panel.bye': { input: Record<string, never> | undefined; output: { ok: true } }
     'projects.list': { input: Record<string, never> | undefined; output: ProjectsListResponse }

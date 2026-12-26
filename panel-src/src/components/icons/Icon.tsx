@@ -146,6 +146,8 @@ export function categoryIcon(cat: StepCategory | string): string {
       return 'git-branch'
     case 'isolated_wave':
       return 'layers'
+    case 'unclassified':
+      return 'help'
     default:
       return 'zap'
   }
