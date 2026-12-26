@@ -1,9 +1,16 @@
-# 需求交付图（`orca-spec-dag`）· 技术架构与数据同步 Spec
+# 需求交付图 · 技术架构与数据同步
 
-> **文档状态**：已对齐共识（v1.0 设计定稿），用于指导 `plugin/` 目录的实现。
-> **关联文档**：产品设计与视觉规范见 [PRODUCT.md](PRODUCT.md)。
+[产品设计](PRODUCT.md)定义用户体验。[统计口径](docs/METRICS.md)、[执行追踪](docs/TRACE.md)和[AI 复盘](docs/AI-ANALYSIS.md)分别定义计算规则、证据模型和分析交互。[交付计划](docs/ROADMAP.md)列出依赖、验证用例和待验证的宿主能力。
 
----
+**如何区分现状与目标**　现有插件清单版本为 `1.0.0`。集成分支已集成 #4–#21、#23、#24（#22 正在做口径修正，尚未合入）。下列接口与设计基线按「集成分支已落地（以模拟宿主、离线预览或合成数据验证为主）」与「目标 / 未实测」区分，未验证的能力不对外宣称验收通过。真实 Orca 1.4.323 单次模拟数据实测仅创建了一个空原生对话：因空白 Chat 的 `places` 为空而停止，实际提交 0、追问 0，模型报告与 Skill 自动发现未实测。原有性能预算属于验收目标，实际结果需在目标环境重新测量。
+
+| 能力 | 已有入口 | 新设计的变化 |
+| --- | --- | --- |
+| 来源与范围 | [sessions.ts](plugin/src/sessions.ts)、[worker.ts](plugin/src/worker.ts) | 分析会话独立归类，固定复盘范围和版本 |
+| 时间与返工 | [timeStats.ts](plugin/src/timeStats.ts)、[projection.ts](plugin/src/projection.ts) | 从任务级标志改为派发或有证据的片段，区分执行、投入和交付 |
+| 用量 | [tokenTailer.ts](plugin/src/tokenTailer.ts)、[timeline.ts](plugin/src/timeline.ts) | 从整次派发用量扩展到窗口内的去重事件 |
+| 面板 | [现有 IPC](plugin/src/protocol.ts)、[视角状态](panel-src/src/store/useDashboardStore.ts) | 增加概览、追踪与分析入口，跨视角保留选中对象 |
+| 分析服务 | 固定快照私有 SQLite 索引（`plugins-data/<pluginKey>/specdag-index.sqlite`）、只读 CLI `specdag-query`（`plugin/bin/specdag-query.mjs`）、Skill `$analyze-task`（`plugin/skills/analyze-task/SKILL.md`）、面板分析入口与回复回看 | 同仓同版本 `1.0.0` 交付；面板与 CLI 共用固定快照查询结果，独立对话只在显式操作并核验组件/模型/目标后启动一次；组件缺失或目标无法核验时回退为复制脱敏摘要与提示词 |
 
 ## 1. 插件身份、表面与最小权限契约
 
@@ -22,7 +29,7 @@
 | `contributes.commands` | `[{ id: "spec-dag.openTab", title: "需求交付图：在标签页中展开" }]` | 命令面板一键打开主标签页 |
 | `contributes.events` | `["agent.status.changed", "workspace.created", "workspace.removed", "workspace.changed"]` | 快轨实时事件订阅 |
 
-### 1.2 权限清单与用途边界
+### 1.2 权限清单与用途边界（现有清单及可选能力）
 
 | Capability | 必需性 | 精确用途边界 |
 | --- | --- | --- |
@@ -36,7 +43,9 @@
 
 ---
 
-## 2. 端到端数据同步架构（零手工快照 · 三源自动联接 · 三速增量）
+## 2. 数据流与分析边界
+
+### 2.1 现有三速同步
 
 ```mermaid
 flowchart LR
@@ -44,7 +53,7 @@ flowchart LR
     BOT["Orca Bot & Items\norca bot list / item list --json"]
     AGENT["Orca 会话与项目\norca agent list / repo list / worktree list --json"]
     ODB["orchestration.db (mode=ro)\nruns / tasks / dispatch_contexts\nworker_dispatches / worker_bound_terminals"]
-    SDB["agent-session-domain.db (mode=ro)\nagent_session_records (PK 查 ~18ms)"]
+    SDB["agent-session-domain.db (mode=ro)\nagent_session_records (主键查询)"]
     LOGS["四端本地会话日志 (JSONL)\nClaude / Codex / Antigravity / OMP"]
     GH["GitHub 原生图 (gh api graphql)\n母票 / Sub-issues / blockedBy / PR"]
     HOST["Orca Host API\nworkspace.list / agents.list / events"]
@@ -55,7 +64,7 @@ flowchart LR
     FAST["2a. 快轨 (1~2s)\nHost Events + orchestration.db-wal watch\n防抖 1.5s · 面板打开才激活"]
     MID["2b. 中轨 (按文件 Tail)\n内存 byteOffset+mtime 增量解析\n终结会话聚合落盘 storage:own"]
     SLOW["2c. 慢轨 (低频缓存)\nGraphQL 批量查询 → storage:own\n明示同步时间 · 离线自动降级"]
-    MERGE["3. 融合投影器\n状态主权裁决 · 跨Run去重账本\nKahn 拓扑 · 大Spec头尾自动折叠"]
+    MERGE["3. 融合投影器\n状态主权裁决 · 跨 Run 账本\nKahn 拓扑 · 大Spec头尾自动折叠"]
   end
 
   subgraph UI["HTML Frame (Panel & Custom Editor)"]
@@ -70,6 +79,49 @@ flowchart LR
   DISC --> MERGE
   MERGE -->|"request ≤1MiB / post ≤256KiB"| STORE --> VIEW
 ```
+
+### 2.2 目标架构与写入边界
+
+```mermaid
+flowchart TB
+  SRC["编排库、会话索引、日志、GitHub 与宿主事件"] -->|只读| W["插件 Worker 增量采集"]
+  W -->|单写入方| IDX["插件私有 SQLite 分析索引"]
+  SRC -->|受限证据回查| CORE["共享计算内核"]
+  IDX -->|只读| CORE
+  CORE --> API["Worker 查询接口"]
+  CORE --> CLI["只读分析 CLI"]
+  API --> UI["总览、依赖、时间轴与时序"]
+  UI -->|用户发起分析| LAUNCH["Worker 核对范围与宿主回执"]
+  LAUNCH -->|仅向新会话提交| CHAT["Orca 分析对话与 Skill"]
+  CHAT -->|按需查询| CLI
+  CLI -->|脱敏结果与证据引用| CHAT
+```
+
+- **业务数据**仅从 Orca SQLite、Git、GitHub、现有会话和日志读取。不得修改任务、重启 Worker Agent、向执行会话输入或创建业务工作树。
+- **插件自身数据**沿用 `storage:own` 存放偏好和紧凑缓存。新分析索引置于插件私有应用数据目录，独立于业务仓库和 Orca 源库。先验证目标平台的持久目录与访问权限。分析历史映射与可重建索引分开管理。
+- **新分析对话**是用户触发的独立宿主操作。当前清单仍未声明 `agent:launch`；集成实现通过 Orca CLI `agent launch` 显式传入 `--agent`、`--model`、`--worktree <selector>` 与 `--surface chat`，并在发送前核对启动回执与 `agent show places[]` 身份/工作区。目标无法核验（含 Orca 1.4.323 空白 Chat 在首条消息前 `places: []`）时保持零发送、不自动重放，回退为复制脱敏摘要与提示词，禁止向终端或原执行会话发送。
+- **共享计算**由同一组无界面依赖的函数完成选择、版本校验、去重、窗口裁剪、统计与证据定位。面板只做布局、交互和显示格式化。CLI 仅提供允许的查询。Skill 引用计算结果，不再重新加总图上的行。
+
+### 2.3 分析索引与一致性（目标）
+
+**集成分支现状**　已落地固定快照索引与查询（`snapshot.create` / `snapshot.status` / `snapshot.initialize` / `snapshot.rebuild` / `snapshot.query` / `snapshot.report`）：固定 `snapshotId + revision + rulesVersion + dataVersion + asOf + scope + tz`，写入 `plugins-data/<pluginKey>/specdag-index.sqlite`，仅存结构 ID、时间、数值用量、证据定位/指纹与固定缺失原因，不存原始正文、绝对路径或密钥；过期版本返回 `snapshot_version_mismatch`，重建清除后返回 `snapshot_not_found`，不会静默改用新数据。下表全量事件/关系与游标模型仍为设计目标，当前快照索引是复盘查询子集的实现。
+
+首期只落地复盘链路需要的实体。下列实体按用途划分，具体迁移与安装目录在工程实现时决定。
+
+| 数据 | 身份或索引 | 写入和失效规则 |
+| --- | --- | --- |
+| 来源游标 | 来源别名、文件代次、完整行偏移、指纹、解析版本 | 与本批事件一起提交。文件替换、截断、解析规则变化时重算受影响来源 |
+| 任务关系 | 项目、Spec、Run、Task、Dispatch、会话及关系类型 | 保存多对多关系与证据，不复制事件。区分依赖、派发、委派和分析用途 |
+| 规范化事件 | 来源命名空间、事件 ID、版本。按会话与时间、调用和消息 ID 检索 | 追加新事实或合并同一调用的更新，缺失和冲突显式标记。只存必要元数据 |
+| 分析范围 | 分析 ID、对象集合、窗口、截止、数据和规则版本 | 固定本次可见版本。后续补录或迟到事件由新版本接收，不静默改写旧报告 |
+| 对话关联 | 分析 ID、操作标识、会话标识、状态、创建时间 | 放在独立持久区。只清派生索引时保留，清除分析历史仅移除插件回看记录，保留最小用量排除标记，不操作宿主对话 |
+
+1. Worker 是索引唯一写入方。小批次事务提交事件、关系和游标后再发布版本。并发读者只读已提交版本。面板关闭后停止监听，CLI 可查询最后一次可用版本并显示新鲜度。
+2. 发起分析先固定范围。后续分页须匹配原版本，必要时保留被引用记录的旧版本或数值投影。若过期、来源变化导致无法重放，返回版本失效，不自动换成新数据。CLI 不自行升版或写库。
+3. 老缓存只有会话总量时，Worker 按需从原日志补取明细。无法补齐时只能显示整会话已知量与缺失原因，禁止用于窗口、派发拆分或趋势。索引损坏时从可用来源重建，缺失来源不得标为恢复成功。
+4. 对话关联在业务发现之前按宿主与会话身份过滤。启动回执未确认期间保留待核对记录，不能仅凭标题猜测归属。分析会话与其明确委派的调查活动单列，不作为新需求、沟通中会话、协调用量或基准样本。
+5. 证据引用只在允许范围内回源，校验来源指纹并裁剪、脱敏。索引不复制提示词、原始对话、工具输入输出、源码、凭据或绝对路径。工作区 ID 若含路径，使用内部别名做关联。
+6. 解析版本或统计规则升级后重新计算相应派生值。历史对比需同一统计版本。索引保留时长、容量、版本回收条件待长会话与多项目测试确定，超限或清理后明确展示不可回看的范围。
 
 ---
 
@@ -164,9 +216,9 @@ flowchart LR
   - Run 视角仅重查当前 Run 涉及的 `runs`、`tasks`、`dispatch_contexts`、`worker_dispatches` 与 `worker_bound_terminals`，并刷新宿主 `agents.list` / `workspace.list`。
 - **推送策略**：计算轻量 `SyncPatch`（仅变更的节点状态、活跃 Worker、告警列表与汇总计数），校验序列化字节数 **≤ 200 KiB**（预留安全边际低于 Orca 256 KiB 上限）后通过 `orca.panels.post('sync.patch', patch)` 推送；若结构变更超过阈值，则推送 `{ kind: 'reload_required', rev }` 通知前端拉取完整投影。
 
-### 4.3 中轨（按文件 Tail · 四端精确 Token 增量归因）
+### 4.3 中轨（四端日志增量解析与用量归因）
 
-- **会话句柄解析**：通过 `dispatch_contexts.assignee_orca_session_id` 主键批量查询 `agent-session-domain.db` 的 `agent_session_records`（主键批量查询约 18ms，严禁扫描 `journal_items` 等大表）。
+- **会话句柄解析**：通过 `dispatch_contexts.assignee_orca_session_id` 主键批量查询 `agent-session-domain.db` 的 `agent_session_records`（主键批量查询，严禁扫描 `journal_items` 等大表）。
 - **文件路径索引**：懒加载并缓存四端日志路径表（仅在遇到未命中索引的新 `sessionId` 时增量补扫对应目录）：
   - **Claude**：`~/.claude/projects/**/<sessionId>.jsonl`（按 `message.id[:requestId]` 终态去重）
   - **Codex**：`~/.codex/{sessions,archived_sessions}/**/*<threadId>.jsonl` 或 `codexRolloutSuffix`（按 `total_token_usage` 签名去重）
@@ -174,10 +226,9 @@ flowchart LR
   - **OMP**：`~/.omp/agent/sessions/**/*_<nativeId>.jsonl`（提取 `message.usage`）
 - **两级可重建缓存**：
   1. **L1 内存增量 Tail 器**：按 `filePath` 维护 `{ size, mtimeMs, byteOffset, events, dedupMap }`。若 `size > prevSize && mtimeMs >= prevMtimeMs`，仅 `open + read` 从 `byteOffset` 起的新增字节追加解析；若文件被截断或重写（`size < prevSize`），自动从 0 重算。
-  2. **L2 持久化摘要缓存（`storage:own`，key: `tokenCache.v1`）**：仅对**已终结会话**（所有引用该会话的 Dispatch 均已 `completed`/`failed`/`cancelled` 且文件超过 2 分钟未修改）写入紧凑数值摘要 `{ [sessionId]: { pathHash, size, mtimeMs, model, bucket, eventsCompact? } }`（严禁写入任何消息正文或路径原文），单条仅 ~120 字节，总大小限制在 2 MiB 内（按 LRU 淘汰最旧会话）。重启 Orca 后命中 `size + mtimeMs` 即可毫秒级直出历史账单，未命中或缓存缺失自动回源解析。
-- **跨 Run 全局去重与口径分级**：
-  - 同一 Spec 汇总「当前 Run + 历史累计」Token 时，先按 `dispatch_id` 去重，再按 `(sessionId, timeWindow)` 去重，严禁把同一个共享会话计算两次；
-  - 严格保留 5 级数据口径标识：`exact_exclusive`（独占直连）、`exact_window_split`（共享会话时间窗切分）、`interval_approx`（协调者主聊天区间估算，永不混入 Worker 账单）、`unknown_missing`（日志缺失）、`unassigned`（未派发/人工验收）。
+  2. **L2 持久化摘要缓存**使用 `storage:own` 中的 `tokenCache.v1`。终结且满足静默期的会话可缓存数值摘要。当前仅在同一会话关联多个派发且事件数不超过 250 时附加紧凑事件。现有容量阈值为 1,800,000 字节。摘要命中不代表逐轮明细完整。
+- **集成分支现状**。先按来源和事件身份去重后归属，最后筛选窗口：独占会话使用 `exact_exclusive`，共享会话仅在唯一有效派发窗口命中时使用 `exact_window_split`，窗口重叠、无匹配或缺时间保留归属待定；协调者单独按 Run 使用 `interval_approx`，缺起点不猜固定回看时长，跨 Run 交叠同一事件只计一次。五级口径与例外见[统计口径](docs/METRICS.md)。
+- **目标边界**。真实宿主与模型报告验收未完成；#22 多选/分组比较口径仍在修正，尚未合入。
 
 ### 4.4 慢轨（GitHub GraphQL 批量同步与离线降级）
 
@@ -226,17 +277,18 @@ flowchart LR
 3. **P2 · 成本与返工异常**：返工/同步 ≥ 3 轮的异常子任务、单步超高轮次或超高非缓存消耗；
 4. **协调与待办（非 Spec Item）**：同 Bot 下无母票且无 Run Task 的督办/复盘/运营 Item。
 
-### 5.4 时间统计与时间轴口径（纯本地只读）
+### 5.4 统计与告警的关系
 
-- 所有时间戳来自 `runs` / `tasks` / `dispatch_contexts`，无时区时间戳按 UTC 解析、UI 按本机时区展示；`now` 由 worker 在请求时取当前时间。
-- **活跃执行**：Dispatch 区间 `[dispatched_at, completed_at]` 并集（并行不重复计时）；**总历时**为首个派发到最后一个完成的包络；**等待空窗** = 总历时 − 活跃执行；**返工耗时**为返工/同步类别（沿用 `classifyStep`）Dispatch 活跃并集。
-- **窗口裁剪**：`7d / 30d / all` 三种范围；除平均周期外，所有指标、活跃段与每日完成带严格按窗口裁剪；平均周期仅纳入「最后完成时间落在窗口内」的已完成子任务，周期本身取原始首次派发 → 最后完成。
-- **边界规则**：`completed_at` 为空视为进行中并以 `now` 收尾；起始时间戳缺失/非法不入活跃时长；完成标记存在但时间戳非法仅展示已知起点；`end < start` 截断为 0 并标 `anomalous`；同一 Dispatch 重复下发按 `dispatchId` 去重。
-- **展示结构**：`TimelinePayload` 用 `lanes[].nodes[].taskKeys` 引用共享 `tasks` 池（key = `${runId}::${taskId}`），避免跨子票匹配导致的任务重复下发。
+- **集成分支现状**。时间轴与投影按派发分类并归因，`TimelinePayload.lanes[].nodes[].taskKeys` 仍以 `runId::taskId` 引用共享任务池；`classifyStep` 对每次派发输出工作量类别与依据，返工、质量保障、同步与待判定单列。第 5.2、5.3 节阈值仅用于发现异常，失败终态、尝试次数或规则命中仅作事实提示，不单独判定返工，也不推导可节省时长。
+- **目标边界**。#22 多选/分组比较口径仍在修正；真实宿主验收未完成。
+- 同一范围的时间轴、项目汇总、派发详情和 CLI 统一执行[统计口径](docs/METRICS.md)。保留 `7d / 30d / all`，新增任意选区。已完成样本以完成时刻入选，周期不截断。实时诊断冻结 `asOf`，时间条和用量点均受相同上界约束。
+- 交付历时和一次通过率需要独立证据。GitHub 关闭、PR 合入可以确定进度状态，不能直接充当验收事件。缺少边界时显示有明确名称的其他历时。
 
 ---
 
 ## 6. 双层拓扑排版与大 Spec 自动折叠算法
+
+**布局与统计分离**。图上为便于显示做的折叠、断环与分层不能修改分析图。关键路径按有证据的前置边和时长计算，存在环时停算受影响部分。
 
 第一层（Spec 泳道内子任务图）与第二层（展开后的执行步骤图）复用同一纯函数布局内核 `layoutTopoDag()`：
 
@@ -271,35 +323,53 @@ flowchart LR
 
 ---
 
-## 8. 工程目录规划
+### 7.1 固定快照与分析协议（集成分支已注册）
+
+以下为集成分支已在 `plugin/src/protocol.ts` 与 Worker 注册的请求；现有 `projects.list`、`dashboard.load`、`timeline.load`、`spec.steps`、`task.detail`、`sync.refresh`、`nav.openTab`、`nav.openTarget`、`settings.get` / `settings.update` 保持可用。所有请求在 Worker 校验实体归属和窗口边界，面板不得传文件路径、命令字符串或 SQL。
+
+| 请求 | 主要输入 | 结果 |
+| --- | --- | --- |
+| `overview.load` / `requirement.detail` | 项目范围、需求标识、窗口 | 总览（排行、同类基准、异常、趋势）、需求详情（质量、用量构成、分析历史） |
+| `snapshot.create` / `snapshot.status` / `snapshot.initialize` / `snapshot.rebuild` | 范围（项目/需求/Run/任务/派发/选区）、时区、可选选区窗口 | 固定 `snapshotId + revision + rulesVersion + dataVersion + asOf`，写入 `plugins-data/<pluginKey>/specdag-index.sqlite`；创建面板绑定只在 Worker 内存 |
+| `snapshot.query` | `snapshotId + revision`、查询种类、筛选、分页 | `summary` / `tasks` / `turns` / `trace` / `waterfall` / `sequence` / `selection` / `evidence` 同结构响应（`meta + kind + page + data`） |
+| `snapshot.report` | 快照、问题类型、可选选区窗口 | 结论、耗时、Token、原因、建议、证据六节确定性报告 |
+| `analysis.prepare` | 已选范围、问题类型、自定义问题 | 固定新快照、脱敏摘要、默认提示词与 `analysisId` |
+| `analysis.chat.capabilities` | 工作区、Agent | Orca CLI/Chat 支持、可用模型列表、组件版本与初始化/复制提示 |
+| `analysis.components` | 无 | 插件清单、CLI、随附/已安装 Skill 同版检查与复制入口 |
+| `analysis.chat.start` / `analysis.chat.wait` / `analysis.chat.replay` / `analysis.chat.list` | 分析 ID、范围与版本、Agent/模型/工作区、操作 ID | 独立原生 Chat 启动、单次提交、回执与历史关联（沿用点击时版本） |
+| `analysis.chat.read` | `analysisId`、`limit`、`onDemand: true`、宿主面板上下文 | 按需读取指定回复的脱敏摘要与 `analysisId#turn-N` 引用；无法核验时返回 `association_only` |
+| `analysis.history.synthesize` | 显式 `analysisIds`、当前项目 `scope`、宿主面板上下文 | 当前项目内跨需求共性问题、缺失项与需人工评估的修改草案 |
+
+**授权与证据边界**：`summary` / `tasks` / `turns` 为安全数值查询；`waterfall` / `sequence` 与 `selection` 标记可由创建该快照的同一仍打开面板/编辑器实例（`panel/spec-dag` 或 `editor/spec-dag-tab`）在固定版本与范围内读取，绑定在 `panel.bye`、`snapshot.rebuild` / `snapshot.initialize`、Worker `dispose` 或重启后失效；`trace` / `evidence` 不由创建面板绑定放行（`panel_operation_not_allowed`），仅由宿主/Worker 显式注入的 `SnapshotEvidenceTrustPort` 核验后开放。拒绝原因包括 `caller_not_attested`、`panel_not_bound`、`scope_binding_mismatch`、`snapshot_version_mismatch`、`snapshot_not_found`；独立 CLI 与 `snapshot.report` 不接入创建面板绑定，返回未核验/拒绝结构与 `host_verification_unavailable` 缺口。仅 `analysis.chat.start` 可在用户操作后启动新对话，同一操作 ID 不得重复发送；模型未显式选择时阻止启动，目标无法核验时零发送并保留复制回退。单次响应控制在 500 KiB 以内，推送控制在 200 KiB 以内，超过预算返回分页或缩小范围提示，不能静默截断后声称是全量。
+
+### 7.2 面板状态（集成分支现状与目标边界）
+
+集成分支已按 #15 实现视角与选择范围分离：`nav.openTab` 显式跳转目标优先于 `storage:own` 上次偏好，跨视角切换、刷新与重新打开保留有效选中对象、筛选、滚动与缩放；目标失效时停在最近可识别上级并提示原因，不自动改用其他任务发起分析。真实 Orca 跨窗口跳转、宿主刷新时机与可访问性尚未实测。
+
+## 8. 工程目录（集成分支现状）
 
 ```text
 plugin/                        # Orca 插件目录（可直接加载）
-├── orca-plugin.json           # id: "orca-spec-dag", panel + .specdag customEditor + events
+├── orca-plugin.json           # id: "orca-spec-dag"，版本 1.0.0，panel + .specdag customEditor + events + settings
+├── README.md                  # 插件安装、CLI/Skill 与分析边界说明
+├── bin/specdag-query.mjs      # 同版只读查询 CLI（summary/tasks/turns/trace/waterfall/sequence/selection/evidence/report/components）
+├── skills/analyze-task/SKILL.md # 同版分析 Skill 源文件（$analyze-task，version: 1.0.0）
 ├── tsconfig.json
 ├── src/
 │   ├── protocol.ts            # 前后端共享 TypeScript 契约与 IPC 类型
-│   ├── discovery.ts           # Bot/Item/Repo/Agent/Worktree 自动发现、Issue 引用提取与会话分类
-│   ├── sessions.ts            # 会话归属、项目会话 Spec 推断、沟通中会话、Bot 会话补挂
-│   ├── githubSync.ts          # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
-│   ├── localOrchestration.ts  # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
-│   ├── tokenTailer.ts         # 中轨：四端 JSONL 增量 tail + storage:own L2 缓存 + 全局去重
-│   ├── timeStats.ts           # 时间内核：区间归一化/裁剪/并集/并行峰值/等待/返工耗时指标
-│   ├── timeline.ts            # 时间轴投影：Spec 分组、子任务/任务/Dispatch 行、窗口裁剪汇总
-│   ├── projection.ts          # 字段主权融合、双层 DAG 构建、返工规则、大 Spec 折叠、告警聚合
-│   ├── nav.ts                 # 主标签页展开（.specdag 载体）与只读宿主跳转
-│   └── worker.ts              # activate() 入口、生命周期管理、RPC 注册与增量推送
+│   ├── discovery.ts / sessions.ts # 自动发现、会话归属、Spec 推断、沟通中会话、Bot 补挂
+│   ├── githubSync.ts / localOrchestration.ts # 慢轨 GraphQL 缓存降级；快轨只读 SQLite + WAL + Host API
+│   ├── tokenTailer.ts / tokenUsage.ts / coordinatorUsage.ts # 中轨四端 tail、去重归属、协调者独立估算
+│   ├── timeStats.ts / timeline.ts / projection.ts # 时间口径、时间轴、双层 DAG 与告警投影
+│   ├── quality.ts / requirementDetail.ts / overview.ts / peerBenchmark.ts # 质量口径、详情、总览排行、同类基准
+│   ├── criticalPath.ts / waterfall.ts / communicationSequence.ts / selection.mjs / modelPricing.mjs # 关键路径、瀑布、时序、选区与价格目录
+│   ├── snapshotCore.ts / snapshotIndex.ts / traceEvidence.ts / providerTrace.ts # 固定快照索引、受限追踪与四端覆盖
+│   ├── analysisPrepare.ts / analysisChat.ts / analysisHistory.ts / analysisReport.mjs / analysisReportService.ts / analysisComponents.mjs # 分析准备、独立 Chat、回看与汇总、报告、组件检查
+│   ├── nav.ts / navigation.ts / worker.ts # 主标签页展开、只读跳转、RPC 注册与生命周期
 ├── panel/
-│   ├── index.html             # Vite 构建入口（相对路径引用 assets/）
-│   └── assets/                # 面板 JS/CSS 构建产物（离线可用）
-└── tests/
-    ├── discovery.test.ts      # 三级母票识别、非 Spec 分流、无 GitHub 降级单测
-    ├── sessions.test.ts       # 会话分类、项目 Spec 推断、Bot 会话补挂与沟通中会话单测
-    ├── projectWorker.test.ts  # 项目视角 Worker 集成测试（projects.list / dashboard / timeline / steps）
-    ├── projection.test.ts     # 状态主权裁决、跨 Run 去重、大 Spec 折叠与环路容错单测
-    ├── tokenTailer.test.ts    # 四端日志增量 tail、截断重算、L2 缓存失效单测
-    ├── timeline.test.ts       # 时间口径、窗口裁剪、Spec/Run 时间轴投影与汇总单测
-    └── worker.test.ts         # mountWorker 集成测试、IPC 体积预算与面板关闭释放监听校验
+│   ├── index.html
+│   └── assets/                # Vite 构建产物（相对路径，离线可用）
+└── tests/                     # 现有单测与 Worker 集成测试（discovery/sessions/projection/tokenTailer/timeline/worker/projectWorker/snapshot*/analysis*/waterfall*/sequence*/selection*/peerBenchmark 等）
 
 panel-src/                     # React + React Flow 面板前端源码
 ├── index.html
@@ -310,24 +380,32 @@ panel-src/                     # React + React Flow 面板前端源码
     ├── main.tsx / App.tsx
     ├── bridge/orcaBridge.ts
     ├── store/useDashboardStore.ts
-    ├── components/            # layout / dag / rails / timeline / narrow / icons
+    ├── components/            # layout / dag / rails / timeline / narrow / overview / detail / analysis / sequence / icons
     ├── hooks/
-    ├── lib/                   # dagLayout / format / timelineMath
+    ├── lib/                   # dagLayout / format / timelineMath / analysisQuestion / clipboard / criticalPathUi
     ├── styles/                # tokens.css / reactflow-theme.css
     └── types/
 ```
 
-## 9. 验收标准
+### 8.1 分析组件的交付（集成分支现状）
+
+- **同仓同版**：插件清单、只读查询 CLI `specdag-query` 与随附 Skill `skills/analyze-task/SKILL.md` 版本均为 `1.0.0`；插件私有索引位于 `plugins-data/<pluginKey>/specdag-index.sqlite`。分析关联与独立用量保存在 `storage:own`，重建快照索引后仍保留关联、会话 ID、请求 ID 与可复制标识。
+- **组件发现与回退**：`specdag-query components --home "$HOME"`、`analysis.components` 与 `analysis.chat.capabilities` 检查插件清单、CLI、随附 Skill 与已安装 Skill 的版本兼容性并给出中文提示；已安装 Skill 可从随附 `skills/analyze-task/SKILL.md` 复制到 `~/.agents/skills/analyze-task/SKILL.md`（或所选 Agent 的 skills 目录）。组件缺失、版本不符或模型未显式选择时阻止启动并保留可复制的脱敏摘要与提示词；现有看板继续可用。不使用开发机绝对路径或手工交接 JSON。
+- **未实测**：真实 Orca 对话中由 Agent 自动发现并执行 `$analyze-task`、真实模型报告与追问、受控真实宿主下 `trace` / `evidence` 正例，以及真实宿主中的跨窗口与可访问性验收。
+
+## 9. 现有能力的回归验收
+
+新增能力按[四阶段验收清单](docs/ROADMAP.md)执行。以下项目保持为基线，默认首页和窄栏以[产品设计](PRODUCT.md)为准。
 
 1. **零硬编码与零手工快照**：全插件源码中不出现特定仓库/票号/Run ID 硬编码，切换任意 Bot 或本地 Run 均可正常工作。
 2. **三源自动联接与降级**：在真实 Bot 上实测可自动发现多条交付 Spec 泳道 + 右栏非 Spec 协调项，自动拉齐 Sub-issues、`blocked_by`、当前/历史 Run 步骤与四端去重 Token；断网或禁用 `gh` 时可保留缓存并无缝降级。
-3. **三速增量性能与 IPC 预算**：关闭全部面板后零 watcher 残留；快轨防抖 1.5s 增量推送；中轨二次加载命中 L2 缓存 < 100ms；所有单次 RPC 响应 < 500 KiB、推送事件 < 200 KiB。
+3. **三速增量性能与 IPC 预算**：关闭全部面板后零 watcher 残留；快轨防抖 1.5s 增量推送；中轨二次加载命中 L2 缓存 < 100ms；所有单次 RPC 响应 ≤ 500 KiB、推送事件 ≤ 200 KiB。
 4. **UI 视觉与交互验收**：
    - 主标签页完整呈现初版深色三栏分屏 DAG，左右两栏可独立收起/展开，支持触控板缩放平移、上下游高亮与深/浅主题切换；
    - 右侧窄栏（440px）极简清晰、无横向溢出、一键展开主标签页；
    - 卡片与节点遵循「少文字、强 Icon 与语义色」规范，五态、类别、异常与口径均可一眼凭图标和颜色识别。
-   - 顶栏第三视角「时间轴」：项目级 Spec 分组可视化、`7天/30天/全部` 裁剪、汇总条 + 每日完成带、默认展开到子任务并可下钻 Dispatch、缩放平移、左栏时间明细卡联动；窄栏不出现时间轴。
-   - `timeline.load` 响应满足 RPC 体积预算（当前真实数据约 288 KiB < 500 KiB）。
+   - 「时间轴」视角：项目级 Spec 分组可视化、`7天/30天/全部` 裁剪、汇总条 + 每日完成带、默认展开到子任务并可下钻 Dispatch、缩放平移、左栏时间明细卡联动；窄栏仅显示简短耗时与分析入口，不展示复杂时间轴。
+   - `timeline.load` 响应满足 RPC 体积预算（每次不超过 500 KiB）。
 5. **工具链门禁**：`tsc --noEmit`、`orca plugin validate`、`orca plugin inspect`、`orca plugin check`、`orca plugin test` 全部 0 错误通过。
 6. **会话发现与项目接入**：
    - `projects.list` 同时返回 `bots` 与 `projects`；选择器 Bot 组置顶、项目组可选，首次默认 Bot 并恢复上次选择；
