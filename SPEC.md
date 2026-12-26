@@ -2,7 +2,7 @@
 
 [产品设计](PRODUCT.md)定义用户体验。[统计口径](docs/METRICS.md)、[执行追踪](docs/TRACE.md)和[AI 复盘](docs/AI-ANALYSIS.md)分别定义计算规则、证据模型和分析交互。[交付计划](docs/ROADMAP.md)列出依赖、验证用例和待验证的宿主能力。
 
-**如何区分现状与目标**　现有插件清单版本为 `1.0.0`。集成分支已集成 #4–#21、#23、#24（#22 正在做口径修正，尚未合入）。下列接口与设计基线按「集成分支已落地（以模拟宿主、离线预览或合成数据验证为主）」与「目标 / 未实测」区分，未验证的能力不对外宣称验收通过。真实 Orca 1.4.323 单次模拟数据实测仅创建了一个空原生对话：因空白 Chat 的 `places` 为空而停止，实际提交 0、追问 0，模型报告与 Skill 自动发现未实测。原有性能预算属于验收目标，实际结果需在目标环境重新测量。
+**如何区分现状与目标**　现有插件清单版本为 `1.0.0`。下列接口与设计基线按「当前实现（以模拟宿主、离线预览或合成数据验证为主）」与「目标 / 未实测」区分，未验证的能力不对外宣称验收通过；实测限制见[AI 复盘](docs/AI-ANALYSIS.md)与[交付计划](docs/ROADMAP.md)。原有性能预算属于验收目标，实际结果需在目标环境重新测量。
 
 | 能力 | 已有入口 | 新设计的变化 |
 | --- | --- | --- |
@@ -99,12 +99,12 @@ flowchart TB
 
 - **业务数据**仅从 Orca SQLite、Git、GitHub、现有会话和日志读取。不得修改任务、重启 Worker Agent、向执行会话输入或创建业务工作树。
 - **插件自身数据**沿用 `storage:own` 存放偏好和紧凑缓存。新分析索引置于插件私有应用数据目录，独立于业务仓库和 Orca 源库。先验证目标平台的持久目录与访问权限。分析历史映射与可重建索引分开管理。
-- **新分析对话**是用户触发的独立宿主操作。当前清单仍未声明 `agent:launch`；集成实现通过 Orca CLI `agent launch` 显式传入 `--agent`、`--model`、`--worktree <selector>` 与 `--surface chat`，并在发送前核对启动回执与 `agent show places[]` 身份/工作区。目标无法核验（含 Orca 1.4.323 空白 Chat 在首条消息前 `places: []`）时保持零发送、不自动重放，回退为复制脱敏摘要与提示词，禁止向终端或原执行会话发送。
+- **新分析对话**是用户触发的独立宿主操作。当前清单仍未声明 `agent:launch`；当前实现通过 Orca CLI `agent launch` 显式传入 `--agent`、`--model`、`--worktree <selector>` 与 `--surface chat`，并在发送前核对启动回执与 `agent show places[]` 身份/工作区。目标无法核验（含空白 Chat 在首条消息前 `places: []`）时保持零发送、不自动重放，回退为复制脱敏摘要与提示词，禁止向终端或原执行会话发送。
 - **共享计算**由同一组无界面依赖的函数完成选择、版本校验、去重、窗口裁剪、统计与证据定位。面板只做布局、交互和显示格式化。CLI 仅提供允许的查询。Skill 引用计算结果，不再重新加总图上的行。
 
 ### 2.3 分析索引与一致性（目标）
 
-**集成分支现状**　已落地固定快照索引与查询（`snapshot.create` / `snapshot.status` / `snapshot.initialize` / `snapshot.rebuild` / `snapshot.query` / `snapshot.report`）：固定 `snapshotId + revision + rulesVersion + dataVersion + asOf + scope + tz`，写入 `plugins-data/<pluginKey>/specdag-index.sqlite`，仅存结构 ID、时间、数值用量、证据定位/指纹与固定缺失原因，不存原始正文、绝对路径或密钥；过期版本返回 `snapshot_version_mismatch`，重建清除后返回 `snapshot_not_found`，不会静默改用新数据。下表全量事件/关系与游标模型仍为设计目标，当前快照索引是复盘查询子集的实现。
+**当前实现**　固定快照索引与查询（`snapshot.create` / `snapshot.status` / `snapshot.initialize` / `snapshot.rebuild` / `snapshot.query` / `snapshot.report`）：固定 `snapshotId + revision + rulesVersion + dataVersion + asOf + scope + tz`，写入 `plugins-data/<pluginKey>/specdag-index.sqlite`，仅存结构 ID、时间、数值用量、证据定位/指纹与固定缺失原因，不存原始正文、绝对路径或密钥；过期版本返回 `snapshot_version_mismatch`，重建清除后返回 `snapshot_not_found`，不会静默改用新数据。下表全量事件/关系与游标模型仍为设计目标，当前快照索引是复盘查询子集的实现。
 
 首期只落地复盘链路需要的实体。下列实体按用途划分，具体迁移与安装目录在工程实现时决定。
 
@@ -227,8 +227,8 @@ flowchart TB
 - **两级可重建缓存**：
   1. **L1 内存增量 Tail 器**：按 `filePath` 维护 `{ size, mtimeMs, byteOffset, events, dedupMap }`。若 `size > prevSize && mtimeMs >= prevMtimeMs`，仅 `open + read` 从 `byteOffset` 起的新增字节追加解析；若文件被截断或重写（`size < prevSize`），自动从 0 重算。
   2. **L2 持久化摘要缓存**使用 `storage:own` 中的 `tokenCache.v1`。终结且满足静默期的会话可缓存数值摘要。当前仅在同一会话关联多个派发且事件数不超过 250 时附加紧凑事件。现有容量阈值为 1,800,000 字节。摘要命中不代表逐轮明细完整。
-- **集成分支现状**。先按来源和事件身份去重后归属，最后筛选窗口：独占会话使用 `exact_exclusive`，共享会话仅在唯一有效派发窗口命中时使用 `exact_window_split`，窗口重叠、无匹配或缺时间保留归属待定；协调者单独按 Run 使用 `interval_approx`，缺起点不猜固定回看时长，跨 Run 交叠同一事件只计一次。五级口径与例外见[统计口径](docs/METRICS.md)。
-- **目标边界**。真实宿主与模型报告验收未完成；#22 多选/分组比较口径仍在修正，尚未合入。
+- **当前实现**。先按来源和事件身份去重后归属，最后筛选窗口：独占会话使用 `exact_exclusive`，共享会话仅在唯一有效派发窗口命中时使用 `exact_window_split`，窗口重叠、无匹配或缺时间保留归属待定；协调者单独按 Run 使用 `interval_approx`，缺起点不猜固定回看时长，跨 Run 交叠同一事件只计一次。五级口径与例外见[统计口径](docs/METRICS.md)。
+- **目标边界**。多选/分组比较与阶段 4 `compare` 为设计目标，尚未实现或验证；真实宿主与模型报告验收未完成，实测限制见[交付计划](docs/ROADMAP.md)。
 
 ### 4.4 慢轨（GitHub GraphQL 批量同步与离线降级）
 
@@ -279,8 +279,8 @@ flowchart TB
 
 ### 5.4 统计与告警的关系
 
-- **集成分支现状**。时间轴与投影按派发分类并归因，`TimelinePayload.lanes[].nodes[].taskKeys` 仍以 `runId::taskId` 引用共享任务池；`classifyStep` 对每次派发输出工作量类别与依据，返工、质量保障、同步与待判定单列。第 5.2、5.3 节阈值仅用于发现异常，失败终态、尝试次数或规则命中仅作事实提示，不单独判定返工，也不推导可节省时长。
-- **目标边界**。#22 多选/分组比较口径仍在修正；真实宿主验收未完成。
+- **当前实现**。时间轴与投影按派发分类并归因，`TimelinePayload.lanes[].nodes[].taskKeys` 仍以 `runId::taskId` 引用共享任务池；`classifyStep` 对每次派发输出工作量类别与依据，返工、质量保障、同步与待判定单列。第 5.2、5.3 节阈值仅用于发现异常，失败终态、尝试次数或规则命中仅作事实提示，不单独判定返工，也不推导可节省时长。
+- **目标边界**。多选/分组比较与阶段 4 `compare` 为设计目标，尚未实现或验证；真实宿主验收未完成，实测限制见[交付计划](docs/ROADMAP.md)。
 - 同一范围的时间轴、项目汇总、派发详情和 CLI 统一执行[统计口径](docs/METRICS.md)。保留 `7d / 30d / all`，新增任意选区。已完成样本以完成时刻入选，周期不截断。实时诊断冻结 `asOf`，时间条和用量点均受相同上界约束。
 - 交付历时和一次通过率需要独立证据。GitHub 关闭、PR 合入可以确定进度状态，不能直接充当验收事件。缺少边界时显示有明确名称的其他历时。
 
@@ -323,9 +323,9 @@ flowchart TB
 
 ---
 
-### 7.1 固定快照与分析协议（集成分支已注册）
+### 7.1 固定快照与分析协议
 
-以下为集成分支已在 `plugin/src/protocol.ts` 与 Worker 注册的请求；现有 `projects.list`、`dashboard.load`、`timeline.load`、`spec.steps`、`task.detail`、`sync.refresh`、`nav.openTab`、`nav.openTarget`、`settings.get` / `settings.update` 保持可用。所有请求在 Worker 校验实体归属和窗口边界，面板不得传文件路径、命令字符串或 SQL。
+以下为 `plugin/src/protocol.ts` 与 Worker 注册的请求；现有 `projects.list`、`dashboard.load`、`timeline.load`、`spec.steps`、`task.detail`、`sync.refresh`、`nav.openTab`、`nav.openTarget`、`settings.get` / `settings.update` 保持可用。所有请求在 Worker 校验实体归属和窗口边界，面板不得传文件路径、命令字符串或 SQL。
 
 | 请求 | 主要输入 | 结果 |
 | --- | --- | --- |
@@ -342,11 +342,11 @@ flowchart TB
 
 **授权与证据边界**：`summary` / `tasks` / `turns` 为安全数值查询；`waterfall` / `sequence` 与 `selection` 标记可由创建该快照的同一仍打开面板/编辑器实例（`panel/spec-dag` 或 `editor/spec-dag-tab`）在固定版本与范围内读取，绑定在 `panel.bye`、`snapshot.rebuild` / `snapshot.initialize`、Worker `dispose` 或重启后失效；`trace` / `evidence` 不由创建面板绑定放行（`panel_operation_not_allowed`），仅由宿主/Worker 显式注入的 `SnapshotEvidenceTrustPort` 核验后开放。拒绝原因包括 `caller_not_attested`、`panel_not_bound`、`scope_binding_mismatch`、`snapshot_version_mismatch`、`snapshot_not_found`；独立 CLI 与 `snapshot.report` 不接入创建面板绑定，返回未核验/拒绝结构与 `host_verification_unavailable` 缺口。仅 `analysis.chat.start` 可在用户操作后启动新对话，同一操作 ID 不得重复发送；模型未显式选择时阻止启动，目标无法核验时零发送并保留复制回退。单次响应控制在 500 KiB 以内，推送控制在 200 KiB 以内，超过预算返回分页或缩小范围提示，不能静默截断后声称是全量。
 
-### 7.2 面板状态（集成分支现状与目标边界）
+### 7.2 面板状态（实现与目标边界）
 
-集成分支已按 #15 实现视角与选择范围分离：`nav.openTab` 显式跳转目标优先于 `storage:own` 上次偏好，跨视角切换、刷新与重新打开保留有效选中对象、筛选、滚动与缩放；目标失效时停在最近可识别上级并提示原因，不自动改用其他任务发起分析。真实 Orca 跨窗口跳转、宿主刷新时机与可访问性尚未实测。
+面板已实现视角与选择范围分离：`nav.openTab` 显式跳转目标优先于 `storage:own` 上次偏好，跨视角切换、刷新与重新打开保留有效选中对象、筛选、滚动与缩放；目标失效时停在最近可识别上级并提示原因，不自动改用其他任务发起分析。未验证项见[交付计划](docs/ROADMAP.md)。
 
-## 8. 工程目录（集成分支现状）
+## 8. 工程目录
 
 ```text
 plugin/                        # Orca 插件目录（可直接加载）
@@ -387,11 +387,11 @@ panel-src/                     # React + React Flow 面板前端源码
     └── types/
 ```
 
-### 8.1 分析组件的交付（集成分支现状）
+### 8.1 分析组件的交付
 
 - **同仓同版**：插件清单、只读查询 CLI `specdag-query` 与随附 Skill `skills/analyze-task/SKILL.md` 版本均为 `1.0.0`；插件私有索引位于 `plugins-data/<pluginKey>/specdag-index.sqlite`。分析关联与独立用量保存在 `storage:own`，重建快照索引后仍保留关联、会话 ID、请求 ID 与可复制标识。
 - **组件发现与回退**：`specdag-query components --home "$HOME"`、`analysis.components` 与 `analysis.chat.capabilities` 检查插件清单、CLI、随附 Skill 与已安装 Skill 的版本兼容性并给出中文提示；已安装 Skill 可从随附 `skills/analyze-task/SKILL.md` 复制到 `~/.agents/skills/analyze-task/SKILL.md`（或所选 Agent 的 skills 目录）。组件缺失、版本不符或模型未显式选择时阻止启动并保留可复制的脱敏摘要与提示词；现有看板继续可用。不使用开发机绝对路径或手工交接 JSON。
-- **未实测**：真实 Orca 对话中由 Agent 自动发现并执行 `$analyze-task`、真实模型报告与追问、受控真实宿主下 `trace` / `evidence` 正例，以及真实宿主中的跨窗口与可访问性验收。
+- **未验证项**：真实 Orca 对话中由 Agent 自动发现并执行 `$analyze-task`、真实模型报告与追问、受控真实宿主下 `trace` / `evidence` 正例，以及真实宿主中的跨窗口与可访问性验收（见[交付计划](docs/ROADMAP.md)）。
 
 ## 9. 现有能力的回归验收
 

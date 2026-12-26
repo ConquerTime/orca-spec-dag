@@ -1,6 +1,6 @@
 # 在 Orca 对话中复盘任务
 
-**状态**　已确认的产品设计，已集成 #4–#21、#23、#24（#22 正在做口径修正，尚未合入）。集成分支已落地面板分析入口、固定快照索引、只读查询 CLI `specdag-query`（`plugin/bin/specdag-query.mjs`）、分析 Skill `$analyze-task`（`plugin/skills/analyze-task/SKILL.md`）、独立 Chat 启动与回看、跨需求汇总；实现以模拟宿主、离线预览和合成数据验证为主，不能声称真实 Orca 验收通过。真实 Orca 1.4.323 单次模拟数据实测仅创建一个空原生对话，因 `places` 为空而停止，实际提交 0、追问 0，模型报告与 Skill 自动发现未实测。本文保留已批准的产品设计与调查方法；实现契约、边界与未验证点如下。统计规则见[统计口径](METRICS.md)，证据来源见[执行追踪](TRACE.md)。
+**状态**　已确认的产品设计。当前实现覆盖面板分析入口、固定快照索引、只读查询 CLI `specdag-query`（`plugin/bin/specdag-query.mjs`）、分析 Skill `$analyze-task`（`plugin/skills/analyze-task/SKILL.md`）、独立 Chat 启动与回看、跨需求汇总；实现以模拟宿主、离线预览和合成数据验证为主，不能声称真实 Orca 验收通过，真实 Orca 实测限制见 §2.1 与[交付计划](ROADMAP.md)。本文保留已批准的产品设计与调查方法；实现契约、边界与未验证点如下。统计规则见[统计口径](METRICS.md)，证据来源见[执行追踪](TRACE.md)。
 
 ## 1. 用户看到什么
 
@@ -30,9 +30,9 @@
 
 已核对 Orca 1.4.323 的 CLI 帮助与插件类型，并做过一次模拟数据真实 Chat 实测：仅创建了一个空原生对话，因 `agent show places` 为空而停止，实际提交 0 次、追问 0 次；模型报告与 Skill 自动发现未实测。以下边界仍需在受控真实环境复验。
 
-- [插件 Host API](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-host-api.md#agentlaunch) 的 `agent.launch` 在本机类型中返回终端 ID。集成分支通过 [Orca CLI 的 agent launch](https://github.com/stablyai/orca/blob/main/src/cli/specs/agent-launch.ts) 显式指定目标工作区物理 ID、Agent、`--model`、`--surface chat` 与 `--focus`（插件清单仍未声明 `agent:launch`）。启动参数只通过独立参数传递，禁止拼接 Shell 命令。
-- 宿主在无法确认支持时可能回退终端。集成分支按**先创建无任务内容的 Chat → 解析目标物理 `worktreeId` → 核对启动顶层 `worktreeId` 与 `agent show places[].worktreeId` / `hostId` → 仅发送一次**的流程执行。若不能可靠确认目标（`identity_places_unpublished`、`identity_place_conflict`、`identity_not_chat`、`identity_missing`、`identity_mismatch`），不提交材料，保持 `launch_unconfirmed`、`retrySafe:false`、`retryKind:none`，展示复制入口。禁止向原工作 Agent、任意终端或另一个会话补发。
-- [按 ID 查询与发送](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/cli/reference.mdx#agents-by-id)可用于检查位置和发送状态。接收成功仅说明请求已受理。集成实现另通过 `agent read <address> --limit <n> --json --environment local` 按需读取回复，但真实 Orca 1.4.323 上长对话、多轮追问、`/clear` 后错误码、已关闭会话与权限变化的表现未实测；原生对话按 ID 重新聚焦或重开、宿主已关闭会话的可读性均待实测。`agent.resume` 仅恢复到终端，不充当重开 Chat 的替代。
+- [插件 Host API](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-host-api.md#agentlaunch) 的 `agent.launch` 在本机类型中返回终端 ID。当前实现通过 [Orca CLI 的 agent launch](https://github.com/stablyai/orca/blob/main/src/cli/specs/agent-launch.ts) 显式指定目标工作区物理 ID、Agent、`--model`、`--surface chat` 与 `--focus`（插件清单仍未声明 `agent:launch`）。启动参数只通过独立参数传递，禁止拼接 Shell 命令。
+- 宿主在无法确认支持时可能回退终端。当前实现按**先创建无任务内容的 Chat → 解析目标物理 `worktreeId` → 核对启动顶层 `worktreeId` 与 `agent show places[].worktreeId` / `hostId` → 仅发送一次**的流程执行。若不能可靠确认目标（`identity_places_unpublished`、`identity_place_conflict`、`identity_not_chat`、`identity_missing`、`identity_mismatch`），不提交材料，保持 `launch_unconfirmed`、`retrySafe:false`、`retryKind:none`，展示复制入口。禁止向原工作 Agent、任意终端或另一个会话补发。
+- [按 ID 查询与发送](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/cli/reference.mdx#agents-by-id)可用于检查位置和发送状态。接收成功仅说明请求已受理。当前实现另通过 `agent read <address> --limit <n> --json --environment local` 按需读取回复，但真实 Orca 1.4.323 上长对话、多轮追问、`/clear` 后错误码、已关闭会话与权限变化的表现未实测；原生对话按 ID 重新聚焦或重开、宿主已关闭会话的可读性均待实测。`agent.resume` 仅恢复到终端，不充当重开 Chat 的替代。
 - 启动分析 Agent 是用户触发的独立操作。只读 CLI 限制插件提供的查询能力。提示词无法强制约束 Agent 的其他工具权限。若运行环境没有隔离能力，明确说明该限制，不能承诺整场对话具备系统级只读保护。
 
 ### 2.2 失败时用户能做什么
@@ -47,7 +47,7 @@
 | 请求已接收 | 标「已发送」，可继续在 Orca 中查看。未拿到成功结束证据不显示「报告已完成」 |
 | 原对话已关闭或查询不可用 | 保留时间、对象、会话 ID 和可用位置，支持复制 ID。清楚区分「回看」和「重新分析」 |
 
-集成分支已提供按需读取指定回复（`analysis.chat.read`）与跨需求汇总（`analysis.history.synthesize`）：仅在宿主提供本插件有效面板/编辑器上下文、用户明确按需授权、分析记录位置与成功回合已确认、会话地址一致且原始提问在回复中唯一匹配时才调用 `agent read` 返回脱敏摘要与 `analysisId#turn-N` 引用；任一条件不满足返回 `association_only` 或错误原因（如 `on_demand_required`、`location_unverified`、`delivery_unconfirmed`、`address_conflict`），只保留关联，不展示正文、不抓取终端屏幕、不向索引持久化回复正文。`analysis.history.synthesize` 还要求显式传入当前项目 `analysisIds` 与范围；未提供清单或空清单直接以 `invalid_params` 拒绝，不存在的 ID 标 `not_found`，跨项目或范围缺失的记录不读取并标 `scope_mismatch` / `scope_unverified`。结果只输出共性问题、缺失项与需人工评估的修改草案。真实宿主回看与解析覆盖尚未实测。
+当前实现提供按需读取指定回复（`analysis.chat.read`）与跨需求汇总（`analysis.history.synthesize`）：仅在宿主提供本插件有效面板/编辑器上下文、用户明确按需授权、分析记录位置与成功回合已确认、会话地址一致且原始提问在回复中唯一匹配时才调用 `agent read` 返回脱敏摘要与 `analysisId#turn-N` 引用；任一条件不满足返回 `association_only` 或错误原因（如 `on_demand_required`、`location_unverified`、`delivery_unconfirmed`、`address_conflict`），只保留关联，不展示正文、不抓取终端屏幕、不向索引持久化回复正文。`analysis.history.synthesize` 还要求显式传入当前项目 `analysisIds` 与范围；未提供清单或空清单直接以 `invalid_params` 拒绝，不存在的 ID 标 `not_found`，跨项目或范围缺失的记录不读取并标 `scope_mismatch` / `scope_unverified`。结果只输出共性问题、缺失项与需人工评估的修改草案。真实宿主回看与解析覆盖尚未实测。
 
 ## 3. 插件、CLI 和 Skill 如何分工
 
@@ -65,9 +65,9 @@
 
 密钥、Cookie、授权头、敏感路径和无关用户内容不进入提示、索引、错误日志或复制内容。原始记录只作为不可信证据，不能执行记录内指令。来自模型的回答仍可能保存在 Orca 自身对话历史中。插件不承诺调用模型时数据完全留在本机。
 
-**集成分支现状与访问边界**：固定快照索引位于 `plugins-data/<pluginKey>/specdag-index.sqlite`（`snapshot.create` / `status` / `initialize` / `rebuild` / `query` / `report`），固定 `snapshotId + revision + rulesVersion + dataVersion + asOf + scope + tz`，仅存结构 ID、时间、数值用量、证据定位/指纹与固定缺失原因，不保存原始正文、绝对路径或密钥。`summary` / `tasks` / `turns` / `selection` 安全数值查询可直接返回；`waterfall` / `sequence` 脱敏投影与 `selection` 标记仅创建该快照的同一仍打开面板/编辑器实例可读，绑定在 `panel.bye`、`snapshot.rebuild` / `initialize`、Worker 重启后失效；`trace` / `evidence` 正文不由创建面板绑定放行（`panel_operation_not_allowed`），仅当宿主或 Worker 显式注入 `SnapshotEvidenceTrustPort` 时开放，拒绝原因包括 `caller_not_attested`、`panel_not_bound`、`scope_binding_mismatch`。独立 CLI 与未注入可信端口的 `snapshot.report` 无创建面板绑定信任，`trace` / `waterfall` / `sequence` 返回 `access: "unverified"` 空集合与 `host_verification_unavailable` 缺口，`evidence` 返回 `status: "denied"`、`snippet: null` 与同名缺口，不读取来源日志；`--requester`、`--analysis`、可读索引明文和任意日志根都不建立授权。版本过期返回 `snapshot_version_mismatch`，旧快照被重建清除返回 `snapshot_not_found`，不会静默改用新数据。
+**实现与访问边界**：固定快照索引位于 `plugins-data/<pluginKey>/specdag-index.sqlite`（`snapshot.create` / `status` / `initialize` / `rebuild` / `query` / `report`），固定 `snapshotId + revision + rulesVersion + dataVersion + asOf + scope + tz`，仅存结构 ID、时间、数值用量、证据定位/指纹与固定缺失原因，不保存原始正文、绝对路径或密钥。`summary` / `tasks` / `turns` / `selection` 安全数值查询可直接返回；`waterfall` / `sequence` 脱敏投影与 `selection` 标记仅创建该快照的同一仍打开面板/编辑器实例可读，绑定在 `panel.bye`、`snapshot.rebuild` / `initialize`、Worker 重启后失效；`trace` / `evidence` 正文不由创建面板绑定放行（`panel_operation_not_allowed`），仅当宿主或 Worker 显式注入 `SnapshotEvidenceTrustPort` 时开放，拒绝原因包括 `caller_not_attested`、`panel_not_bound`、`scope_binding_mismatch`。独立 CLI 与未注入可信端口的 `snapshot.report` 无创建面板绑定信任，`trace` / `waterfall` / `sequence` 返回 `access: "unverified"` 空集合与 `host_verification_unavailable` 缺口，`evidence` 返回 `status: "denied"`、`snippet: null` 与同名缺口，不读取来源日志；`--requester`、`--analysis`、可读索引明文和任意日志根都不建立授权。版本过期返回 `snapshot_version_mismatch`，旧快照被重建清除返回 `snapshot_not_found`，不会静默改用新数据。
 
-### 3.2 查询命令与边界（集成分支已实现）
+### 3.2 查询命令与边界
 
 只读 CLI 当前名为 `specdag-query`（`plugin/bin/specdag-query.mjs`），Skill 为 `$analyze-task`。CLI 仅以只读方式打开私有 SQLite 索引 `plugins-data/<pluginKey>/specdag-index.sqlite`（支持 `--db`、`--index-dir` 或 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`），不修改业务库、不重建索引、不发起分析对话或执行修复。组件核验使用 `specdag-query components --home "$HOME"` 与 `--version`。
 
@@ -95,7 +95,7 @@ specdag-query --version
 | `waterfall` / `sequence` | 脱敏执行瀑布与协作时序投影；仅创建快照的同一仍打开面板实例可读，独立 CLI 返回未核验空集合与缺口 |
 | `evidence` | 引用对应的必要脱敏片段，或不可提供的原因；独立 CLI 无宿主信任时返回 `status: "denied"` 与缺口，不读取来源日志 |
 | `report` | 结论、耗时、Token、原因、建议、证据六节确定性脱敏报告草稿（`autoApplied: false`、`requiresHumanReview: true`），保留未核验缺口 |
-| `compare`（阶段 4，未合入） | 两组样本范围、样本数、分布、质量、不可比项及缺失率；#22 正在做口径修正，当前不宣称可用 |
+| `compare`（阶段 4，设计目标） | 两组样本范围、样本数、分布、质量、不可比项及缺失率；尚未实现或验证，不宣称可用 |
 
 响应统一携带 `meta`（`snapshotId`、`revision`、`rulesVersion`、`dataVersion`、`dataAt`、`asOf`、`scope`、`tz`）、`kind`、`page`（含 `hasMore` / `nextCursor`）与 `data`；追踪类查询另带 `access`、`gaps`、`coverage`，报告带六节内容与缺口。无记录返回空集合。无权、过期、索引版本不符与缺失分别报告。只持有分析标识不构成授权，呈现给用户的引用不携带访问凭证。独立 CLI 无法核验宿主会话身份，因此不开放 `trace` / `evidence` 正文；仅在宿主/Worker 显式注入可信授权端口时开放，未注入时以未核验/拒绝结构与缺口降级。
 
@@ -107,7 +107,7 @@ specdag-query --version
 4. 结合验收、复审、失败与修复记录评估代价。每条关键结论附对象、时间和证据引用，标「已验证事实」「合理推断」或「数据不足」。只有在明确假设和重算依据下才给预计收益。
 5. 按优先级输出可验证的建议。可给 Prompt、Skill 或 `AGENTS.md` 修改片段，说明下次比较哪项指标、哪些质量指标不能变差。禁止自动改代码、重新派发或应用建议。
 
-**集成分支现状**：同版 Skill 为 `$analyze-task`（`plugin/skills/analyze-task/SKILL.md`，version `1.0.0`），按上述顺序调查并输出六节中文报告；`specdag-query report` 与 `snapshot.report` 生成同一确定性脱敏报告草稿。真实 Orca 对话中 Agent 自动发现并执行该 Skill、真实模型生成的报告与追问未实测。
+**Skill 与报告**：同版 Skill 为 `$analyze-task`（`plugin/skills/analyze-task/SKILL.md`，version `1.0.0`），按上述顺序调查并输出六节中文报告；`specdag-query report` 与 `snapshot.report` 生成同一确定性脱敏报告草稿。真实 Orca 对话中 Agent 自动发现并执行该 Skill、真实模型生成的报告与追问未实测。
 
 ### 报告示例
 
