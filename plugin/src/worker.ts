@@ -60,6 +60,8 @@ import {
   type IssueResolver
 } from './sessions.ts'
 import { createAnalysisChatService, type AnalysisCliRunner } from './analysisChat.ts'
+import { analyzeComponents } from './analysisComponents.mjs'
+import { buildSnapshotReport } from './analysisReportService.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { buildOverview } from './overview.ts'
@@ -129,6 +131,7 @@ export type WorkerRuntimeDeps = {
   analysisIndexDir?: string
   queryIndexDir?: string
   analysisSkillPaths?: string[]
+  analysisPluginRoot?: string
   analysisShowAttempts?: number
   analysisSleep?: (ms: number) => Promise<void>
   analysisNow?: () => number
@@ -280,6 +283,7 @@ export function createWorkerRuntime(
     homeDir: deps?.analysisHomeDir,
     indexDir: deps?.analysisIndexDir,
     skillPaths: deps?.analysisSkillPaths,
+    pluginRoot: deps?.analysisPluginRoot,
     showAttempts: deps?.analysisShowAttempts,
     sleep: deps?.analysisSleep,
     now: deps?.analysisNow
@@ -1501,12 +1505,36 @@ export function createWorkerRuntime(
       })
     })
   )
+  disposables.push(
+    orca.panels.handle('snapshot.report', async (input, context) => {
+      const caller: SnapshotAccessCaller = {
+        panelId: context?.panel?.id ?? null,
+        surface: context?.panel?.surface ?? null,
+        contributionId: context?.panel?.contributionId ?? null
+      }
+      return buildSnapshotReport(snapshotIndexDir, input, {
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds),
+        caller,
+        ...(evidenceTrust ? { verifyEvidenceAccess: (request) => evidenceTrust.verify(request) } : {})
+      })
+    })
+  )
   disposables.push(orca.panels.handle('snapshot.status', async () => snapshotIndexStatus(snapshotIndexDir)))
   disposables.push(orca.panels.handle('snapshot.initialize', async () => initializeSnapshotIndex(snapshotIndexDir)))
   disposables.push(orca.panels.handle('snapshot.rebuild', async () => rebuildSnapshotIndex(snapshotIndexDir)))
 
   disposables.push(
     orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
+  )
+  disposables.push(
+    orca.panels.handle('analysis.components', async () => {
+      const opts: { pluginRoot?: string; homeDir?: string; skillPaths?: string[] } = {
+        homeDir: deps?.analysisHomeDir,
+        skillPaths: deps?.analysisSkillPaths
+      }
+      if (deps?.analysisPluginRoot) opts.pluginRoot = deps.analysisPluginRoot
+      return analyzeComponents(opts)
+    })
   )
   disposables.push(orca.panels.handle('analysis.chat.start', async (input) => analysisChat.start(input)))
   disposables.push(orca.panels.handle('analysis.chat.wait', async (input) => analysisChat.wait(input)))
