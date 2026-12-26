@@ -66,6 +66,7 @@ import { buildSnapshotReport } from './analysisReportService.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { buildOverview } from './overview.ts'
+import { buildRequirementDetail } from './requirementDetail.ts'
 import { projectTimeline } from './timeline.ts'
 import { buildSnapshotData } from './snapshotCore.ts'
 import {
@@ -98,6 +99,7 @@ import {
   type PluginSettings,
   type ProjectEntry,
   type ProjectsListResponse,
+  type RequirementDetailPayload,
   type RunOption,
   type SnapshotAccessCaller,
   type SnapshotCreateInput,
@@ -152,6 +154,14 @@ function validPluginPanel(panel: unknown): ValidPluginPanel | null {
   if (typeof candidate.contributionId !== 'string' || !candidate.contributionId.trim()) return null
   if (PANEL_CONTRIBUTION_BY_SURFACE[candidate.surface] !== candidate.contributionId) return null
   return { id: candidate.id, surface: candidate.surface, contributionId: candidate.contributionId }
+}
+
+function staleSnapshotCreateError(): Error & { code: string } {
+  const err = new Error('面板已关闭或重开、快照索引已重建或 Worker 已释放，过期的创建快照请求已失效；未写入索引或面板绑定。') as Error & {
+    code: string
+  }
+  err.code = 'snapshot_create_stale'
+  return err
 }
 
 export type WorkerRuntimeDeps = {
@@ -380,6 +390,40 @@ export function createWorkerRuntime(
   const disposables: Disposable[] = []
   const activePanels = new Map<string, { surface: 'panel' | 'editor'; lastSeenAt: number }>()
   const panelBindings = new Map<string, CreatorPanelBinding>()
+  const panelEpochs = new Map<string, number>()
+  let allPanelsEpoch = 0
+  let snapshotEpoch = 0
+
+  type SnapshotCreateGuard = {
+    snapshotEpoch: number
+    allPanelsEpoch: number
+    panel: ValidPluginPanel | null
+    panelEpoch: number | null
+  }
+
+  function captureSnapshotCreateGuard(context: { panel?: unknown } | undefined): SnapshotCreateGuard {
+    const panel = validPluginPanel(context?.panel)
+    return {
+      snapshotEpoch,
+      allPanelsEpoch,
+      panel,
+      panelEpoch: panel ? (panelEpochs.get(panel.id) ?? 0) : null
+    }
+  }
+
+  function ensureSnapshotCreateFresh(guard: SnapshotCreateGuard): void {
+    const panelFresh =
+      guard.panel === null || guard.panelEpoch === (panelEpochs.get(guard.panel.id) ?? 0)
+    if (
+      !disposed &&
+      guard.snapshotEpoch === snapshotEpoch &&
+      guard.allPanelsEpoch === allPanelsEpoch &&
+      panelFresh
+    ) {
+      return
+    }
+    throw staleSnapshotCreateError()
+  }
 
   function rememberPanelBinding(
     snapshotId: string,
@@ -1153,6 +1197,9 @@ export function createWorkerRuntime(
     orca.panels.handle('panel.hello', (input, ctx) => {
       const surface = input?.surface === 'editor' ? 'editor' : ctx?.panel?.surface === 'editor' ? 'editor' : 'panel'
       const panelId = ctx?.panel?.id ?? `panel-${activePanels.size + 1}`
+      if (!activePanels.has(panelId)) {
+        panelEpochs.set(panelId, (panelEpochs.get(panelId) ?? 0) + 1)
+      }
       activePanels.set(panelId, { surface, lastSeenAt: Date.now() })
       ensureWatching()
       const pendingFocus = surface === 'editor' ? navigator.consumePendingFocus() : null
@@ -1163,8 +1210,14 @@ export function createWorkerRuntime(
   disposables.push(
     orca.panels.handle('panel.bye', (_input, ctx) => {
       const panelId = ctx?.panel?.id
-      if (panelId) activePanels.delete(panelId)
-      else activePanels.clear()
+      if (panelId) {
+        activePanels.delete(panelId)
+        panelEpochs.set(panelId, (panelEpochs.get(panelId) ?? 0) + 1)
+      } else {
+        activePanels.clear()
+        panelEpochs.clear()
+        allPanelsEpoch += 1
+      }
       forgetPanelBindings(panelId)
       if (activePanels.size === 0) scheduleIdleTeardown()
       return { ok: true as const }
@@ -1318,6 +1371,51 @@ export function createWorkerRuntime(
         timezone: input?.timezone ?? null,
         entityKind,
         nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      })
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('requirement.detail', async (input): Promise<RequirementDetailPayload> => {
+      const specKey = typeof input?.specKey === 'string' ? input.specKey.trim() : ''
+      if (!specKey) {
+        const err = new Error('缺少需求标识 specKey') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const settings = await readPluginSettings(orca)
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
+      const botName = input?.botName
+      const ctx =
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !botName || lastContext.botName === botName)
+          ? lastContext
+          : await buildSpecContext({
+              entityKind,
+              botName,
+              projectKey: projectKey ?? undefined,
+              allowBackgroundGh: false
+            })
+      const analyses = await analysisChat.list()
+      return buildRequirementDetail({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        specKey,
+        entityKind,
+        botName: input?.botName ?? ctx.botName,
+        projectKey: input?.projectKey ?? ctx.projectKey,
+        timezone: input?.timezone ?? null,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+        analyses: analyses.records
       })
     })
   )
@@ -1596,7 +1694,7 @@ export function createWorkerRuntime(
 
   async function resolveSnapshotContext(input: SnapshotCreateInput) {
     const timezone = input.timezone ?? null
-    if (input.kind === 'requirement') {
+    if (input.kind === 'requirement' || input.kind === 'project') {
       const entityKind: EntityKind =
         input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
           ? 'project'
@@ -1673,11 +1771,15 @@ export function createWorkerRuntime(
 
   disposables.push(
     orca.panels.handle('snapshot.create', async (input, context) => {
+      if (disposed) throw staleSnapshotCreateError()
+      const guard = captureSnapshotCreateGuard(context)
       const built = await resolveSnapshotContext(input)
+      // Closing/reopening the panel, rebuilding the index or disposing the Worker while this
+      // request was awaiting context invalidates it before it can write data or a binding.
+      ensureSnapshotCreateFresh(guard)
       // Authorization is never accepted from panel input or stored in the readable index.
       const created = persistSnapshot(snapshotIndexDir, built)
-      const panel = validPluginPanel(context?.panel)
-      if (panel) rememberPanelBinding(created.meta.snapshotId, panel, created.meta)
+      if (guard.panel) rememberPanelBinding(created.meta.snapshotId, guard.panel, created.meta)
       return created
     })
   )
@@ -1716,12 +1818,14 @@ export function createWorkerRuntime(
   disposables.push(orca.panels.handle('snapshot.status', async () => snapshotIndexStatus(snapshotIndexDir)))
   disposables.push(
     orca.panels.handle('snapshot.initialize', async () => {
+      snapshotEpoch += 1
       forgetPanelBindings()
       return initializeSnapshotIndex(snapshotIndexDir)
     })
   )
   disposables.push(
     orca.panels.handle('snapshot.rebuild', async () => {
+      snapshotEpoch += 1
       forgetPanelBindings()
       return rebuildSnapshotIndex(snapshotIndexDir)
     })
@@ -1731,14 +1835,17 @@ export function createWorkerRuntime(
     orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
   )
   disposables.push(
-    orca.panels.handle('analysis.prepare', async (input): Promise<AnalysisPrepareResult> => {
+    orca.panels.handle('analysis.prepare', async (input, context): Promise<AnalysisPrepareResult> => {
       const scopeInput = input?.scope
       if (!scopeInput || typeof scopeInput !== 'object') {
         const err = new Error('缺少分析范围 scope') as Error & { code: string }
         err.code = 'invalid_params'
         throw err
       }
+      if (disposed) throw staleSnapshotCreateError()
+      const guard = captureSnapshotCreateGuard(context)
       const built = await resolveSnapshotContext(scopeInput)
+      ensureSnapshotCreateFresh(guard)
       const created = persistSnapshot(snapshotIndexDir, built)
       const snapshotId = created.meta.snapshotId
       const revision = created.meta.versions.revision
@@ -1831,9 +1938,12 @@ export function createWorkerRuntime(
     activePanelCount: () => activePanels.size,
     dispose() {
       disposed = true
+      snapshotEpoch += 1
+      allPanelsEpoch += 1
       clearIdleTimer()
       watcher.stop()
       activePanels.clear()
+      panelEpochs.clear()
       forgetPanelBindings()
       for (const d of disposables) {
         try {

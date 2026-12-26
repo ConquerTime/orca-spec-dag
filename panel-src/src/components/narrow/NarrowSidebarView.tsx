@@ -164,7 +164,7 @@ export default function NarrowSidebarView() {
           onClick={() =>
             void dashboardActions.openFullTab({
               mode: getDashboardMode(state),
-              appMode: state.mode,
+              appMode: state.mode === 'detail' ? 'overview' : state.mode,
               ...getEntityParams(state),
               runId: getActiveRunId(state) || undefined,
               specKey: state.selectedSpecKey || undefined,

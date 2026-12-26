@@ -285,6 +285,11 @@ test('worker overview.load exposes project facts for bot and local-only project 
       assert.ok(botOverview.hints.some((h) => h.kind === 'rework'))
       assert.ok(botOverview.hints.some((h) => h.kind === 'token_top' && h.specKey === 'acme/alpha#100'))
       assert.ok(botOverview.trend.some((p) => p.key === '2026-12-25' && p.tokens === 170000))
+      assert.equal(botOverview.rankings.tokens.items[0].specKey, 'acme/alpha#100')
+      assert.equal(botOverview.rankings.tokens.items[0].value, 170000)
+      assert.equal(botOverview.rankings.repeated.items[0].specKey, 'acme/alpha#100')
+      assert.ok(botOverview.rankings.repeated.note.includes('不直接判为浪费'))
+      assert.ok(botOverview.rankings.duration.scopeLabel.includes('1 个需求'))
       assert.ok(Buffer.byteLength(JSON.stringify(botOverview), 'utf8') < 500 * 1024)
 
       const projectOverview = await worker.request('overview.load', {
