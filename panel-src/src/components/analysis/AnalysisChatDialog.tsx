@@ -334,6 +334,7 @@ export default function AnalysisChatDialog() {
       record!.status === 'send_unconfirmed' ||
       record!.status === 'unconfirmed')
   const canReplay = Boolean(record && record.retryKind !== 'none')
+  const blankUnpublished = record?.error?.code === 'identity_places_unpublished'
   const checkedLabel = caps ? `${caps.skill.checked.join(' / ')}` : ''
   const workspaces = caps?.workspaces || []
 
@@ -669,7 +670,18 @@ export default function AnalysisChatDialog() {
             >
               取消
             </button>
-            <button id="analysis-new" className="analysis-secondary-btn" type="button" onClick={startNewAnalysis}>
+            <button
+              id="analysis-new"
+              className="analysis-secondary-btn"
+              type="button"
+              disabled={blankUnpublished}
+              title={
+                blankUnpublished
+                  ? '对话已创建，避免重复创建；请复制脱敏摘要与提示词到人工核对后的新对话'
+                  : undefined
+              }
+              onClick={startNewAnalysis}
+            >
               新建分析
             </button>
             {record && record.analysisId === analysisId ? (
@@ -755,7 +767,7 @@ export default function AnalysisChatDialog() {
                 <span className="analysis-meta-key">身份核对</span>
                 <span className="analysis-meta-val">
                   {record.identity
-                    ? `${record.identity.verified ? '已验证' : '未验证'} · ${record.identity.detail}`
+                    ? `${record.identity.verified ? '已验证' : '未验证'}${record.identity.code ? ` · ${record.identity.code}` : ''} · ${record.identity.detail}`
                     : '尚未执行或未确认目标'}
                 </span>
               </div>
@@ -788,8 +800,14 @@ export default function AnalysisChatDialog() {
               </div>
             </div>
             {record.error ? (
-              <div className="analysis-alert bad">
+              <div className="analysis-alert bad" data-error-code={record.error.code}>
                 {record.error.code}：{record.error.message}
+              </div>
+            ) : null}
+            {blankUnpublished ? (
+              <div className="analysis-alert warn" id="analysis-blank-chat-note" data-blank-chat="1">
+                对话已创建（{record.sessionAddress || record.sessionId || '会话 ID 未记录'}），但 Orca 1.4.323
+                在首条消息前不发布位置；消息未发送，重试或等待不会解决，已禁止按原 ID 恢复与重复新建，避免重复创建对话。请复制下方脱敏摘要与提示词到人工核对后的新对话。
               </div>
             ) : null}
             <div className="analysis-actions">
@@ -807,6 +825,11 @@ export default function AnalysisChatDialog() {
                 className="analysis-secondary-btn"
                 type="button"
                 disabled={busy || !canReplay}
+                title={
+                  blankUnpublished
+                    ? '空白 Chat 平台限制，重试或等待不会解决；禁止自动重放，避免重复创建对话'
+                    : undefined
+                }
                 onClick={() => void replayOriginal()}
               >
                 按原 ID 恢复

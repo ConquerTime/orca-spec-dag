@@ -305,7 +305,7 @@ test('analysis chat blocks on host refusal, unexpected terminal, empty session I
       name: 'show says terminal',
       overrides: { show: () => jsonResult({ orcaSessionId: 'orca_session_id:chat-session-1', kind: 'terminal', places: [] }) },
       expectedStatus: 'launch_unconfirmed',
-      expectedCode: 'identity_unverified'
+      expectedCode: 'identity_not_chat'
     },
     {
       name: 'show points to another workspace',
@@ -318,7 +318,7 @@ test('analysis chat blocks on host refusal, unexpected terminal, empty session I
           })
       },
       expectedStatus: 'launch_unconfirmed',
-      expectedCode: 'identity_unverified'
+      expectedCode: 'identity_place_conflict'
     }
   ]
 
