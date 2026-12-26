@@ -67,6 +67,7 @@ export type TimelineFocus = {
   runIds: string[]
   nonce: number
 }
+export type OverviewSection = 'requirements' | 'ranking' | 'peers' | 'comparison' | 'runs'
 export type OverviewFilter = 'all' | 'attention' | 'active' | 'completed'
 export type SelectedKind = 'spec' | 'node' | 'step' | null
 export type PreviewTab = 'spec' | 'result'
@@ -172,6 +173,7 @@ export type DashboardState = {
   overviewLoading: boolean
   overviewError: string | null
   overviewRange: TimelineRange
+  overviewSection: OverviewSection
   overviewFilter: OverviewFilter
   overviewSearch: string
   overviewRankMetric: OverviewRankMetric
@@ -265,6 +267,7 @@ const initialState: DashboardState = {
   overviewLoading: false,
   overviewError: null,
   overviewRange: '7d',
+  overviewSection: 'requirements',
   overviewFilter: 'all',
   overviewSearch: '',
   overviewRankMetric: 'duration',
@@ -644,7 +647,8 @@ async function loadDashboard(forceRefresh?: boolean, options?: { skipDefaultSele
       runId: reqRunId || undefined,
       forceRefresh: Boolean(forceRefresh)
     })
-    setState({ dashboard: dash })
+    // 导航和项目选择已有数据，总览统计可以在页面内继续加载。
+    setState({ dashboard: dash, ...(state.mode === 'overview' ? { booted: true, overviewLoading: true } : {}) })
     reconcileSelection(false)
     // Only pick a default when there is no requested target at all. An invalid
     // explicit target keeps its own key + notice instead of swapping to another spec.
@@ -1936,6 +1940,7 @@ export const dashboardActions = {
       timelineScrollLeft: 0,
       timelineScrollTop: 0,
       flowViewport: null,
+      overviewSection: 'requirements',
       overview: null,
       overviewError: null,
       detailSpecKey: null,
@@ -2223,6 +2228,10 @@ export const dashboardActions = {
     if (state.overviewRange === range) return
     setState({ overviewRange: range, overview: null, overviewError: null })
     await loadOverview(false)
+  },
+
+  setOverviewSection(overviewSection: OverviewSection) {
+    setState({ overviewSection })
   },
 
   setOverviewFilter(filter: OverviewFilter) {

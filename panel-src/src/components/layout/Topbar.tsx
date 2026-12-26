@@ -60,7 +60,7 @@ export default function Topbar() {
   const overviewLike = state.mode === 'overview' || state.mode === 'detail' || state.mode === 'sequence'
 
   return (
-    <header className="topbar" role="banner">
+    <header className={state.mode === 'overview' ? 'topbar ov-topbar' : 'topbar'} role="banner">
       <div className="tb-group tb-left">
         <span id="brand-mark" className="brand-mark" title="需求交付图">
           <Icon name="layers" size={14} />
@@ -252,11 +252,11 @@ export default function Topbar() {
           className="icon-btn analysis-entry-btn"
           type="button"
           title="AI 分析：检测能力并安全发起独立原生对话"
-          aria-label="AI 分析"
+          aria-label={state.mode === 'overview' ? '分析选中项' : 'AI 分析'}
           onClick={() => dashboardActions.openSelectedAnalysis()}
         >
           <Icon name="bot" size={13} />
-          <span>AI 分析</span>
+          <span>{state.mode === 'overview' ? '分析选中项' : 'AI 分析'}</span>
         </button>
         <button
           id="btn-refresh"

@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import type {
   OverviewAttention,
   OverviewHint,
@@ -11,10 +11,11 @@ import type {
   OverviewState,
   TimelineRange
 } from '../../../../plugin/src/protocol'
-import { dashboardActions, useDashboardStore, type OverviewFilter } from '../../store/useDashboardStore'
-import { fmtDurLong, fmtTok, timelineRangeLabel } from '../../lib/format'
+import { dashboardActions, useDashboardStore, type OverviewFilter, type OverviewSection } from '../../store/useDashboardStore'
+import { fmtDurLong, fmtTok } from '../../lib/format'
 import { Icon, alertIcon } from '../icons/Icon'
 import AnalysisEntryButtons from '../analysis/AnalysisEntryButtons'
+import { OverviewSummary, OverviewTrend } from './OverviewSummary'
 import OverviewComparisonSection from './OverviewComparisonSection'
 
 const RANGES: Array<[TimelineRange, string]> = [
@@ -131,7 +132,7 @@ function requirementMatchesFilter(req: OverviewRequirement, filter: OverviewFilt
 
 function requirementMatchesSearch(req: OverviewRequirement, search: string): boolean {
   if (!search) return true
-  const q = search.toLowerCase()
+  const q = search.trim().toLowerCase()
   const hay = [
     req.specKey,
     req.title,
@@ -156,15 +157,9 @@ function severityClass(severity: number | string): string {
 function OverviewAttentionList({ items }: { items: OverviewAttention[] }) {
   return (
     <section id="ov-attention" className="ov-section" aria-label="待人工与可查证异常">
-      <div className="ov-section-head">
-        <h2 className="ov-section-title">
-          <Icon name="alert-triangle" size={13} /> 待人工与可查证异常
-        </h2>
-        <span className={`tag ${items.length ? 'tag-failed' : 'tag-completed'}`}>{items.length}</span>
-      </div>
       {items.length === 0 ? (
         <div className="ov-empty-inline">
-          <Icon name="check-circle" size={12} /> 暂无待人工事项或可查证异常
+          <Icon name="check-circle" size={12} /> 暂无需要处理的事项
         </div>
       ) : (
         <div className="ov-attention-list">
@@ -181,7 +176,7 @@ function OverviewAttentionList({ items }: { items: OverviewAttention[] }) {
                   className="ov-attention-main"
                   data-ov-attention={a.id}
                   type="button"
-                  title={`${a.tooltip} · 点击直达证据`}
+                  title={`${a.tooltip} · 点击查看证据`}
                   onClick={() => void dashboardActions.handleOverviewAttention(a)}
                 >
                   <span className="ov-attn-sev">{a.severity}</span>
@@ -195,9 +190,6 @@ function OverviewAttentionList({ items }: { items: OverviewAttention[] }) {
                       <Icon name="hand" size={10} /> 待人工
                     </span>
                   ) : null}
-                  <span className="ov-attn-go">
-                    <Icon name={a.specKey || a.runId ? 'chevron-right' : a.url ? 'external-link' : 'arrow-up-right'} size={11} />
-                  </span>
                 </button>
                 <span className="ov-attention-actions">
                   <button
@@ -207,7 +199,7 @@ function OverviewAttentionList({ items }: { items: OverviewAttention[] }) {
                     title="直达对应任务或 Run 证据"
                     onClick={() => void dashboardActions.handleOverviewAttention(a)}
                   >
-                    直达证据
+                    查看证据
                   </button>
                   {canAnalyze ? (
                     <button
@@ -217,7 +209,7 @@ function OverviewAttentionList({ items }: { items: OverviewAttention[] }) {
                       title="把该异常固定为专项问题并发起独立 AI 分析"
                       onClick={() => dashboardActions.openOverviewAnomalyAnalysis(a)}
                     >
-                      <Icon name="bot" size={10} /> 专项分析
+                      <Icon name="bot" size={10} /> 分析原因
                     </button>
                   ) : null}
                 </span>
@@ -302,6 +294,7 @@ function OverviewRankingSection({ ov }: { ov: OverviewPayload }) {
 
 function OverviewPeerBenchmarkSection({ ov }: { ov: OverviewPayload }) {
   const state = useDashboardStore()
+  const [visibleCount, setVisibleCount] = useState(30)
   const pb = ov.peerBenchmarks
   if (!pb) return null
   const mode = state.overviewPeerMetric
@@ -371,7 +364,7 @@ function OverviewPeerBenchmarkSection({ ov }: { ov: OverviewPayload }) {
         <div className="ov-empty-inline">当前窗口暂无任务可对照同类基准</div>
       ) : (
         <div className="ov-rank-list" role="list" aria-label={`${ranking.label}排行`}>
-          {ranking.items.map((item) => {
+          {ranking.items.slice(0, visibleCount).map((item) => {
             const key = `${item.runId}::${item.taskId}`
             const group = groupByKey.get(item.groupKey) ?? null
             const expanded = state.overviewPeerSampleKey === key && Boolean(group)
@@ -467,6 +460,11 @@ function OverviewPeerBenchmarkSection({ ov }: { ov: OverviewPayload }) {
               </div>
             )
           })}
+          {visibleCount < ranking.items.length && (
+            <button type="button" className="ov-btn subtle" onClick={() => setVisibleCount(visibleCount + 30)}>
+              加载更多（已显示 {visibleCount} / {ranking.items.length}）
+            </button>
+          )}
         </div>
       )}
     </section>
@@ -477,12 +475,6 @@ function OverviewHints({ hints }: { hints: OverviewHint[] }) {
   if (hints.length === 0) return null
   return (
     <section id="ov-hints" className="ov-section" aria-label="本地事实提示">
-      <div className="ov-section-head">
-        <h2 className="ov-section-title">
-          <Icon name="zap" size={13} /> 本地事实提示
-        </h2>
-        <span className="tag tag-neutral">仅本地事实 · 不调用模型</span>
-      </div>
       <div className="ov-hints-grid">
         {hints.map((h) => {
           const clickable = Boolean(h.specKey)
@@ -527,19 +519,19 @@ function ProgressBar({ req }: { req: OverviewRequirement }) {
 }
 
 function RequirementRow({ req }: { req: OverviewRequirement }) {
+  const [expanded, setExpanded] = useState(false)
+  const missing = req.coverageState === 'no_logs'
   const hasCoverageGap = req.coverageState === 'partial' || req.coverageState === 'no_logs'
   return (
     <div className="ov-req-row" data-ov-req={req.specKey}>
       <div className="ov-req-main">
         <div className="ov-req-top">
           <span className="dot-sm" style={{ background: req.color }} />
-          <span className="ov-req-title" title={req.title}>
+          <button type="button" className="ov-req-title" title={req.title} onClick={() => void dashboardActions.openRequirementDetail(req.specKey)}>
             {req.shortLabel}
-            {req.title !== req.shortLabel ? <span className="ov-req-subtitle">{req.title}</span> : null}
-          </span>
-          <span className="ov-req-pct">{req.progressPct}%</span>
+            {!req.shortLabel.includes(req.title) ? <span className="ov-req-subtitle">{req.title}</span> : null}
+          </button>
         </div>
-        <ProgressBar req={req} />
         <div className="ov-req-tags">
           {req.pendingHuman ? (
             <span className="tag tag-ready" title={req.pendingHumanReasons.join('\n')}>
@@ -571,63 +563,14 @@ function RequirementRow({ req }: { req: OverviewRequirement }) {
           </div>
         ) : null}
       </div>
-      <div className="ov-req-metrics">
-        <div className="ov-metric">
-          <span className="ov-metric-k">交付历时</span>
-          <span className="ov-metric-v">
-            {req.deliveryState === 'missing' ? '未知' : fmtDurLong(req.deliverySec)}
-          </span>
-        </div>
-        <div className="ov-metric">
-          <span className="ov-metric-k">活跃执行</span>
-          <span className="ov-metric-v">{fmtDurLong(req.activeSec)}</span>
-        </div>
-        <div className="ov-metric">
-          <span className="ov-metric-k">确认返工</span>
-          <span className="ov-metric-v orange">
-            {fmtDurLong(req.reworkSec)}
-            {req.reworkPct !== null ? ` · ${req.reworkPct}%` : ''}
-          </span>
-        </div>
-        <div className="ov-metric">
-          <span className="ov-metric-k">Worker Token</span>
-          <span className="ov-metric-v cyan">
-            {fmtTok(req.workerTokens)}
-            {req.turns > 0 ? ` · ${req.turns}轮` : ''}
-          </span>
-        </div>
-        <div className="ov-metric">
-          <span className="ov-metric-k">协调者估算</span>
-          <span className="ov-metric-v">{fmtTok(req.coordinatorTokens)}</span>
-        </div>
-        <div className="ov-metric">
-          <span className="ov-metric-k">返工 Token</span>
-          <span className="ov-metric-v orange">
-            {fmtTok(req.reworkTokens)}
-            {req.reworkTokensPct !== null ? ` · ${req.reworkTokensPct}%` : ''}
-          </span>
-        </div>
-        <div className="ov-metric">
-          <span className="ov-metric-k">窗口派发</span>
-          <span className="ov-metric-v">
-            {req.windowDispatchCount}/{req.dispatchCount}
-          </span>
-        </div>
-        <div className="ov-metric">
-          <span className="ov-metric-k">子任务进度</span>
-          <span className="ov-metric-v">
-            {req.counts.completed}/{req.counts.total}
-          </span>
-        </div>
-        <div className="ov-metric" title={req.quality.note}>
-          <span className="ov-metric-k">一次通过（同口径）</span>
-          <span className="ov-metric-v emerald">
-            {req.quality.firstPassPct !== null
-              ? `${req.quality.firstPassPct}% · ${req.quality.numerator}/${req.quality.denominator}`
-              : `— · ${req.quality.numerator}/${req.quality.denominator}`}
-          </span>
-        </div>
+      <div className="ov-progress">
+        <span>{req.counts.completed}/{req.counts.total}</span>
+        <span className="ov-req-pct">{req.progressPct}%</span>
+        <ProgressBar req={req} />
       </div>
+      <span className="ov-cell" aria-label={'活跃执行 ' + fmtDurLong(req.activeSec)} data-label="活跃执行">{fmtDurLong(req.activeSec)}</span>
+      <span className="ov-cell ov-token-value" aria-label={'Worker Token ' + (missing ? '未知' : fmtTok(req.workerTokens))} data-label="Worker Token">{missing ? '未知' : fmtTok(req.workerTokens)}</span>
+      <span className="ov-cell" aria-label={'返工时长 ' + fmtDurLong(req.reworkSec)} data-label="返工时长">{fmtDurLong(req.reworkSec)}</span>
       <div className="ov-req-actions">
         <button
           className="ov-btn"
@@ -635,7 +578,7 @@ function RequirementRow({ req }: { req: OverviewRequirement }) {
           type="button"
           onClick={() => void dashboardActions.openRequirementDetail(req.specKey)}
         >
-          <Icon name="eye" size={11} /> 查看详情
+          <Icon name="eye" size={11} /> 详情
         </button>
         <button
           className="ov-btn subtle"
@@ -643,7 +586,7 @@ function RequirementRow({ req }: { req: OverviewRequirement }) {
           type="button"
           onClick={() => void dashboardActions.openSpecGraph(req.specKey)}
         >
-          <Icon name="layers" size={11} /> 打开依赖图
+          <Icon name="layers" size={11} /> 依赖图
         </button>
         {req.currentRunId ? (
           <button
@@ -652,10 +595,23 @@ function RequirementRow({ req }: { req: OverviewRequirement }) {
             type="button"
             onClick={() => void dashboardActions.openRunFromOverview(req.currentRunId)}
           >
-            <Icon name="play" size={11} /> 打开 Run
+            <Icon name="play" size={11} /> Run
           </button>
         ) : null}
+        <button className="ov-expand" type="button" title="更多指标" aria-label={req.shortLabel + ' 更多指标'}
+          aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><Icon name="chevron-down" size={14} /></button>
       </div>
+      {expanded && (
+        <div className="ov-req-metrics">
+          <span>交付历时 <b>{req.deliveryState === 'missing' ? '未知' : fmtDurLong(req.deliverySec)}</b></span>
+          <span>派发次数 <b>{req.windowDispatchCount} / {req.dispatchCount}</b></span>
+          <span>协调者估算 <b>{fmtTok(req.coordinatorTokens)}</b></span>
+          <span>Worker 轮次 <b>{missing ? '未知' : req.turns}</b></span>
+          <span>返工占比 <b>{req.reworkPct === null ? '—' : req.reworkPct + '%'}</b></span>
+          <span>返工 Token <b>{missing ? '未知' : fmtTok(req.reworkTokens)}{!missing && req.reworkTokensPct !== null && ' · ' + req.reworkTokensPct + '%'}</b></span>
+          <span title={req.quality.note}>一次通过率 <b>{req.quality.firstPassPct === null ? '—' : req.quality.firstPassPct + '%'}</b>（{req.quality.numerator}/{req.quality.denominator}）</span>
+        </div>
+      )}
     </div>
   )
 }
@@ -699,18 +655,15 @@ export default function OverviewView() {
     )
   }, [ov, state.overviewFilter, state.overviewSearch])
 
-  const trendMax = useMemo(() => {
-    const trend = ov?.trend ?? []
-    let tokens = 1
-    let completed = 1
-    let rework = 1
-    for (const p of trend) {
-      if (p.tokens > tokens) tokens = p.tokens
-      if (p.completed > completed) completed = p.completed
-      if (p.reworkSec > rework) rework = p.reworkSec
-    }
-    return { tokens, completed, rework }
-  }, [ov])
+  const section = state.overviewSection
+  const [insights, setInsights] = useState(false)
+  const sections: Array<[OverviewSection, string, number?]> = [
+    ['requirements', '需求列表', ov?.requirements.length],
+    ['ranking', '项目排行'],
+    ['peers', '同类基准'],
+    ['comparison', '优化对比'],
+    ['runs', '独立 Run', ov?.runs.length]
+  ]
 
   const isEmpty = Boolean(ov && ov.states.includes('empty'))
 
@@ -720,26 +673,21 @@ export default function OverviewView() {
         <div className="ov-head-title">
           <h1>项目总览</h1>
           <div className="ov-head-sub">
-            <span className="entity-kind-tag">{ov?.entityKind === 'project' || state.entityKind === 'project' ? '项目' : 'Bot'}</span>
-            <span className="ov-entity-name">{entityName}</span>
-            {ov ? (
-              <span className={`tag ${ov.githubMode === 'repo' ? 'tag-neutral' : 'tag-orange'}`}>
-                {ov.githubMode === 'repo' ? ov.repo || 'GitHub' : '无 GitHub · 纯本地'}
-              </span>
-            ) : null}
-            {ov ? <span className="ov-window-label">窗口：{timelineRangeLabel(ov.range)}</span> : null}
+            <span className="ov-entity-name">{ov?.repo || entityName}</span>
+            {ov?.githubMode !== 'repo' && ov && <span>仅本地</span>}
+            {ov && <span>数据截至 {new Date(ov.asOf * 1000).toLocaleString('zh-CN', {
+              timeZone: ov.timezone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false
+            })}</span>}
           </div>
         </div>
         <div className="ov-head-actions">
-          {projectScope && ov && ov.requirements.length > 0 ? (
-            <AnalysisEntryButtons scope={projectScope} label={projectAnalysisLabel} />
-          ) : null}
           <div className="seg-switch" role="group" aria-label="总览时间窗口">
             {RANGES.map(([v, label]) => (
               <button
                 key={v}
                 className={`seg-btn${state.overviewRange === v ? ' active' : ''}`}
                 data-ov-range={v}
+                aria-pressed={state.overviewRange === v}
                 type="button"
                 onClick={() => void dashboardActions.setOverviewRange(v)}
               >
@@ -757,6 +705,9 @@ export default function OverviewView() {
             <Icon name="refresh" size={12} />
             <span>刷新</span>
           </button>
+          {projectScope && ov && ov.requirements.length > 0 ? (
+            <AnalysisEntryButtons scope={projectScope} label={projectAnalysisLabel} />
+          ) : null}
         </div>
       </div>
 
@@ -770,14 +721,14 @@ export default function OverviewView() {
         </div>
       ) : null}
 
-      {state.overviewLoading ? (
+      {state.overviewLoading && ov ? (
         <div className="ov-banner ov-banner-loading" data-ov-state="loading" role="status" aria-live="polite">
           <span className="spinner small" aria-hidden="true" />
           <span>正在核对本地执行、Token 与返工事实…</span>
         </div>
       ) : null}
 
-      {!ov ? (
+      {!ov ? state.overviewError ? null : (
         <div className="ov-loading-card" data-ov-state="loading">
           {!state.overviewLoading ? (
             <>
@@ -788,7 +739,10 @@ export default function OverviewView() {
               </button>
             </>
           ) : (
-            <div>正在加载项目总览…</div>
+            <>
+              <span className="spinner small" aria-hidden="true" />
+              <div role="status">正在汇总执行记录和 Token 用量…</div>
+            </>
           )}
         </div>
       ) : (
@@ -806,7 +760,7 @@ export default function OverviewView() {
                 <div className="ov-banner ov-banner-warning" data-ov-state="no_logs">
                   <Icon name="help" size={13} />
                   <span>
-                    无日志：{ov.summary.coverage.dispatchTotal} 个派发未找到本地 Token 日志，Token 显示未知而非 0。
+                    {ov.summary.coverage.dispatchTotal} 次派发缺少本地日志，Token 用量未知。
                   </span>
                 </div>
               ) : null}
@@ -814,15 +768,10 @@ export default function OverviewView() {
                 <div className="ov-banner ov-banner-warning" data-ov-state="partial_coverage">
                   <Icon name="help" size={13} />
                   <span>
-                    部分覆盖：Token 覆盖率 {ov.summary.coverage.tokenCoveragePct}%，已知小计 {fmtTok(ov.summary.coverage.knownTokens)}
+                    Token 覆盖率 {ov.summary.coverage.tokenCoveragePct}%，已知小计 {fmtTok(ov.summary.coverage.knownTokens)}
                     {ov.summary.coverage.dispatchMissing > 0 ? `，缺失 ${ov.summary.coverage.dispatchMissing} 个派发` : ''}
                     {ov.summary.coverage.dispatchSummaryOnly > 0 ? `，仅摘要 ${ov.summary.coverage.dispatchSummaryOnly} 个派发` : ''}。
                   </span>
-                  {ov.summary.coverage.missingReasons.length > 0 ? (
-                    <span className="ov-banner-note" title={ov.summary.coverage.missingReasons.join('\n')}>
-                      {ov.summary.coverage.missingReasons[0]}
-                    </span>
-                  ) : null}
                 </div>
               ) : null}
               {ov.states.includes('offline_cache') ? (
@@ -835,182 +784,88 @@ export default function OverviewView() {
                 </div>
               ) : null}
 
-              <OverviewAttentionList items={ov.attention} />
-              <OverviewHints hints={ov.hints} />
+              <OverviewSummary ov={ov} />
+              <div className="ov-focus">
+                <OverviewTrend ov={ov} />
+                <section className="ov-section ov-inbox" aria-label="需要关注">
+                  <div className="ov-switch" role="group" aria-label="关注内容">
+                    <button type="button" aria-pressed={!insights} onClick={() => setInsights(false)}>
+                      待处理与异常 <span>{ov.attention.length}</span>
+                    </button>
+                    <button type="button" aria-pressed={insights} onClick={() => setInsights(true)}>
+                      数据提示 <span>{ov.hints.length}</span>
+                    </button>
+                  </div>
+                  {insights ? (
+                    ov.hints.length ? <OverviewHints hints={ov.hints} /> : <div className="ov-quiet">暂无数据提示</div>
+                  ) : <OverviewAttentionList items={ov.attention} />}
+                </section>
+              </div>
+              <div className="ov-switch ov-sections" role="group" aria-label="项目数据">
+                {sections.map(([key, title, count]) => (
+                  <button key={key} type="button" data-ov-section={key} aria-pressed={section === key}
+                    onClick={() => dashboardActions.setOverviewSection(key)}>
+                    {title}{count !== undefined && <span>{count}</span>}
+                  </button>
+                ))}
+              </div>
+              {section === 'ranking' && ov.rankings && <OverviewRankingSection ov={ov} />}
+              {section === 'peers' && ov.peerBenchmarks && <OverviewPeerBenchmarkSection ov={ov} />}
+              <OverviewComparisonSection ov={ov} active={section === 'comparison'} />
 
-              <section id="ov-summary" className="ov-summary-grid" aria-label="项目汇总">
-                <div className="ov-card">
-                  <div className="ov-card-title">进度与交付</div>
-                  <div className="ov-card-main emerald">
-                    {ov.summary.subtasksCompleted}/{ov.summary.subtasksTotal} · {ov.summary.progressPct}%
+              {section === 'requirements' && (
+                <section id="ov-requirements" className="ov-section" aria-label="需求列表">
+                  <div className="ov-req-toolbar">
+                    <div className="seg-switch" role="group" aria-label="需求筛选">
+                      {FILTERS.map(([v, label]) => (
+                        <button
+                          key={v}
+                          className={`seg-btn${state.overviewFilter === v ? ' active' : ''}`}
+                          data-ov-filter={v}
+                          aria-pressed={state.overviewFilter === v}
+                          type="button"
+                          onClick={() => dashboardActions.setOverviewFilter(v)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="ov-result-count">{requirements.length} 个需求</span>
+                    <div className="search-wrap ov-search">
+                      <span className="search-ico">
+                        <Icon name="search" size={12} />
+                      </span>
+                      <input
+                        id="ov-search-input"
+                        className="search-input"
+                        type="search"
+                        placeholder="搜索需求 / Run / 异常…"
+                        aria-label="搜索需求"
+                        value={state.overviewSearch}
+                        onChange={(e) => dashboardActions.setOverviewSearch(e.target.value)}
+                      />
+                    </div>
                   </div>
-                  <div className="ov-card-rows">
-                    <span>需求完成 {ov.summary.requirementsCompleted}/{ov.summary.specCount}</span>
-                    <span>窗口内交付 {ov.summary.deliveredInWindow}</span>
-                    <span>窗口内完成子任务 {ov.summary.completedSubtasksInWindow}</span>
-                    <span>窗口派发 {ov.summary.windowDispatchCount} / 累计 {ov.summary.dispatchCount}</span>
-                  </div>
-                </div>
-                <div className="ov-card">
-                  <div className="ov-card-title">历时</div>
-                  <div className="ov-card-main blue">{fmtDurLong(ov.summary.activeSec)}</div>
-                  <div className="ov-card-rows">
-                    <span>活跃执行</span>
-                    <span>平均交付 {ov.summary.avgDeliverySec !== null ? fmtDurLong(ov.summary.avgDeliverySec) : '未知'}</span>
-                    <span>累计派发 {fmtDurLong(ov.summary.dispatchSumSec)}</span>
-                    <span>进行中派发 {ov.summary.ongoingCount}</span>
-                  </div>
-                </div>
-                <div className="ov-card">
-                  <div className="ov-card-title">Token（窗口内）</div>
-                  <div className="ov-card-main cyan">{fmtTok(ov.summary.workerTokens)}</div>
-                  <div className="ov-card-rows">
-                    <span>Worker · 非缓存 {fmtTok(ov.summary.workerNonCacheTokens)}</span>
-                    <span>缓存读 {fmtTok(ov.summary.cacheReadTokens)} · 输出 {fmtTok(ov.summary.outputTokens)}</span>
-                    <span>协调者估算 {fmtTok(ov.summary.coordinatorTokens)}（单列）</span>
-                    <span>
-                      覆盖率 {ov.summary.coverage.tokenCoveragePct}% · {ov.summary.turns} 轮
-                    </span>
-                  </div>
-                </div>
-                <div className="ov-card" data-ov-summary-quality="1">
-                  <div className="ov-card-title">一次通过（同口径）</div>
-                  <div className="ov-card-main emerald">
-                    {ov.summary.quality.firstPassPct !== null ? `${ov.summary.quality.firstPassPct}%` : '—'}
-                  </div>
-                  <div className="ov-card-rows">
-                    <span title={ov.summary.quality.note}>
-                      首轮验收可通过 {ov.summary.quality.numerator}/{ov.summary.quality.denominator}
-                    </span>
-                    <span>
-                      未验收 {ov.summary.quality.unacceptedCount} · 历史缺失 {ov.summary.quality.missingAcceptanceCount}（不计入分母）
-                    </span>
-                    <span>
-                      确认修复 {ov.summary.quality.fixes} 次 · 审查 {ov.summary.quality.reviewRounds} 轮
-                    </span>
-                  </div>
-                </div>
-                <div className="ov-card">
-                  <div className="ov-card-title">返工</div>
-                  <div className="ov-card-main orange">
-                    {fmtDurLong(ov.summary.reworkSec)}
-                    {ov.summary.reworkPct !== null ? ` · ${ov.summary.reworkPct}%` : ''}
-                  </div>
-                  <div className="ov-card-rows">
-                    <span>确认返工 Token {fmtTok(ov.summary.reworkTokens)} · {ov.summary.reworkTokensPct ?? '—'}%</span>
-                    <span>仅计明确失败重试与可核实修复目标</span>
-                    <span>不含首次开发、复审与主干同步</span>
-                  </div>
-                </div>
-              </section>
-
-              <section id="ov-trend" className="ov-section" aria-label="趋势">
-                <div className="ov-section-head">
-                  <h2 className="ov-section-title">
-                    <Icon name="history" size={13} /> 趋势 · {timelineRangeLabel(ov.range)}
-                  </h2>
-                  <div className="ov-legend">
-                    <span><i className="ov-swatch cyan" /> Worker Token</span>
-                    <span><i className="ov-swatch emerald" /> 完成子任务</span>
-                    <span><i className="ov-swatch orange" /> 确认返工</span>
-                  </div>
-                </div>
-                {ov.trend.length === 0 ? (
-                  <div className="ov-empty-inline">所选窗口内暂无趋势数据</div>
-                ) : (
-                  <div className="ov-trend-chart" role="list">
-                    {ov.trend.map((p) => (
-                      <div
-                        key={p.key}
-                        className="ov-trend-col"
-                        role="listitem"
-                        data-ov-trend={p.key}
-                        title={`${p.label}：完成 ${p.completed} · Worker Token ${p.tokens} · 返工 ${fmtDurLong(p.reworkSec)}`}
-                      >
-                        <div className="ov-trend-bars">
-                          <span
-                            className="ov-bar cyan"
-                            style={{ height: `${p.tokens > 0 ? Math.max(3, (p.tokens / trendMax.tokens) * 64) : 0}px` }}
-                          />
-                          <span
-                            className="ov-bar emerald"
-                            style={{
-                              height: `${p.completed > 0 ? Math.max(3, (p.completed / trendMax.completed) * 64) : 0}px`
-                            }}
-                          />
-                          <span
-                            className="ov-bar orange"
-                            style={{
-                              height: `${p.reworkSec > 0 ? Math.max(3, (p.reworkSec / trendMax.rework) * 64) : 0}px`
-                            }}
-                          />
-                        </div>
-                        <span className="ov-trend-label">{p.label}</span>
-                        <span className="ov-trend-meta">
-                          {p.completed} · {fmtTok(p.tokens)}
-                        </span>
+                  {ov.requirements.length === 0 ? (
+                    <div className="ov-empty-inline">当前项目暂无交付需求，可切换到独立 Run。</div>
+                  ) : requirements.length === 0 ? (
+                    <div className="ov-empty-inline">没有符合当前筛选的需求</div>
+                  ) : (
+                    <div className="ov-req-list">
+                      <div className="ov-columns" aria-hidden="true">
+                        <span>需求</span><span>子任务进度</span><span>活跃执行</span><span>Worker Token</span><span>返工时长</span><span>操作</span>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              {ov.rankings ? <OverviewRankingSection ov={ov} /> : null}
-              {ov.peerBenchmarks ? <OverviewPeerBenchmarkSection ov={ov} /> : null}
-              <OverviewComparisonSection ov={ov} />
-
-              <section id="ov-requirements" className="ov-section" aria-label="需求列表">
-                <div className="ov-section-head">
-                  <h2 className="ov-section-title">
-                    <Icon name="list" size={13} /> 需求列表
-                  </h2>
-                  <span className="tag tag-neutral">{requirements.length}/{ov.requirements.length}</span>
-                </div>
-                <div className="ov-req-toolbar">
-                  <div className="seg-switch" role="group" aria-label="需求筛选">
-                    {FILTERS.map(([v, label]) => (
-                      <button
-                        key={v}
-                        className={`seg-btn${state.overviewFilter === v ? ' active' : ''}`}
-                        data-ov-filter={v}
-                        type="button"
-                        onClick={() => dashboardActions.setOverviewFilter(v)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="search-wrap ov-search">
-                    <span className="search-ico">
-                      <Icon name="search" size={12} />
-                    </span>
-                    <input
-                      id="ov-search-input"
-                      className="search-input"
-                      type="search"
-                      placeholder="搜索需求 / Run / 异常…"
-                      aria-label="搜索需求"
-                      value={state.overviewSearch}
-                      onChange={(e) => dashboardActions.setOverviewSearch(e.target.value.trim())}
-                    />
-                  </div>
-                </div>
-                {ov.requirements.length === 0 ? (
-                  <div className="ov-empty-inline">当前项目暂无交付需求，可查看下方独立 Run。</div>
-                ) : requirements.length === 0 ? (
-                  <div className="ov-empty-inline">没有符合当前筛选的需求</div>
-                ) : (
-                  <div className="ov-req-list">
-                    {requirements.map((req) => (
-                      <RequirementRow key={req.specKey} req={req} />
-                    ))}
-                  </div>
-                )}
-              </section>
+                      {requirements.map((req) => (
+                        <RequirementRow key={req.specKey} req={req} />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
             </>
           )}
 
-          <section id="ov-runs" className="ov-section" aria-label="独立 Run">
+          {section === 'runs' && !isEmpty && <section id="ov-runs" className="ov-section" aria-label="独立 Run">
             <div className="ov-section-head">
               <h2 className="ov-section-title">
                 <Icon name="play" size={13} /> 独立 Run
@@ -1021,7 +876,7 @@ export default function OverviewView() {
               <div className="ov-empty-inline">当前范围暂无底层 Run 记录</div>
             ) : (
               <div className="ov-run-list">
-                {ov.runs.slice(0, 24).map((r) => (
+                {ov.runs.map((r) => (
                   <div key={r.id} className="ov-run-row" data-ov-run={r.id}>
                     <div className="ov-run-main">
                       <span className="ov-run-id">{r.id.slice(0, 12)}</span>
@@ -1045,7 +900,7 @@ export default function OverviewView() {
                 ))}
               </div>
             )}
-          </section>
+          </section>}
 
           <div className="ov-footnote">
             <Icon name="target" size={11} /> 总览仅使用本地记录生成；浏览、筛选与刷新不会触发模型请求。

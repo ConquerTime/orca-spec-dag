@@ -458,13 +458,14 @@ function GroupResultCard({ group }: { group: ComparisonGroupResult }) {
   )
 }
 
-export default function OverviewComparisonSection({ ov }: { ov: OverviewPayload }) {
+export default function OverviewComparisonSection({ ov, active }: { ov: OverviewPayload; active: boolean }) {
   const [draftA, setDraftA] = useState<GroupDraft>(() => defaultDraft('优化前'))
   const [draftB, setDraftB] = useState<GroupDraft>(() => defaultDraft('优化后'))
   const [payload, setPayload] = useState<ComparisonPayload | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const hydratedRef = useRef(false)
+  const requested = useRef<OverviewPayload | null>(null)
 
   const entity = useMemo(
     () => ({
@@ -500,10 +501,14 @@ export default function OverviewComparisonSection({ ov }: { ov: OverviewPayload 
   }
 
   useEffect(() => {
+    // 切换页签保留草稿，同一份总览只在首次打开对比时自动查询。
+    if (!active || requested.current === ov) return
+    requested.current = ov
     void load(draftA, draftB)
-    // 首次打开时用当前实体与默认全量时段加载；后续由用户点击「应用对比」刷新。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ov.entityKind, ov.botName, ov.projectKey, ov.asOf])
+  }, [active, ov])
+
+  if (!active) return null
 
   function openAiAnalysis() {
     if (!payload) return
