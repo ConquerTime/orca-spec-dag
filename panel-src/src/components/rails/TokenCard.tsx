@@ -40,11 +40,29 @@ export default function TokenCard({
           <div className="v">{fmtTok(hist.output)}</div>
         </div>
         <div className="kv">
-          <div className="k">返工损耗</div>
+          <div className="k">确认返工</div>
           <div className="v" style={{ color: 'var(--orange)' }}>
             {fmtTok(ledger.reworkTokensTotal)} ({ledger.reworkStepsTotal})
           </div>
         </div>
+        {ledger.reviewTokensTotal !== undefined ? (
+          <div className="kv" title="质量保障 / 复审（单列）">
+            <div className="k">复审质量</div>
+            <div className="v">{fmtTok(ledger.reviewTokensTotal)}</div>
+          </div>
+        ) : null}
+        {ledger.syncTokensTotal !== undefined ? (
+          <div className="kv" title="主干同步 / 隔离补验（协作投入，单列）">
+            <div className="k">协作同步</div>
+            <div className="v">{fmtTok(ledger.syncTokensTotal)}</div>
+          </div>
+        ) : null}
+        {ledger.unknownTokensTotal !== undefined ? (
+          <div className="kv" title="无法确认分类，不计入正常投入">
+            <div className="k">待判定</div>
+            <div className="v">{fmtTok(ledger.unknownTokensTotal)}</div>
+          </div>
+        ) : null}
       </div>
       <div className={`prov-row${isExact ? '' : ' warn'}`}>
         <Icon name={provenanceIcon(ledger.provenance)} size={12} />

@@ -4,9 +4,11 @@
 
 import type { GhRepoGraph } from './githubSync.ts'
 import type { LocalDispatchRecord, LocalRunsBundle, LocalTaskRecord } from './localOrchestration.ts'
-import { classifyStep, compileReworkRegex, matchTaskToSubIssues } from './projection.ts'
+import { classifyStep, compileReworkRegex, matchTaskToSubIssues, type StepClassification } from './projection.ts'
 import type {
   DashboardPayload,
+  DispatchClassification,
+  DispatchWorkload,
   NodeStatus,
   PluginSettings,
   StepCategory,
@@ -64,31 +66,40 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
   const windowEnd = range === '7d' || range === '30d' ? nowSec : null
   const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
 
-  const taskClassCache = new Map<string, { category: StepCategory; isRework: boolean; turns: number }>()
-  const classifyTask = (t: LocalTaskRecord, dispatches: LocalDispatchRecord[]) => {
+  const taskClassCache = new Map<string, StepClassification>()
+  const classByDispatch = new Map<string, DispatchClassification>()
+  const classifyTask = (t: LocalTaskRecord, dispatches: LocalDispatchRecord[]): StepClassification => {
     const key = `${t.runId}::${t.id}`
     const cached = taskClassCache.get(key)
     if (cached) return cached
+    const turnsByDispatch = new Map<string, number>()
     let turns = 0
     for (const d of dispatches) {
       const m = opts.tokenResult.byDispatch.get(d.dispatchId)
-      if (m) turns += m.usage.turns
+      if (m) {
+        turnsByDispatch.set(d.dispatchId, m.usage.turns)
+        turns += m.usage.turns
+      }
     }
     const cls = classifyStep({
       title: t.title,
       status: t.status,
       dispatches,
       turns,
+      turnsByDispatch,
       reworkRegex,
       highTurnsThreshold: opts.settings.highTurnsThreshold
     })
-    const out = { category: cls.category, isRework: cls.isRework, turns }
-    taskClassCache.set(key, out)
-    return out
+    taskClassCache.set(key, cls)
+    for (const c of cls.dispatchClasses) {
+      if (c.dispatchId) classByDispatch.set(c.dispatchId, c)
+    }
+    return cls
   }
 
   const allScopeDispatches = new Map<string, LocalDispatchRecord>()
-  const reworkDispatchIds = new Set<string>()
+  const dispatchWorkload = (dispatchId: string): DispatchWorkload =>
+    classByDispatch.get(dispatchId)?.workload ?? 'unknown'
   const tasksByKey: Record<string, TimelineTask> = {}
   const lanes: TimelineLane[] = []
   const completions: number[] = []
@@ -111,10 +122,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     // Classify every task in scope (including hidden historical tasks) so rework status is consistent.
     for (const t of laneTasks) {
       const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
-      const cls = classifyTask(t, ds)
-      if (cls.isRework) {
-        for (const d of ds) reworkDispatchIds.add(d.dispatchId)
-      }
+      classifyTask(t, ds)
     }
 
     for (const d of laneDispatches) {
@@ -123,7 +131,10 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     }
 
     const laneInputs: TimedDispatchInput[] = dedupeInputs(
-      laneDispatches.map((d) => toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId)))
+      laneDispatches.map((d) => {
+        const w = dispatchWorkload(d.dispatchId)
+        return toTimedDispatchInput(d, w === 'rework', w)
+      })
     )
     const laneMetrics = compactMetrics(computeTimeMetrics(laneInputs, { nowSec, windowStart, windowEnd }))
     const laneSegments = clippedActiveSegments(laneInputs, { nowSec, windowStart, windowEnd })
@@ -211,13 +222,18 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
           .slice()
           .sort((a, b) => dispatchStart(a) - dispatchStart(b) || a.dispatchId.localeCompare(b.dispatchId))
         const cls = classifyTask(t, ds)
-        const taskInputs = ds.map((d) => toTimedDispatchInput(d, cls.isRework))
+        const taskInputs = ds.map((d) => {
+          const w = dispatchWorkload(d.dispatchId)
+          return toTimedDispatchInput(d, w === 'rework', w)
+        })
         nodeInputs.push(...taskInputs)
         const taskKey = `${t.runId}::${t.id}`
         taskKeys.push(taskKey)
         if (!tasksByKey[taskKey]) {
           const dispatches: TimelineDispatch[] = ds.map((d) => {
-            const norm = normalizeDispatchTime(toTimedDispatchInput(d, cls.isRework), nowSec)
+            const dc = classByDispatch.get(d.dispatchId)
+            const w = dc?.workload ?? 'unknown'
+            const norm = normalizeDispatchTime(toTimedDispatchInput(d, w === 'rework', w), nowSec)
             const metric = opts.tokenResult.byDispatch.get(d.dispatchId)
             return {
               id: d.dispatchId,
@@ -227,6 +243,10 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
               anomalous: norm.anomalous,
               invalid: norm.invalid,
               status: d.status,
+              workload: w,
+              isRework: Boolean(dc?.isRework),
+              classificationReason: dc?.reason ?? '',
+              signals: dc?.signals ?? [],
               tokensTotal: metric?.usage.total ?? 0,
               turns: metric?.usage.turns ?? 0,
               model: metric?.model ?? d.dockModel ?? null
@@ -240,6 +260,8 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
             rawStatus: t.status,
             category: cls.category,
             isRework: cls.isRework,
+            workload: cls.workload,
+            classificationBasis: cls.basis,
             isCurrentRun: t.runId === lane.currentRunId,
             dispatches
           }
@@ -290,9 +312,10 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
   }
 
   // Project-level summary over all unique dispatches in the selected scope.
-  const summaryInputs = [...allScopeDispatches.values()].map((d) =>
-    toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId))
-  )
+  const summaryInputs = [...allScopeDispatches.values()].map((d) => {
+    const w = dispatchWorkload(d.dispatchId)
+    return toTimedDispatchInput(d, w === 'rework', w)
+  })
   const normalized = summaryInputs.map((r) => normalizeDispatchTime(r, nowSec))
   const summaryMetrics = computeTimeMetrics(summaryInputs, { nowSec, windowStart, windowEnd })
   const activeSec = summaryMetrics.activeSec ?? 0
@@ -312,6 +335,10 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     avgCycleSec,
     reworkSec,
     reworkPct,
+    normalSec: summaryMetrics.normalSec ?? 0,
+    reviewSec: summaryMetrics.reviewSec ?? 0,
+    syncSec: summaryMetrics.syncSec ?? 0,
+    unknownSec: summaryMetrics.unknownSec ?? 0,
     completedCount: cycles.length,
     dispatchCount: allScopeDispatches.size,
     nodeCount: totalNodeCount,

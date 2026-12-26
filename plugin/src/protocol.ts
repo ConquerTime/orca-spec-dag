@@ -18,8 +18,42 @@ export type StepCategory =
   | 'sync_wave'
   | 'isolated_wave'
   | 'cross_check'
+  | 'unclassified'
 
 export type ReworkReason = 'none' | 'structural' | 'rule' | 'both'
+
+/** Mutually exclusive main workload class for one dispatch. */
+export type DispatchWorkload = 'normal' | 'quality' | 'rework' | 'sync' | 'unknown'
+
+/** Overlay facts/rules shown in task detail; never rework on their own. */
+export type DispatchSignalCode =
+  | 'retry'
+  | 'follow_up'
+  | 'failed'
+  | 'cancelled'
+  | 'high_turns'
+  | 'wordlist'
+  | 'repeated_dispatch'
+
+export type DispatchReasonCode =
+  | 'retry_of'
+  | 'explicit_fix'
+  | 'quality_review'
+  | 'collaboration_sync'
+  | 'first_dev'
+  | 'follow_up'
+  | 'normal_repeat'
+  | 'unclassified'
+
+export type DispatchClassification = {
+  dispatchId: string | null
+  workload: DispatchWorkload
+  category: StepCategory
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  reason: string
+  signals: DispatchSignalCode[]
+}
 
 export type TokenProvenance =
   | 'exact_exclusive'
@@ -88,6 +122,11 @@ export type DualTokenLedger = {
   dispatchCountTotal: number
   reworkTokensTotal: number
   reworkStepsTotal: number
+  /** Separate confirmed classes; unknown is never folded into normal. */
+  normalTokensTotal?: number
+  reviewTokensTotal?: number
+  syncTokensTotal?: number
+  unknownTokensTotal?: number
 }
 
 export type PrSummary = {
@@ -130,6 +169,11 @@ export type TimeMetrics = {
   avgParallelism: number | null
   reworkSec: number | null
   reworkPct: number | null
+  /** Confirmed dispatch classes kept separate from rework; unknown is not normal. */
+  normalSec?: number | null
+  reviewSec?: number | null
+  syncSec?: number | null
+  unknownSec?: number | null
   dispatchCount: number
   firstStart: number | null
   lastEnd: number | null
@@ -229,6 +273,7 @@ export type SubTaskNode = {
   historyStepCount: number
   flags: SubTaskFlags
   reworkCount: number
+  pendingCount?: number
   maxTurns: number
   isSpecLevelSlot?: boolean
   time?: TimeMetrics
@@ -341,6 +386,8 @@ export type StepNode = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload?: DispatchWorkload
+  classificationBasis?: string
   role: string | null
   issueNumber: number | null
   deps: string[]
@@ -413,6 +460,11 @@ export type TaskDetailDispatch = {
   durationSec: number | null
   retryOf: string | null
   followUpOf: string | null
+  workload: DispatchWorkload
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokens: TokenBucket
   lastFailure: string
 }
@@ -427,6 +479,8 @@ export type TaskDetailPayload = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload: DispatchWorkload
+  classificationBasis: string
   specExcerpt: string
   resultSubject: string
   resultBody: string
@@ -469,6 +523,10 @@ export type DashboardSummary = {
   totalSteps: number
   reworkTokensPct: number
   reworkStepsPct: number
+  reviewTokens?: number
+  syncTokens?: number
+  unknownTokens?: number
+  normalTokens?: number
   coordinatorApproxTokens: number
   coordinatorApproxTurns: number
   conflictingPrs: number
@@ -660,6 +718,10 @@ export type TimelineDispatch = {
   anomalous: boolean
   invalid: boolean
   status: string
+  workload: DispatchWorkload
+  isRework: boolean
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokensTotal: number
   turns: number
   model: string | null
@@ -673,6 +735,8 @@ export type TimelineTask = {
   rawStatus: string
   category: StepCategory
   isRework: boolean
+  workload: DispatchWorkload
+  classificationBasis: string
   isCurrentRun: boolean
   dispatches: TimelineDispatch[]
 }
@@ -713,6 +777,10 @@ export type TimelineSummary = {
   avgCycleSec: number | null
   reworkSec: number
   reworkPct: number | null
+  normalSec?: number
+  reviewSec?: number
+  syncSec?: number
+  unknownSec?: number
   completedCount: number
   dispatchCount: number
   nodeCount: number

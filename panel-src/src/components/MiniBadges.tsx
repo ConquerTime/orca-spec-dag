@@ -18,7 +18,7 @@ export function MiniBadges({ node }: { node: SubTaskNode }) {
       {flags.highRework ? (
         <span
           className="micro-badge rework"
-          title={`返工 / 高轮次：返工 ${node.reworkCount} 步 · 最高 ${node.maxTurns} 轮`}
+          title={`确认返工 / 高轮次：确认返工 ${node.reworkCount} 次 · 最高 ${node.maxTurns} 轮${node.pendingCount ? ` · 待判定 ${node.pendingCount} 次` : ''}`}
         >
           <Icon name="flame" size={10} />
           {node.reworkCount || node.maxTurns}

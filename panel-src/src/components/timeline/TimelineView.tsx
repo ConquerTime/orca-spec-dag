@@ -19,7 +19,8 @@ import {
   primaryDurationShort,
   requirementTimeTip,
   timeMetricsTip,
-  timelineRangeLabel
+  timelineRangeLabel,
+  workloadTip
 } from '../../lib/format'
 import {
   TL_BASE_W,
@@ -55,14 +56,25 @@ function DispatchSegment({
 }) {
   const left = x(sp.s)
   const width = Math.max(2, x(sp.e) - left)
-  const dashed =
-    t.category === 'rework_fix' ||
-    t.category === 'rework_review' ||
-    t.category === 'sync_wave' ||
-    t.category === 'isolated_wave'
+  const workload = d.workload || (d.isRework || t.isRework ? 'rework' : 'normal')
+  const cat =
+    workload === 'rework'
+      ? 'rework_fix'
+      : workload === 'sync'
+        ? t.category === 'isolated_wave'
+          ? 'isolated_wave'
+          : 'sync_wave'
+        : workload === 'quality'
+          ? t.category === 'core_dev' || t.category === 'rework_fix' || t.category === 'unclassified'
+            ? 'core_review'
+            : t.category
+          : workload === 'unknown'
+            ? 'unclassified'
+            : 'core_dev'
+  const dashed = workload === 'rework' || workload === 'sync'
   const cls = [
     'tl-seg',
-    `cat-${t.category}`,
+    `cat-${cat}`,
     dashed ? 'tl-dash' : '',
     d.status === 'failed' ? 'failed' : '',
     d.ongoing ? 'ongoing' : ''
@@ -73,6 +85,7 @@ function DispatchSegment({
     <div
       className={cls}
       data-tl-seg="1"
+      data-tl-workload={workload}
       style={{ left: `${left.toFixed(1)}px`, width: `${width.toFixed(1)}px` }}
       title={dispatchTip(t, d)}
     />
@@ -128,6 +141,10 @@ function TimelineToolbar({
         <span className="tl-leg">
           <i className="tl-swatch cat-sync_wave tl-dash" />
           同步
+        </span>
+        <span className="tl-leg">
+          <i className="tl-swatch cat-unclassified" />
+          待判定
         </span>
         <span className="tl-leg">
           <i className="tl-swatch tl-wait-swatch" />
@@ -380,7 +397,7 @@ export default function TimelineView() {
       </div>
       <div
         className="tl-metric"
-        title={`返工/同步类别活跃时长 ${fmtDurLong(sm.reworkSec)} ÷ 总活跃时长`}
+        title={`确认返工派发区间并集 ${fmtDurLong(sm.reworkSec)} ÷ 总活跃时长（不含首次开发、复审与同步）`}
       >
         <Icon name="flame" size={13} />
         <div>
@@ -390,12 +407,13 @@ export default function TimelineView() {
           </div>
         </div>
       </div>
-      <div className="tl-metric tl-metric-meta" title="所选范围内 Dispatch / 子任务 / 进行中数量">
+      <div className="tl-metric tl-metric-meta" title="所选范围内 Dispatch / 子任务 / 进行中数量；复审与同步单列，待判定不计入正常投入">
         <div>
           <div className="k">范围口径 · {timelineRangeLabel(validPay.range)}</div>
           <div className="v">
             {sm.dispatchCount} 派发 · {sm.nodeCount} 子任务
             {sm.ongoingCount ? ` · ${sm.ongoingCount} 进行中` : ''}
+            {` · 复审 ${fmtDurLong(sm.reviewSec ?? 0)} · 同步 ${fmtDurLong(sm.syncSec ?? 0)} · 待判定 ${fmtDurLong(sm.unknownSec ?? 0)}`}
           </div>
         </div>
       </div>
@@ -705,6 +723,7 @@ export default function TimelineView() {
                                         <div className="tl-label tl-label-disp">
                                           <span className="tl-disp-model">{d.model || '—'}</span>
                                           <span className="tl-row-name">
+                                            {d.workload ? `${workloadTip(d.workload)} · ` : ''}
                                             {d.status}
                                             {d.ongoing ? ' · 进行中' : ''}
                                           </span>

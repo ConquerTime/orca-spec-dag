@@ -1134,10 +1134,31 @@ export function createWorkerRuntime(
       let aggTurns = 0
       const provSet = new Set<string>()
       const modelCounts = new Map<string, number>()
+      const turnsByDispatch = new Map<string, number>()
+      let classTurns = 0
+      for (const d of raw.dispatches) {
+        const m = tokenResult.byDispatch.get(d.dispatchId)
+        const t = m?.usage.turns ?? 0
+        turnsByDispatch.set(d.dispatchId, t)
+        classTurns += t
+      }
+      const cls = classifyStep({
+        title: raw.title,
+        status: raw.status,
+        dispatches: raw.dispatches,
+        turns: classTurns,
+        turnsByDispatch,
+        reworkRegex: compileReworkRegex(settings.reworkPattern),
+        highTurnsThreshold: settings.highTurnsThreshold
+      })
+      const classByDispatch = new Map(
+        cls.dispatchClasses.filter((c) => c.dispatchId).map((c) => [c.dispatchId as string, c])
+      )
 
       const dispatches: TaskDetailDispatch[] = raw.dispatches.map((d) => {
         const m = tokenResult.byDispatch.get(d.dispatchId)
         const u = m?.usage ?? emptyTokenBucket()
+        const dc = classByDispatch.get(d.dispatchId)
         aggIn += u.input
         aggOut += u.output
         aggCr += u.cacheRead
@@ -1158,6 +1179,11 @@ export function createWorkerRuntime(
           durationSec: m?.durationSec ?? null,
           retryOf: d.retryOfDispatchId,
           followUpOf: d.followUpOfDispatchId,
+          workload: dc?.workload ?? 'unknown',
+          isRework: Boolean(dc?.isRework),
+          reasonCode: dc?.reasonCode ?? 'unclassified',
+          classificationReason: dc?.reason ?? '无法分类',
+          signals: dc?.signals ?? [],
           tokens: u,
           lastFailure: d.lastFailure
         }
@@ -1181,15 +1207,6 @@ export function createWorkerRuntime(
               ? 'exact_exclusive'
               : 'unknown_missing'
 
-      const cls = classifyStep({
-        title: raw.title,
-        status: raw.status,
-        dispatches: raw.dispatches,
-        turns: aggTurns,
-        reworkRegex: compileReworkRegex(settings.reworkPattern),
-        highTurnsThreshold: settings.highTurnsThreshold
-      })
-
       return {
         asOf: Math.floor(Date.now() / 1000),
         runId: raw.runId,
@@ -1199,6 +1216,8 @@ export function createWorkerRuntime(
         category: cls.category,
         isRework: cls.isRework,
         reworkReason: cls.reworkReason,
+        workload: cls.workload,
+        classificationBasis: cls.basis,
         specExcerpt: raw.spec,
         resultSubject: raw.resultSubject,
         resultBody: raw.resultBody,

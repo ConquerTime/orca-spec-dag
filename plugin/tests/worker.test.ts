@@ -47,11 +47,22 @@ function seedFixtureEnv() {
       'Initial prototype', 'completed', '[]', 'completed',
       '2026-12-20 01:05:00', '2026-12-20 02:00:00'
     )
+    oconn.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'task_2', 'run_active', null, '#101@dev Finish API', null,
+      'Finish API', 'completed', '[]', 'completed',
+      '2026-12-25 01:20:00', '2026-12-25 01:30:00'
+    )
     oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
       'ctx_1', 'run_active', 'task_1', 'sid-1', null, 'dispatched', '2026-12-25 01:05:00', null, null, null, null
     )
     oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
       'ctx_h1', 'run_old', 'task_h1', 'sid-1', null, 'completed', '2026-12-20 01:05:00', '2026-12-20 01:55:00', null, null, null
+    )
+    oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'ctx_2a', 'run_active', 'task_2', 'sid-1', null, 'completed', '2026-12-25 01:20:00', '2026-12-25 01:25:00', null, null, null
+    )
+    oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'ctx_2b', 'run_active', 'task_2', 'sid-1', null, 'completed', '2026-12-25 01:25:00', '2026-12-25 01:27:00', 'ctx_2a', null, null
     )
     oconn.prepare('INSERT INTO worker_dispatches VALUES (?,?,?,?,?)').run('ctx_1', 'proj::/masked/wt-101', 'term-101', null, '2026-12-25 01:05:00')
     oconn.prepare('INSERT INTO worker_bound_terminals VALUES (?,?,?)').run('term-101', 'ctx_1', 'pane-1')
@@ -261,7 +272,13 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
 
     // Layer-2 steps (current & history)
     const curSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'current', issueNumber: 101, botName: 'alpha-bot' })
-    assert.equal(curSteps.nodes.length, 1)
+    assert.equal(curSteps.nodes.length, 2)
+    const retryStep = curSteps.nodes.find((n: { id: string }) => n.id === 'task_2')
+    assert.ok(retryStep)
+    assert.equal(retryStep.isRework, true)
+    assert.equal(retryStep.reworkReason, 'structural')
+    assert.equal(retryStep.workload, 'rework')
+    assert.ok(retryStep.classificationBasis?.includes('确认失败重试关系'))
     assert.ok(Buffer.byteLength(JSON.stringify(curSteps), 'utf8') < 150 * 1024)
 
     const histSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'history', issueNumber: 101, botName: 'alpha-bot' })
@@ -275,6 +292,28 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
     assert.ok(detail.specExcerpt.includes('[REDACTED]'))
     assert.ok(detail.specExcerpt.includes('[LOCAL_PATH]'))
     assert.ok(Buffer.byteLength(JSON.stringify(detail), 'utf8') < 30 * 1024)
+    assert.equal(detail.isRework, false)
+    assert.equal(detail.dispatches[0].workload, 'normal')
+    assert.equal(detail.dispatches[0].isRework, false)
+    assert.equal(detail.dispatches[0].reasonCode, 'first_dev')
+    assert.ok(detail.dispatches[0].classificationReason.includes('首次开发'))
+
+    // Task detail exposes why each dispatch was classified: first dev normal, confirmed retry rework.
+    const retryDetail = await worker.request('task.detail', { runId: 'run_active', taskId: 'task_2' })
+    assert.equal(retryDetail.isRework, true)
+    assert.equal(retryDetail.reworkReason, 'structural')
+    assert.equal(retryDetail.classificationBasis.includes('确认失败重试关系'), true)
+    assert.equal(retryDetail.dispatches.length, 2)
+    assert.equal(retryDetail.dispatches[0].dispatchId, 'ctx_2a')
+    assert.equal(retryDetail.dispatches[0].workload, 'normal')
+    assert.equal(retryDetail.dispatches[0].isRework, false)
+    assert.equal(retryDetail.dispatches[1].dispatchId, 'ctx_2b')
+    assert.equal(retryDetail.dispatches[1].workload, 'rework')
+    assert.equal(retryDetail.dispatches[1].isRework, true)
+    assert.equal(retryDetail.dispatches[1].reasonCode, 'retry_of')
+    assert.ok(retryDetail.dispatches[1].classificationReason.includes('retry_of=ctx_2a'))
+    assert.ok(retryDetail.dispatches[1].signals.includes('retry'))
+    assert.ok(retryDetail.dispatches[1].signals.includes('repeated_dispatch'))
 
     // Read-only navigation
     const tabRes = await worker.request('nav.openTab', { specKey: dash.specs[0].specKey, issueNumber: 101 })
