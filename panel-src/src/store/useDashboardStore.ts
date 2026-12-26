@@ -18,6 +18,9 @@ import type {
   DashboardPayload,
   EntityKind,
   NavTargetInput,
+  OverviewAttention,
+  OverviewHint,
+  OverviewPayload,
   PendingFocus,
   PluginSettings,
   ProjectsListResponse,
@@ -35,7 +38,8 @@ import type {
 } from '../../../plugin/src/protocol'
 
 export type FilterId = 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
-export type AppMode = 'spec' | 'run' | 'timeline'
+export type AppMode = 'overview' | 'spec' | 'run' | 'timeline'
+export type OverviewFilter = 'all' | 'attention' | 'active' | 'completed'
 export type SelectedKind = 'spec' | 'node' | 'step' | null
 export type PreviewTab = 'spec' | 'result'
 export type CenterView = 'swimlane' | 'flow'
@@ -91,6 +95,14 @@ export type DashboardState = {
   timelineExpandedTasks: Record<string, boolean>
   timelineCollapsedSpecs: Record<string, boolean>
 
+  // Project overview (first-open home)
+  overview: OverviewPayload | null
+  overviewLoading: boolean
+  overviewError: string | null
+  overviewRange: TimelineRange
+  overviewFilter: OverviewFilter
+  overviewSearch: string
+
   selectedKind: SelectedKind
   selectedSpecKey: string | null
   selectedNodeId: string | null
@@ -118,7 +130,7 @@ const initialState: DashboardState = {
   projects: null,
   dashboard: null,
   settings: null,
-  mode: 'spec',
+  mode: 'overview',
   entityKind: 'bot',
   botName: null,
   projectKey: null,
@@ -147,6 +159,13 @@ const initialState: DashboardState = {
   timelineExpandedNodes: {},
   timelineExpandedTasks: {},
   timelineCollapsedSpecs: {},
+
+  overview: null,
+  overviewLoading: false,
+  overviewError: null,
+  overviewRange: '7d',
+  overviewFilter: 'all',
+  overviewSearch: '',
 
   selectedKind: null,
   selectedSpecKey: null,
@@ -284,6 +303,7 @@ export function isCrossLinked(
 
 export function getDashboardMode(s: DashboardState = state): ViewMode {
   if (s.mode === 'timeline') return s.timelineRunId ? 'run' : 'spec'
+  if (s.mode === 'overview') return 'spec'
   return s.mode
 }
 
@@ -304,6 +324,7 @@ export function getEntityParams(
 
 let bootStarted = false
 let timelineReqSeq = 0
+let overviewReqSeq = 0
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let timelineRefreshTimer: ReturnType<typeof setInterval> | null = null
 let nonceCounter = 0
@@ -388,10 +409,40 @@ async function loadDashboard(forceRefresh?: boolean): Promise<void> {
     if (state.mode === 'timeline') {
       await loadTimeline()
     }
+    if (state.mode === 'overview') {
+      await loadOverview(Boolean(forceRefresh))
+    }
     setState({ booted: true })
   } catch (err) {
     const msg = `加载失败：${(err as Error)?.message || String(err)}`
     setState({ bootError: msg })
+  }
+}
+
+async function loadOverview(forceRefresh?: boolean): Promise<void> {
+  const seq = ++overviewReqSeq
+  setState({ overviewLoading: true, overviewError: null })
+  const timezone = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    } catch {
+      return 'UTC'
+    }
+  })()
+  try {
+    const payload = await rpc('overview.load', {
+      ...getEntityParams(),
+      range: state.overviewRange,
+      forceRefresh: Boolean(forceRefresh),
+      timezone
+    })
+    if (seq !== overviewReqSeq) return
+    setState({ overview: payload, overviewError: null })
+  } catch (err) {
+    if (seq !== overviewReqSeq) return
+    setState({ overviewError: `总览加载失败：${(err as Error)?.message || String(err)}` })
+  } finally {
+    if (seq === overviewReqSeq) setState({ overviewLoading: false })
   }
 }
 
@@ -453,6 +504,101 @@ async function loadSteps(): Promise<void> {
 }
 
 // ── Selection & navigation ────────────────────────────────────────────────
+
+async function openRunFromOverview(runId: string | null | undefined): Promise<void> {
+  if (!runId) return
+  setState({
+    mode: 'run',
+    runId,
+    timelineRunId: null,
+    timeline: null,
+    overview: null,
+    overviewError: null,
+    selectedKind: null,
+    selectedSpecKey: null,
+    selectedNodeId: null,
+    selectedStepId: null,
+    stepPaneOpen: false,
+    stepScope: 'current',
+    stepHistoryRunId: null,
+    stepsPayload: null
+  })
+  await loadDashboard(false)
+}
+
+async function openSpecGraph(specKey: string, nodeId?: string | null): Promise<void> {
+  if (!specKey) return
+  if (specKey.startsWith('run:')) {
+    await openRunFromOverview(specKey.slice(4))
+    return
+  }
+  setState({
+    mode: 'spec',
+    timelineRunId: null,
+    timeline: null,
+    overviewError: null,
+    filter: 'all',
+    onlyAnom: false,
+    search: '',
+    specFilter: 'all',
+    collapsedSpecs: {},
+    selectedKind: 'spec',
+    selectedSpecKey: specKey,
+    selectedNodeId: null,
+    selectedStepId: null,
+    stepPaneOpen: false
+  })
+  await loadDashboard(false)
+  if (!state.dashboard || !findSpec(state.dashboard, specKey)) return
+  if (nodeId) {
+    await selectSubTask(specKey, nodeId)
+    setState({
+      focusRequest: { specKey, nodeId, nonce: nextNonce() },
+      flashNode: { specKey, nodeId, nonce: nextNonce() }
+    })
+  } else {
+    setState({
+      selectedKind: 'spec',
+      selectedSpecKey: specKey,
+      selectedNodeId: null,
+      focusRequest: { specKey, nonce: nextNonce() }
+    })
+  }
+}
+
+async function handleOverviewAttention(item: OverviewAttention): Promise<void> {
+  if (item.specKey && item.nodeId) {
+    await openSpecGraph(item.specKey, item.nodeId)
+    return
+  }
+  if (item.specKey) {
+    await openSpecGraph(item.specKey)
+    return
+  }
+  if (item.runId) {
+    await openRunFromOverview(item.runId)
+    return
+  }
+  if (item.url) {
+    openExternalUrl(item.url)
+    return
+  }
+  if (item.terminalId || item.workspaceId) {
+    await navOpenTarget({
+      kind: item.terminalId ? 'terminal' : 'workspace',
+      terminalId: item.terminalId || null,
+      workspaceId: item.workspaceId || null
+    })
+    return
+  }
+  if (item.itemNumber) {
+    await navOpenTarget({
+      kind: 'item',
+      itemNumber: item.itemNumber,
+      botName: state.botName || undefined
+    })
+  }
+}
 
 async function selectSubTask(specKey: string, nodeId: string): Promise<void> {
   setState({
@@ -598,6 +744,8 @@ function applySyncPatch(patch: SyncPatchEvent): void {
   setState({ dashboard: next })
   if (state.mode === 'timeline') {
     void loadTimeline()
+  } else if (state.mode === 'overview') {
+    void loadOverview(false)
   }
 }
 
@@ -613,6 +761,11 @@ async function boot(): Promise<void> {
     const theme: Theme = prefs.theme === 'light' ? 'light' : 'dark'
     if (prefs.theme) applyThemeClass(theme)
     const dashboard = previewData.dashboard || null
+    const previewMode: AppMode = previewData.timeline
+      ? 'timeline'
+      : previewData.overview && !previewData.steps
+        ? 'overview'
+        : 'spec'
     const patch: Partial<DashboardState> = {
       theme: prefs.theme === 'light' ? 'light' : prefs.theme === 'dark' ? 'dark' : 'dark',
       leftCollapsed: typeof prefs.leftCollapsed === 'boolean' ? prefs.leftCollapsed : false,
@@ -620,6 +773,9 @@ async function boot(): Promise<void> {
       centerView: previewData.centerView === 'flow' ? 'flow' : 'swimlane',
       projects: previewData.projects || null,
       dashboard,
+      mode: previewMode,
+      overview: previewData.overview || null,
+      overviewRange: previewData.overview?.range || '7d',
       entityKind: dashboard?.entityKind || 'bot',
       botName: dashboard?.botName || null,
       projectKey: dashboard?.projectKey || null,
@@ -713,7 +869,13 @@ async function boot(): Promise<void> {
       projectKey = null
     }
     setState({ projects, entityKind, botName, projectKey })
-    if (pendingFocus?.mode) setState({ mode: pendingFocus.mode })
+    if (pendingFocus?.mode) {
+      setState({ mode: pendingFocus.mode })
+    } else if (pendingFocus?.specKey) {
+      setState({ mode: pendingFocus.specKey.startsWith('run:') ? 'run' : 'spec' })
+    } else if (pendingFocus?.runId) {
+      setState({ mode: 'run' })
+    }
     if (pendingFocus?.runId) setState({ runId: pendingFocus.runId })
   } catch {
     // continue with default
@@ -796,6 +958,13 @@ export const dashboardActions = {
       patch.timeline = null
       patch.specFilter = 'all'
     }
+    if (mode === 'overview') {
+      patch.overview = null
+      patch.overviewError = null
+      patch.specFilter = 'all'
+      patch.filter = 'all'
+      patch.search = ''
+    }
     setState(patch)
     void loadDashboard(false)
   },
@@ -811,7 +980,9 @@ export const dashboardActions = {
       stepPaneOpen: false,
       stepScope: 'current',
       stepHistoryRunId: null,
-      stepsPayload: null
+      stepsPayload: null,
+      overview: null,
+      overviewError: null
     }
     if (state.mode === 'timeline') {
       patch.timelineRunId = null
@@ -1012,6 +1183,29 @@ export const dashboardActions = {
     } catch {
       showToast('保存设置失败')
     }
+  },
+
+  // Overview
+  async setOverviewRange(range: TimelineRange) {
+    if (state.overviewRange === range) return
+    setState({ overviewRange: range, overview: null, overviewError: null })
+    await loadOverview(false)
+  },
+
+  setOverviewFilter(filter: OverviewFilter) {
+    setState({ overviewFilter: filter })
+  },
+
+  setOverviewSearch(search: string) {
+    setState({ overviewSearch: search })
+  },
+
+  openSpecGraph,
+  openRunFromOverview,
+  handleOverviewAttention,
+
+  openOverviewHint(hint: OverviewHint) {
+    if (hint.specKey) void openSpecGraph(hint.specKey, hint.nodeId || null)
   },
 
   // Timeline

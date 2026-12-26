@@ -971,6 +971,213 @@ export type TimelineLoadInput = {
   range: TimelineRange
 }
 
+// ── 项目总览：首次打开首页，按项目与窗口汇总本地事实（不调用模型） ──
+
+export type OverviewState =
+  | 'loading'
+  | 'ready'
+  | 'empty'
+  | 'partial_coverage'
+  | 'no_logs'
+  | 'offline_cache'
+
+export type OverviewCoverageState = 'complete' | 'partial' | 'no_logs' | 'none'
+
+export type OverviewCoverage = {
+  state: OverviewCoverageState
+  tokenCoveragePct: number
+  dispatchTotal: number
+  dispatchWithEvents: number
+  dispatchSummaryOnly: number
+  dispatchMissing: number
+  knownTokens: number
+  pendingTokens: number
+  pendingEvents: number
+  untimedEvents: number
+  missingReasons: string[]
+}
+
+export type OverviewHintKind =
+  | 'pending_human'
+  | 'anomaly'
+  | 'rework'
+  | 'token_top'
+  | 'coverage'
+  | 'offline_cache'
+  | 'no_activity'
+  | 'empty'
+  | 'local_mode'
+
+export type OverviewHintSeverity = 'info' | 'success' | 'warning' | 'critical'
+
+export type OverviewHint = {
+  id: string
+  kind: OverviewHintKind
+  severity: OverviewHintSeverity
+  text: string
+  detail: string
+  specKey?: string | null
+  nodeId?: string | null
+}
+
+export type OverviewAnomaly = {
+  id: string
+  severity: AlertSeverity
+  kind: AlertKind
+  summary: string
+  nodeId?: string | null
+  runId?: string | null
+  taskId?: string | null
+  url?: string | null
+}
+
+export type OverviewAttention = {
+  id: string
+  severity: AlertSeverity
+  kind: AlertKind
+  anchor: string
+  summary: string
+  tooltip: string
+  pendingHuman: boolean
+  specKey?: string | null
+  nodeId?: string | null
+  runId?: string | null
+  taskId?: string | null
+  itemNumber?: number | null
+  workspaceId?: string | null
+  terminalId?: string | null
+  url?: string | null
+}
+
+export type OverviewTrendPoint = {
+  key: string
+  startSec: number
+  endSec: number
+  label: string
+  completed: number
+  tokens: number
+  reworkSec: number
+}
+
+export type OverviewRequirement = {
+  specKey: string
+  title: string
+  shortLabel: string
+  color: string
+  parentIssueNumber: number | null
+  itemNumber: number | null
+  itemStatus: string | null
+  itemWaitText: string | null
+  itemQuestion: string | null
+  currentRunId: string | null
+  historicalRunIds: string[]
+  progressPct: number
+  counts: SpecCounts
+  deliverySec: number | null
+  deliveryState: DurationState
+  executionSec: number | null
+  activeSec: number | null
+  waitSec: number | null
+  dispatchSumSec: number | null
+  reworkSec: number | null
+  reworkPct: number | null
+  workerTokens: number
+  coordinatorTokens: number
+  reworkTokens: number
+  reworkTokensPct: number | null
+  turns: number
+  coverageState: OverviewCoverageState
+  dispatchCount: number
+  windowDispatchCount: number
+  completedSubtasksInWindow: number
+  pendingHuman: boolean
+  pendingHumanReasons: string[]
+  anomalyCount: number
+  anomalies: OverviewAnomaly[]
+  deliveredInWindow: boolean
+}
+
+export type OverviewSummary = {
+  specCount: number
+  requirementsCompleted: number
+  deliveredInWindow: number
+  subtasksTotal: number
+  subtasksCompleted: number
+  progressPct: number
+  completedSubtasksInWindow: number
+  avgDeliverySec: number | null
+  activeSec: number
+  dispatchSumSec: number
+  reworkSec: number
+  reworkPct: number | null
+  dispatchCount: number
+  windowDispatchCount: number
+  ongoingCount: number
+  workerTokens: number
+  coordinatorTokens: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  workerNonCacheTokens: number
+  reworkTokens: number
+  reworkTokensPct: number | null
+  turns: number
+  waitingHumanCount: number
+  anomalyCount: number
+  coverage: OverviewCoverage
+}
+
+export type OverviewRun = {
+  id: string
+  objective: string
+  taskCount: number
+  dispatchCount: number
+  updatedAt: string | null
+  createdAt: string | null
+  coordinatorSessionId: string | null
+  linkedSpecKeys: string[]
+}
+
+export type OverviewPayload = {
+  entityKind: EntityKind
+  botName: string | null
+  projectKey: string | null
+  repo: string | null
+  githubMode: 'repo' | 'none'
+  range: TimelineRange
+  timezone: string
+  asOf: number
+  generatedAt: string
+  windowStart: number | null
+  windowEnd: number | null
+  states: OverviewState[]
+  primaryState: OverviewState
+  summary: OverviewSummary
+  requirements: OverviewRequirement[]
+  attention: OverviewAttention[]
+  hints: OverviewHint[]
+  trend: OverviewTrendPoint[]
+  runs: OverviewRun[]
+  emptyMessage: string | null
+  offlineCache: {
+    active: boolean
+    status: GithubSyncStatus
+    syncedAt: string | null
+    note: string
+  }
+  freshness: SyncFreshness
+}
+
+export type OverviewLoadInput = {
+  entityKind?: EntityKind
+  botName?: string
+  projectKey?: string
+  range?: TimelineRange
+  timezone?: string | null
+  forceRefresh?: boolean
+}
+
 // ── AI 分析对话：能力检测、单次提交、回执区分与复制回退 ─────────────────
 
 export type AnalysisWorkspaceOption = {
@@ -1551,6 +1758,7 @@ declare module 'orca' {
     'projects.list': { input: Record<string, never> | undefined; output: ProjectsListResponse }
     'dashboard.load': { input: DashboardLoadInput; output: DashboardPayload }
     'timeline.load': { input: TimelineLoadInput; output: TimelinePayload }
+    'overview.load': { input: OverviewLoadInput | undefined; output: OverviewPayload }
     'spec.steps': { input: SpecStepsInput; output: SpecStepsPayload }
     'task.detail': { input: TaskDetailInput; output: TaskDetailPayload }
     'sync.refresh': { input: SyncRefreshInput; output: SyncRefreshOutput }
