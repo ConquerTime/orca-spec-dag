@@ -109,6 +109,25 @@ CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重�
 - 分析会话用量独立核算：Worker 仅用分析记录中的会话 ID 读取该会话自身日志，在记录中单列 `analysisUsage`（Token、轮次、模型），不并入原任务、项目「沟通中」列表或项目总览基准。模拟样例新增 4,000 分析 Token 时，原任务 Worker 170,000 / 协调者 30,000 与固定快照账单保持不变。
 - 未实测项：受控真实 Orca 环境中的独立 Chat 报告与追问、真实 `--model` 在目标 Agent 上生效、会话关闭后按 ID 重新聚焦/回看以及原生对话聚焦。本票仅以模拟 Orca 宿主 Worker 公共请求响应与面板预览验证，未启动真实 Chat、未发送外部消息。
 
+### Token 峰值与执行时间选区联动（`#19`）
+
+- **框选与同步**：时间轴工具栏新增「框选时段」（或按住 Shift 拖动时间轴）框选 `[start, end)`；执行条按选区高亮/淡化，展开的执行瀑布同步标出窗内/窗外行与压缩、错误、工具标记。Token 曲线随缩放切换粒度：放大（`zoom ≥ 400%`）显示原始用量事件，缩小按桶汇总（返回桶宽与桶数量），两者合计、峰值与累计起点完全一致。
+- **累计起点与分项**：选区汇总使用固定快照内去重后的原始用量事件重算，禁止按像素或持续时间均摊；展示新增输入、输出、缓存读写、不含缓存读取用量、轮次、读取命中率 `ΣR / (ΣI + ΣR)`、累计起点与窗口后累计。选中快照固定窗口 `[windowStart, windowEnd)`、参与者范围与点击时截止时刻 `asOf`（晚于截止的终点按 `asOf` 截断并标注）。
+- **模型价格来源与缺价**：内置参考目录 `plugin/src/modelPricing.mjs`（USD / 每百万 Token，含目录版本、来源 URL 与有效日期）。每个模型列出分项单价、来源与成本；缺价或分项单价不全的模型明确列出未覆盖 Token/轮次且不计入金额，`pricedSubtotal` 只汇总已定价模型。
+- **峰值定位与归因边界**：选区峰值按原始用量事件的最高总量（并列取较早、稳定 ID）确定，不随缩放或分桶改变；点击峰值展开对应派发执行瀑布并高亮、滚动到调用行（同一记录携带用量时定位到该调用，否则定位到用量事件）。仅按时间相邻的工具返回单独列为线索并标 `causal: false`，不直接认定为新增输入的原因；报告与面板均保留该说明。
+- **窗外背景单列**：窗口外的最近用量事件与经宿主核验的追踪事件放在 `background.usage` / `background.trace`，标 `counted: false`，不计入选区用量、累计、峰值与因果判断；报告「证据」单列「窗外背景证据」。
+- **面板、CLI 与报告同口径**：`snapshot.create` 支持 `kind: "selection"`（必需 `windowStart`/`windowEnd`；`scope.selection` 冻结选区，`meta.asOf` 冻结截止时刻）；`snapshot.query` 新增 `kind: "selection"`，支持 `dispatchId`、`windowStart`/`windowEnd`、`granularity: "events" | "buckets"`、`bucketSec` 与分页。独立只读 CLI 新增 `selection` 命令（`--window-start`、`--window-end`、`--dispatch`、`--granularity`、`--bucket`、`--limit`/`--cursor`），`report` 支持 `--window-start`/`--window-end` 并在选区快照上自动写入 `selection` 投影；同一快照、窗口与截止时刻下，面板/CLI/报告返回相同的用量、累计、价格与背景。无宿主核验时 `usage`/`window`/`pricing`/`background.usage` 与面板一致，仅 `markers`/追踪背景与调用定位保持未核验。
+- **清除选区**：面板「清除选区」、工具栏清除按钮或 Esc 移除高亮带、Token 曲线、标记行与瀑布窗内/窗外标记，恢复原时间轴视图（不改变已选范围与时间范围）。
+- **提交选区分析**：「分析选区」以 `kind: "selection"`、冻结窗口与截止时刻打开分析确认；`analysis.prepare` 的脱敏摘要新增【时间选区】【选区价格】【窗外背景】【峰值归因边界】，并沿用同一快照版本；分析会话用量仍独立核算，不改变选区与原任务数字。
+- **未实测项**：受控真实 Orca 宿主中由面板实例创建选区快照并读取核验标记的完整点击链路、真实宿主中原生选区分析对话发送与回看仍以官方类型与后续实测为准；本票以模拟 Orca 宿主 Worker 公共请求响应、统计边界单测、只读 CLI 与离线面板预览验证，未启动真实 Chat、未发送外部消息。
+
+```bash
+# 选区查询与报告（同一快照、窗口与截止时刻一致）
+node plugin/bin/specdag-query.mjs selection --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId> --granularity events --limit 100
+node plugin/bin/specdag-query.mjs selection --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --window-start 1766620000 --window-end 1766623600 --granularity buckets --bucket 60
+node plugin/bin/specdag-query.mjs report    --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --window-start 1766620000 --window-end 1766623600 --question-type Token
+```
+
 ## 本地校验命令
 
 ```bash

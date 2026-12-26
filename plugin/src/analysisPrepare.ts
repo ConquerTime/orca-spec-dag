@@ -3,6 +3,7 @@
 
 import {
   type SnapshotMeta,
+  type SnapshotSelectionReport,
   type SnapshotSummaryData,
   type SnapshotTaskItem
 } from './protocol.ts'
@@ -28,8 +29,9 @@ export function buildAnalysisSummaryText(input: {
   meta: SnapshotMeta
   summary: SnapshotSummaryData
   tasks: SnapshotTaskItem[]
+  selection?: SnapshotSelectionReport | null
 }): string {
-  const { meta, summary, tasks } = input
+  const { meta, summary, tasks, selection } = input
   const lines: string[] = []
   lines.push(`【分析范围】${sanitizeText(meta.scope.label, 160)}（${meta.scope.kind}）`)
   lines.push(
@@ -49,6 +51,27 @@ export function buildAnalysisSummaryText(input: {
   lines.push(
     `【返工】Token ${fmtTokens(summary.tokens.reworkTokens)}（${summary.tokens.reworkTokensPct === null ? '—' : `${summary.tokens.reworkTokensPct}%`}）· 耗时 ${fmtDuration(summary.execution.reworkSec)}（${summary.execution.reworkPct === null ? '—' : `${summary.execution.reworkPct}%`}）`
   )
+  if (selection) {
+    const w = selection.window
+    const u = selection.usage
+    const cutoff = w.asOfIso || new Date(w.asOf * 1000).toISOString()
+    lines.push(
+      `【时间选区】[${w.start}, ${w.end}) 左闭右开 · 截止 ${cutoff}${w.clippedByAsOf ? '（已按截止截断）' : ''} · Worker ${fmtTokens(u.total)} Token（新增输入 ${fmtTokens(u.input)} · 输出 ${fmtTokens(u.output)} · 缓存读 ${fmtTokens(u.cacheRead)} · 缓存写 ${fmtTokens(u.cacheWrite)} · 命中率 ${u.cacheHitRate}% · ${u.turns} 轮）· 累计起点 ${fmtTokens(selection.cumulativeStart.total)} → 窗口后累计 ${fmtTokens(selection.cumulativeEnd.total)}`
+    )
+    const p = selection.pricing
+    lines.push(
+      `【选区价格】${p.source}（${p.catalogVersion}，有效日期 ${p.effectiveFrom}）· ${p.currency} 已定价小计 ${p.pricedSubtotal}（${p.pricedModels.length > 0 ? p.pricedModels.join('、') : '无'}）· 未定价 ${p.unpricedModels.length > 0 ? p.unpricedModels.join('、') : '无'}（未覆盖 ${fmtTokens(p.uncoveredTokens)} Token）`
+    )
+    if (selection.background.usage.length > 0) {
+      lines.push(
+        `【窗外背景】${selection.background.usage.length} 条用量单列，不计入选区用量；近邻：${selection.background.usage
+          .slice(0, 3)
+          .map((b) => `${b.position === 'before' ? '窗口前' : '窗口后'} ${b.turnId} ${fmtTokens(b.total)}`)
+          .join('；')}`
+      )
+    }
+    lines.push('【峰值归因边界】时间相邻的工具返回仅作线索，不直接认定为新增输入的原因。')
+  }
   const reworkTasks = tasks.filter((t) => t.isRework || t.workload === 'rework')
   lines.push(
     `【任务】共 ${tasks.length} 个${reworkTasks.length > 0 ? `，其中返工/修复 ${reworkTasks.length} 个：${reworkTasks.slice(0, 5).map((t) => sanitizeText(t.label, 40)).join('、')}` : ''}`

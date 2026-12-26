@@ -1,6 +1,7 @@
 import type {
   AnalysisReport,
   SnapshotMeta,
+  SnapshotSelectionReport,
   SnapshotSummaryData,
   SnapshotTaskItem,
   SnapshotTraceEvent,
@@ -21,6 +22,7 @@ export type AnalysisReportInput = {
   turns: SnapshotTurnItem[]
   trace?: AnalysisReportTraceInput
   questionType?: string | null
+  selection?: SnapshotSelectionReport | null
 }
 
 export function buildAnalysisReport(input: AnalysisReportInput): AnalysisReport

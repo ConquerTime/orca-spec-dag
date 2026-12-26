@@ -183,7 +183,9 @@ export default function AnalysisChatDialog() {
       ...(target.entityKind ? { entityKind: target.entityKind } : {}),
       botName: target.botName ?? null,
       projectKey: target.projectKey ?? null,
-      ...(target.range ? { range: target.range } : {})
+      ...(target.range ? { range: target.range } : {}),
+      ...(typeof target.windowStart === 'number' ? { windowStart: target.windowStart } : {}),
+      ...(typeof target.windowEnd === 'number' ? { windowEnd: target.windowEnd } : {})
     }
     rpc('analysis.prepare', {
       scope: scopeInput,
@@ -213,7 +215,17 @@ export default function AnalysisChatDialog() {
     }
     // 对象、问题类型变化时重新固定点击时版本
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target?.kind, target?.specKey, target?.runId, target?.taskId, target?.dispatchId, target?.questionType, prepareNonce])
+  }, [
+    target?.kind,
+    target?.specKey,
+    target?.runId,
+    target?.taskId,
+    target?.dispatchId,
+    target?.windowStart,
+    target?.windowEnd,
+    target?.questionType,
+    prepareNonce
+  ])
 
   function changeQuestionType(next: AnalysisQuestionType) {
     setQuestionType(next)

@@ -1194,6 +1194,8 @@ export type AnalysisScopeRef = {
   entityKind?: EntityKind | null
   botName?: string | null
   projectKey?: string | null
+  windowStart?: number | null
+  windowEnd?: number | null
 }
 
 export type AnalysisPrepareInput = {
@@ -1250,6 +1252,8 @@ export type AnalysisFrozenScope = {
   runId: string | null
   taskId: string | null
   dispatchId: string | null
+  windowStart?: number | null
+  windowEnd?: number | null
   snapshotId: string | null
   revision: number | null
   dataVersion: string | null
@@ -1480,7 +1484,7 @@ export const SNAPSHOT_RULES_VERSION = 'metrics-2026-12.v1'
 export const PANEL_RESPONSE_BUDGET_BYTES = 500 * 1024
 export const PUSH_BUDGET_BYTES = 200 * 1024
 
-export type SnapshotScopeKind = 'requirement' | 'run' | 'task' | 'dispatch'
+export type SnapshotScopeKind = 'requirement' | 'run' | 'task' | 'dispatch' | 'selection'
 
 export type SnapshotScopeRequest = {
   kind: SnapshotScopeKind
@@ -1493,6 +1497,9 @@ export type SnapshotScopeRequest = {
   dispatchId?: string | null
   range?: TimelineRange
   timezone?: string | null
+  /** Selection scope: frozen half-open window `[windowStart, windowEnd)` in epoch seconds. */
+  windowStart?: number | null
+  windowEnd?: number | null
 }
 
 export type SnapshotCreateInput = SnapshotScopeRequest
@@ -1513,6 +1520,8 @@ export type SnapshotResolvedScope = {
   windowStart: number | null
   windowEnd: number | null
   range: TimelineRange
+  /** Frozen box-selection window when this snapshot fixes a time selection. */
+  selection?: { start: number; end: number } | null
 }
 
 export type SnapshotVersions = {
@@ -2114,6 +2123,7 @@ export type SnapshotEvidenceTrustTarget =
   | { kind: 'trace'; filters: SnapshotTraceFilters }
   | { kind: 'waterfall'; filters: SnapshotWaterfallFilters }
   | { kind: 'sequence'; filters: SnapshotSequenceFilters }
+  | { kind: 'selection'; filters: SnapshotSelectionFilters }
   | { kind: 'evidence'; ref: string; selection: SnapshotEvidenceSelectionInput }
 
 /**
@@ -2122,7 +2132,7 @@ export type SnapshotEvidenceTrustTarget =
  * index contents are never authority; when no trusted port is available the Worker denies body.
  */
 export type SnapshotEvidenceTrustRequest = {
-  operation: 'trace' | 'waterfall' | 'sequence' | 'evidence'
+  operation: 'trace' | 'waterfall' | 'sequence' | 'selection' | 'evidence'
   caller: SnapshotAccessCaller
   snapshot: {
     snapshotId: string
@@ -2176,7 +2186,290 @@ export type SnapshotTraceSessionRecord = {
   reason: string | null
 }
 
-export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns' | 'trace' | 'waterfall' | 'sequence' | 'evidence'
+export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns' | 'trace' | 'waterfall' | 'sequence' | 'selection' | 'evidence'
+
+/** Box-selection usage projection over deduped usage events; shared by panel, read-only CLI and report. */
+export type SnapshotSelectionGranularity = 'events' | 'buckets'
+
+export type SnapshotSelectionFilters = {
+  dispatchId: string | null
+  windowStart: number | null
+  windowEnd: number | null
+  granularity: SnapshotSelectionGranularity
+  bucketSec: number | null
+}
+
+export type SnapshotSelectionUsage = {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  nonCache: number
+  turns: number
+  cacheHitRate: number
+}
+
+export type SnapshotSelectionCumulative = {
+  total: number
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+export type SnapshotSelectionLocate = {
+  dispatchId: string | null
+  waterfallRowId: string
+  eventId: string | null
+}
+
+export type SnapshotSelectionPoint = {
+  turnId: string
+  at: number
+  kind: SnapshotTurnKind
+  dispatchId: string | null
+  taskId: string | null
+  runId: string | null
+  provider: string
+  model: string
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  nonCache: number
+  cumulative: SnapshotSelectionCumulative
+  missing: boolean
+  provenance: TokenProvenance | null
+  attribution: string
+  reason: string | null
+  isPeak: boolean
+  locate: SnapshotSelectionLocate
+}
+
+export type SnapshotSelectionBucket = {
+  index: number
+  bucketStart: number
+  bucketEnd: number
+  usage: SnapshotSelectionUsage
+  turns: number
+  peakTurnId: string | null
+  peakAt: number | null
+  cumulativeStart: SnapshotSelectionCumulative
+  cumulativeEnd: SnapshotSelectionCumulative
+  hasEvents: boolean
+}
+
+export type SnapshotSelectionCallRelation = 'same_usage_record' | 'same_dispatch_nearby' | 'usage_only'
+
+export type SnapshotSelectionCallLink = {
+  eventId: string | null
+  waterfallRowId: string
+  kind: SnapshotTraceKind | 'usage'
+  dispatchId: string | null
+  sessionId: string | null
+  toolName: string | null
+  toolFamily: string | null
+  errorClass: string | null
+  at: number | null
+  relation: SnapshotSelectionCallRelation
+  causal: false
+  note: string
+}
+
+export type SnapshotSelectionAdjacentTool = {
+  eventId: string
+  waterfallRowId: string
+  toolName: string | null
+  toolFamily: string | null
+  outcome: 'ok' | 'error' | 'unknown' | null
+  at: number | null
+  deltaSec: number | null
+  relation: 'time_adjacent'
+  causal: false
+  note: string
+}
+
+export type SnapshotSelectionPeak = {
+  turnId: string
+  at: number | null
+  total: number
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  model: string | null
+  dispatchId: string | null
+  taskId: string | null
+  runId: string | null
+  locate: SnapshotSelectionLocate
+  call: SnapshotSelectionCallLink | null
+  adjacentToolReturns: SnapshotSelectionAdjacentTool[]
+  causal: false
+  note: string
+}
+
+export type SnapshotSelectionModelTokens = {
+  model: string
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  turns: number
+}
+
+export type SnapshotSelectionUnitPrices = {
+  input: number | null
+  output: number | null
+  cacheRead: number | null
+  cacheWrite: number | null
+}
+
+export type SnapshotSelectionModelPrice = {
+  model: string
+  tokens: SnapshotSelectionModelTokens
+  priced: boolean
+  currency: string | null
+  unitPrices: SnapshotSelectionUnitPrices | null
+  source: string | null
+  sourceUrl: string | null
+  effectiveFrom: string | null
+  catalogVersion: string | null
+  cost: number | null
+  reason: string | null
+}
+
+export type SnapshotSelectionPricing = {
+  currency: 'USD'
+  unit: 'per_1M_tokens'
+  catalogVersion: string
+  source: string
+  sourceUrl: string
+  effectiveFrom: string
+  models: SnapshotSelectionModelPrice[]
+  pricedSubtotal: number
+  pricedModels: string[]
+  unpricedModels: string[]
+  uncoveredTokens: number
+  uncoveredTurns: number
+  note: string
+}
+
+export type SnapshotSelectionMarker = {
+  eventId: string
+  kind: SnapshotTraceKind
+  at: number | null
+  start: number | null
+  end: number | null
+  durationSec: number | null
+  state: SnapshotTraceEventState
+  confidence: SnapshotTraceConfidence
+  dispatchId: string | null
+  sessionId: string
+  toolFamily: string | null
+  toolName: string | null
+  errorClass: string | null
+  outcome: 'ok' | 'error' | 'unknown' | null
+  usageTurnId: string | null
+  missing: boolean
+}
+
+export type SnapshotSelectionBackgroundUsage = {
+  turnId: string
+  kind: SnapshotTurnKind
+  at: number | null
+  dispatchId: string | null
+  taskId: string | null
+  runId: string | null
+  provider: string
+  model: string
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  position: 'before' | 'after'
+  deltaSec: number | null
+  counted: false
+  note: string
+}
+
+export type SnapshotSelectionBackgroundTrace = SnapshotSelectionMarker & {
+  position: 'before' | 'after'
+  deltaSec: number | null
+  counted: false
+  note: string
+}
+
+export type SnapshotSelectionCoordinatorUsage = {
+  usage: SnapshotSelectionUsage
+  events: number
+  estimated: true
+}
+
+export type SnapshotSelectionPendingUsage = {
+  total: number
+  events: number
+  reasons: Array<{ reason: string; events: number; tokens: number }>
+}
+
+export type SnapshotSelectionData = {
+  filters: SnapshotSelectionFilters
+  window: {
+    start: number
+    end: number
+    asOf: number
+    asOfIso: string
+    clippedByAsOf: boolean
+  }
+  status: 'ok' | 'partial' | 'unknown'
+  usage: SnapshotSelectionUsage
+  coordinator: SnapshotSelectionCoordinatorUsage
+  pending: SnapshotSelectionPendingUsage
+  turns: number
+  cumulativeStart: SnapshotSelectionCumulative
+  cumulativeEnd: SnapshotSelectionCumulative
+  granularity: SnapshotSelectionGranularity
+  bucketSec: number | null
+  bucketCount: number
+  points: SnapshotSelectionPoint[]
+  buckets: SnapshotSelectionBucket[]
+  peak: SnapshotSelectionPeak | null
+  pricing: SnapshotSelectionPricing
+  markers: {
+    access: 'verified' | 'unverified'
+    events: SnapshotSelectionMarker[]
+    total: number
+    truncated: boolean
+    gaps: SnapshotTraceGap[]
+  }
+  background: {
+    usage: SnapshotSelectionBackgroundUsage[]
+    trace: SnapshotSelectionBackgroundTrace[]
+    note: string
+  }
+  gaps: SnapshotTraceGap[]
+  notes: string[]
+}
+
+/** Safe projection embedded in deterministic reports; usage/cutoff/pricing match panel and CLI selection queries. */
+export type SnapshotSelectionReport = {
+  filters: SnapshotSelectionFilters
+  window: SnapshotSelectionData['window']
+  status: SnapshotSelectionData['status']
+  usage: SnapshotSelectionUsage
+  coordinator: SnapshotSelectionCoordinatorUsage
+  pending: SnapshotSelectionPendingUsage
+  cumulativeStart: SnapshotSelectionCumulative
+  cumulativeEnd: SnapshotSelectionCumulative
+  peak: SnapshotSelectionPeak | null
+  pricing: SnapshotSelectionPricing
+  background: SnapshotSelectionData['background']
+  gaps: SnapshotTraceGap[]
+  notes: string[]
+}
 
 export type SnapshotPageInfo = {
   kind: SnapshotQueryKind
@@ -2211,6 +2504,9 @@ export type SnapshotQueryInput = {
   participantId?: string | null
   toolFamily?: string | null
   sequenceKinds?: SnapshotSequenceEventKind[] | null
+  /** selection：放大到原始用量事件或缩小按桶汇总。 */
+  granularity?: SnapshotSelectionGranularity | null
+  bucketSec?: number | null
   ref?: string | null
   selection?: SnapshotEvidenceSelectionInput | null
   maxChars?: number | null
@@ -2223,6 +2519,7 @@ export type SnapshotQueryData =
   | SnapshotTraceData
   | SnapshotWaterfallData
   | SnapshotSequenceData
+  | SnapshotSelectionData
   | SnapshotEvidenceData
 
 export type SnapshotQueryResponse<T extends SnapshotQueryData = SnapshotQueryData> = {
@@ -2345,6 +2642,7 @@ export type AnalysisReport = {
   criticalPath: AnalysisReportCriticalPath
   drafts: AnalysisSuggestionDraft[]
   gaps: AnalysisReportGap[]
+  selection?: SnapshotSelectionReport | null
   safety: AnalysisReportSafety
 }
 
@@ -2352,6 +2650,9 @@ export type SnapshotReportInput = {
   snapshotId: string
   revision: number
   questionType?: string | null
+  /** Optional selection window override; defaults to the snapshot's frozen selection window. */
+  windowStart?: number | null
+  windowEnd?: number | null
 }
 
 export type AnalysisReportPageInfo = {

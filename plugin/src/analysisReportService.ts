@@ -3,12 +3,15 @@
 // only reads restricted trace metadata when the host side verifier accepts the caller.
 
 import { buildAnalysisReport } from './analysisReport.mjs'
+import { selectionReportProjection } from './selection.mjs'
 import {
   PANEL_RESPONSE_BUDGET_BYTES,
   type SnapshotMeta,
   type SnapshotQueryResponse,
   type SnapshotReportInput,
   type SnapshotReportResponse,
+  type SnapshotSelectionData,
+  type SnapshotSelectionReport,
   type SnapshotSummaryData,
   type SnapshotTaskItem,
   type SnapshotTasksData,
@@ -91,6 +94,22 @@ export async function buildSnapshotReport(
     options
   )) as SnapshotQueryResponse<SnapshotTraceData>
 
+  let selection: SnapshotSelectionReport | null = null
+  const hasExplicitWindow = typeof input?.windowStart === 'number' || typeof input?.windowEnd === 'number'
+  if (meta.scope.kind === 'selection' || hasExplicitWindow) {
+    // Same unverified-safe selection projection as the standalone CLI: usage/window/pricing/background
+    // are numeric-safe; restricted trace markers never enter the report through this path.
+    const selectionResp = (await querySnapshot(indexDir, {
+      snapshotId,
+      revision,
+      kind: 'selection',
+      granularity: 'events',
+      ...(typeof input?.windowStart === 'number' ? { windowStart: input.windowStart } : {}),
+      ...(typeof input?.windowEnd === 'number' ? { windowEnd: input.windowEnd } : {})
+    })) as SnapshotQueryResponse<SnapshotSelectionData>
+    selection = selectionReportProjection(selectionResp.data)
+  }
+
   const report = buildAnalysisReport({
     meta,
     summary: summaryResp.data,
@@ -101,7 +120,8 @@ export async function buildSnapshotReport(
       events: traceResp.data.events,
       gaps: traceResp.data.gaps
     },
-    questionType: input?.questionType ?? null
+    questionType: input?.questionType ?? null,
+    selection
   })
 
   const response = {

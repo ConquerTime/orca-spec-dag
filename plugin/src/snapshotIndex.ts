@@ -62,6 +62,7 @@ import {
   groupSuccessfulToolEvents,
   normalizeSequenceFilters
 } from './communicationSequence.ts'
+import { buildSelectionData, paginateSelectionResponse } from './selection.mjs'
 
 const INDEX_FILENAME = 'specdag-index.sqlite'
 const INDEX_LOCATION_LABEL = 'plugins-data/<pluginKey>/specdag-index.sqlite'
@@ -1129,9 +1130,10 @@ export async function querySnapshot(
     kind !== 'trace' &&
     kind !== 'waterfall' &&
     kind !== 'sequence' &&
+    kind !== 'selection' &&
     kind !== 'evidence'
   ) {
-    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks、turns、trace、waterfall、sequence 或 evidence')
+    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks、turns、trace、waterfall、sequence、selection 或 evidence')
   }
   const revision = input?.revision
   if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) {
@@ -1418,6 +1420,38 @@ export async function querySnapshot(
         coverage: stored.coverage,
         input
       })
+    }
+    if (kind === 'selection') {
+      const filters = {
+        dispatchId: typeof input.dispatchId === 'string' && input.dispatchId.trim() ? input.dispatchId.trim() : null,
+        windowStart: typeof input.windowStart === 'number' && Number.isFinite(input.windowStart) ? input.windowStart : null,
+        windowEnd: typeof input.windowEnd === 'number' && Number.isFinite(input.windowEnd) ? input.windowEnd : null,
+        granularity: input.granularity === 'buckets' ? ('buckets' as const) : ('events' as const),
+        bucketSec: typeof input.bucketSec === 'number' && Number.isFinite(input.bucketSec) ? input.bucketSec : null
+      }
+      const trust = await verifySnapshotAccess(options, meta, snapshotId, storedRevision, { kind: 'selection', filters })
+      const turns = readStoredTurns(db, snapshotId, storedRevision)
+      const traceEvents = trust.verified ? readStoredTraceEvents(db, snapshotId, storedRevision) : null
+      const data = buildSelectionData({
+        scope: meta.scope,
+        asOf: meta.asOf,
+        asOfIso: meta.asOfIso,
+        turns,
+        traceEvents,
+        markersAccess: trust.verified ? 'verified' : 'unverified',
+        filters
+      })
+      try {
+        return paginateSelectionResponse(meta, data, {
+          limit: normalizeLimit(input.limit),
+          offset: parseCursor(input.cursor),
+          budgetBytes: PANEL_RESPONSE_BUDGET_BYTES
+        })
+      } catch (error) {
+        const err = error as Error & { code?: string }
+        if (err?.code === 'response_too_large') throw snapshotError('response_too_large', err.message)
+        throw error
+      }
     }
     if (kind === 'evidence') {
       const maxChars = normalizeSnippetMaxChars(input.maxChars)

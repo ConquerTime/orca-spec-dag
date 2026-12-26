@@ -12,6 +12,7 @@ import {
   savePrefs,
   subscribeSyncPatch
 } from '../bridge/orcaBridge'
+import { timelineTasksForNode } from '../lib/timelineMath'
 import type {
   AlertItem,
   CrossSpecEdge,
@@ -32,6 +33,8 @@ import type {
   SyncPatchEvent,
   SyncPatchNodeUpdate,
   SnapshotPageInfo,
+  SnapshotQueryResponse,
+  SnapshotSelectionData,
   SnapshotWaterfallData,
   TaskDetailPayload,
   TimelineNode,
@@ -58,6 +61,18 @@ export type PreviewTab = 'spec' | 'result'
 export type CenterView = 'swimlane' | 'flow'
 export type StepScope = 'current' | 'history'
 export type Theme = 'dark' | 'light'
+
+export type TimelineSelection = {
+  start: number
+  end: number
+  nonce: number
+}
+
+export type TimelineSelectionFocusRow = {
+  dispatchId: string
+  rowId: string
+  nonce: number
+}
 
 export type TimelineWaterfallEntry = {
   loading: boolean
@@ -128,6 +143,14 @@ export type DashboardState = {
   timelineExpandedDispatches: Record<string, boolean>
   timelineWaterfall: Record<string, TimelineWaterfallEntry>
   timelineFocus: TimelineFocus | null
+  timelineSelectMode: boolean
+  timelineSelection: TimelineSelection | null
+  timelineSelectionData: SnapshotSelectionData | null
+  timelineSelectionLoading: boolean
+  timelineSelectionError: string | null
+  timelineSelectionSnapshot: { snapshotId: string; revision: number } | null
+  timelineSelectionKey: string | null
+  timelineSelectionFocusRow: TimelineSelectionFocusRow | null
 
   // Project overview (first-open home)
   overview: OverviewPayload | null
@@ -197,6 +220,14 @@ const initialState: DashboardState = {
   timelineExpandedDispatches: {},
   timelineWaterfall: {},
   timelineFocus: null,
+  timelineSelectMode: false,
+  timelineSelection: null,
+  timelineSelectionData: null,
+  timelineSelectionLoading: false,
+  timelineSelectionError: null,
+  timelineSelectionSnapshot: null,
+  timelineSelectionKey: null,
+  timelineSelectionFocusRow: null,
 
   overview: null,
   overviewLoading: false,
@@ -363,6 +394,13 @@ export function getEntityParams(
 let bootStarted = false
 let timelineReqSeq = 0
 let overviewReqSeq = 0
+let selectionReqSeq = 0
+const SELECTION_EVENT_ZOOM = 4
+const SELECTION_BASE_TRACK_W = 1100
+const SELECTION_BUCKET_STEPS = [
+  1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400, 172800,
+  604800, 2592000
+]
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let timelineRefreshTimer: ReturnType<typeof setInterval> | null = null
 let nonceCounter = 0
@@ -504,6 +542,187 @@ async function loadTimeline(): Promise<void> {
 }
 
 const WATERFALL_PAGE_LIMIT = 100
+const SELECTION_POINT_LIMIT = 2000
+
+function selectionQueryKeyForState(s: DashboardState): { granularity: 'events' | 'buckets'; bucketSec: number | null } {
+  if (s.timelineZoom >= SELECTION_EVENT_ZOOM) return { granularity: 'events', bucketSec: null }
+  const start = s.timeline?.startSec
+  const end = s.timeline?.endSec
+  const span = typeof start === 'number' && typeof end === 'number' && end > start ? end - start : 3600
+  const targetBuckets = Math.max(1, Math.min(240, Math.round((SELECTION_BASE_TRACK_W * s.timelineZoom) / 90)))
+  const raw = span / targetBuckets
+  const bucketSec =
+    SELECTION_BUCKET_STEPS.find((step) => step >= raw) ?? Math.ceil(raw / 2592000) * 2592000
+  return { granularity: 'buckets', bucketSec }
+}
+
+function selectionKeyString(info: { granularity: 'events' | 'buckets'; bucketSec: number | null }): string {
+  return `${info.granularity}:${info.bucketSec ?? ''}`
+}
+
+async function loadTimelineSelectionData(
+  selection: TimelineSelection,
+  snapshot: { snapshotId: string; revision: number }
+): Promise<void> {
+  const seq = ++selectionReqSeq
+  const keyInfo = selectionQueryKeyForState(state)
+  const key = selectionKeyString(keyInfo)
+  setState({ timelineSelectionLoading: true, timelineSelectionError: null, timelineSelectionKey: key })
+  try {
+    const res = await rpc('snapshot.query', {
+      snapshotId: snapshot.snapshotId,
+      revision: snapshot.revision,
+      kind: 'selection',
+      windowStart: selection.start,
+      windowEnd: selection.end,
+      granularity: keyInfo.granularity,
+      bucketSec: keyInfo.bucketSec ?? undefined,
+      limit: SELECTION_POINT_LIMIT
+    })
+    if (seq !== selectionReqSeq) return
+    setState({
+      timelineSelectionLoading: false,
+      timelineSelectionError: null,
+      timelineSelectionData: res.data as SnapshotSelectionData,
+      timelineSelectionKey: key
+    })
+  } catch (err) {
+    if (seq !== selectionReqSeq) return
+    setState({
+      timelineSelectionLoading: false,
+      timelineSelectionError: (err as Error)?.message || String(err)
+    })
+  }
+}
+
+async function applyTimelineSelection(startSec: number, endSec: number): Promise<void> {
+  const pay = state.timeline
+  if (!pay || pay.startSec === null || pay.endSec === null || pay.endSec <= pay.startSec) return
+  const lo = Math.max(pay.startSec, Math.min(startSec, endSec))
+  const hi = Math.min(pay.endSec, Math.max(startSec, endSec))
+  let start = Math.round(lo)
+  let end = Math.round(hi)
+  if (end <= start) {
+    if (start < pay.endSec) end = Math.min(pay.endSec, start + 1)
+    start = Math.max(pay.startSec, end - 1)
+  }
+  if (end <= start) return
+  const selection: TimelineSelection = { start, end, nonce: nextNonce() }
+  const seq = ++selectionReqSeq
+  setState({
+    timelineSelectMode: false,
+    timelineSelection: selection,
+    timelineSelectionData: null,
+    timelineSelectionLoading: true,
+    timelineSelectionError: null,
+    timelineSelectionSnapshot: null,
+    timelineSelectionKey: null,
+    timelineSelectionFocusRow: null
+  })
+  try {
+    const created = await rpc('snapshot.create', {
+      kind: 'selection',
+      ...getEntityParams(),
+      runId: state.timelineRunId || undefined,
+      windowStart: start,
+      windowEnd: end,
+      range: state.timelineRange
+    })
+    if (seq !== selectionReqSeq) return
+    const snapshot = { snapshotId: created.meta.snapshotId, revision: created.meta.versions.revision }
+    setState({ timelineSelectionSnapshot: snapshot })
+    await loadTimelineSelectionData(selection, snapshot)
+  } catch (err) {
+    if (seq !== selectionReqSeq) return
+    setState({
+      timelineSelectionLoading: false,
+      timelineSelectionError: (err as Error)?.message || String(err)
+    })
+  }
+}
+
+async function refreshTimelineSelectionGranularity(): Promise<void> {
+  const selection = state.timelineSelection
+  if (!selection || state.timelineSelectionLoading) return
+  const keyInfo = selectionQueryKeyForState(state)
+  const key = selectionKeyString(keyInfo)
+  if (state.timelineSelectionKey === key && state.timelineSelectionData) return
+  const snapshot = state.timelineSelectionSnapshot
+  if (!snapshot) return
+  await loadTimelineSelectionData(selection, snapshot)
+}
+
+async function locateSelectionPeak(): Promise<void> {
+  const peak = state.timelineSelectionData?.peak
+  if (!peak) return
+  const dispatchId = peak.dispatchId
+  const runId = peak.runId || state.timelineRunId || ''
+  const rowId = peak.locate.waterfallRowId
+  const patch: Partial<DashboardState> = {
+    timelineSelectionFocusRow: { dispatchId: dispatchId || '', rowId, nonce: nextNonce() }
+  }
+  const pay = state.timeline
+  if (dispatchId && pay) {
+    let foundNodeKey: string | null = null
+    let foundTaskKey: string | null = null
+    let foundSpecKey: string | null = null
+    for (const lane of pay.lanes || []) {
+      for (const n of lane.nodes) {
+        for (const t of timelineTasksForNode(n, pay)) {
+          if ((t.dispatches || []).some((d) => d.id === dispatchId)) {
+            foundSpecKey = lane.specKey
+            foundNodeKey = `${lane.specKey}::${n.id}`
+            foundTaskKey = `${foundNodeKey}::${t.runId}::${t.taskId}`
+            break
+          }
+        }
+        if (foundNodeKey) break
+      }
+      if (foundNodeKey) break
+    }
+    if (foundNodeKey) {
+      patch.timelineExpandedNodes = { ...state.timelineExpandedNodes, [foundNodeKey]: true }
+      if (foundTaskKey) patch.timelineExpandedTasks = { ...state.timelineExpandedTasks, [foundTaskKey]: true }
+      if (foundSpecKey) {
+        const nodeId = foundNodeKey.split('::')[1] || null
+        const dashSpec = findSpec(state.dashboard, foundSpecKey)
+        const node = dashSpec?.nodes.find((n) => n.id === nodeId)
+        if (node) {
+          patch.selectedKind = 'node'
+          patch.selectedSpecKey = foundSpecKey
+          patch.selectedNodeId = node.id
+          patch.selectedStepId = null
+        }
+      }
+    }
+    const alreadyExpanded = Boolean(state.timelineExpandedDispatches[dispatchId])
+    const entry = state.timelineWaterfall[dispatchId]
+    if (!alreadyExpanded) {
+      patch.timelineExpandedDispatches = { ...state.timelineExpandedDispatches, [dispatchId]: true }
+      if (!entry?.data && !entry?.loading) {
+        void loadTimelineWaterfall(dispatchId, runId)
+      }
+    } else if (!entry?.data && !entry?.loading) {
+      void loadTimelineWaterfall(dispatchId, runId)
+    }
+  }
+  setState(patch)
+}
+
+function submitSelectionAnalysis(): void {
+  const sel = state.timelineSelection
+  if (!sel) return
+  dashboardActions.openAnalysis({
+    kind: 'selection',
+    ...getEntityParams(),
+    runId: state.timelineRunId || undefined,
+    windowStart: sel.start,
+    windowEnd: sel.end,
+    range: state.timelineRange,
+    questionType: 'Token',
+    label: `时间选区 ${new Date(sel.start * 1000).toISOString().slice(11, 19)}–${new Date(sel.end * 1000).toISOString().slice(11, 19)}Z`
+  })
+}
 
 function waterfallPreviewHit(dispatchId: string, agentId: string | null): boolean {
   const preview = getPreviewData()
@@ -1013,6 +1232,24 @@ async function boot(): Promise<void> {
       if (!previewData.sequenceOpen) patch.mode = 'timeline'
       patch.timelineRange = previewData.timeline.range || 'all'
     }
+    if (previewData.timelineSelectionWindow) {
+      const win = previewData.timelineSelectionWindow
+      const rawSel = previewData.selection
+      const selEnvelope: SnapshotQueryResponse<SnapshotSelectionData> | null = rawSel
+        ? 'data' in rawSel
+          ? (rawSel as SnapshotQueryResponse<SnapshotSelectionData>)
+          : ((rawSel as Record<string, SnapshotQueryResponse<SnapshotSelectionData>>).events ||
+            (rawSel as Record<string, SnapshotQueryResponse<SnapshotSelectionData>>).buckets ||
+            Object.values(rawSel as Record<string, SnapshotQueryResponse<SnapshotSelectionData>>)[0] ||
+            null)
+        : null
+      patch.timelineSelection = { start: win.start, end: win.end, nonce: nextNonce() }
+      patch.timelineSelectionData = selEnvelope?.data ?? null
+      patch.timelineSelectionSnapshot = selEnvelope?.meta
+        ? { snapshotId: selEnvelope.meta.snapshotId, revision: selEnvelope.meta.versions.revision }
+        : null
+      patch.timelineSelectionKey = selEnvelope ? 'events:' : null
+    }
     setState({ ...patch, booted: true })
     return
   }
@@ -1167,7 +1404,15 @@ export const dashboardActions = {
       selectedSpecKey: null,
       selectedNodeId: null,
       selectedStepId: null,
-      stepPaneOpen: false
+      stepPaneOpen: false,
+      timelineSelectMode: false,
+      timelineSelection: null,
+      timelineSelectionData: null,
+      timelineSelectionLoading: false,
+      timelineSelectionError: null,
+      timelineSelectionSnapshot: null,
+      timelineSelectionKey: null,
+      timelineSelectionFocusRow: null
     }
     if (mode === 'timeline') {
       patch.timeline = null
@@ -1205,6 +1450,14 @@ export const dashboardActions = {
       patch.timeline = null
       patch.specFilter = 'all'
     }
+    patch.timelineSelectMode = false
+    patch.timelineSelection = null
+    patch.timelineSelectionData = null
+    patch.timelineSelectionLoading = false
+    patch.timelineSelectionError = null
+    patch.timelineSelectionSnapshot = null
+    patch.timelineSelectionKey = null
+    patch.timelineSelectionFocusRow = null
     setState(patch)
     persistPrefs()
     void loadDashboard(false)
@@ -1427,13 +1680,59 @@ export const dashboardActions = {
   // Timeline
   async setTimelineRange(range: TimelineRange) {
     if (state.timelineRange === range) return
-    setState({ timelineRange: range, timeline: null, timelineExpandedDispatches: {}, timelineWaterfall: {} })
+    selectionReqSeq += 1
+    setState({
+      timelineRange: range,
+      timeline: null,
+      timelineExpandedDispatches: {},
+      timelineWaterfall: {},
+      timelineSelectMode: false,
+      timelineSelection: null,
+      timelineSelectionData: null,
+      timelineSelectionLoading: false,
+      timelineSelectionError: null,
+      timelineSelectionSnapshot: null,
+      timelineSelectionKey: null,
+      timelineSelectionFocusRow: null
+    })
     await loadTimeline()
   },
 
   setTimelineZoom(z: number) {
     setState({ timelineZoom: z })
   },
+
+  setTimelineSelectMode(on: boolean) {
+    setState({ timelineSelectMode: on })
+  },
+
+  applyTimelineSelection(start: number, end: number) {
+    return applyTimelineSelection(start, end)
+  },
+
+  refreshTimelineSelectionGranularity() {
+    return refreshTimelineSelectionGranularity()
+  },
+
+  clearTimelineSelection() {
+    selectionReqSeq += 1
+    setState({
+      timelineSelectMode: false,
+      timelineSelection: null,
+      timelineSelectionData: null,
+      timelineSelectionLoading: false,
+      timelineSelectionError: null,
+      timelineSelectionSnapshot: null,
+      timelineSelectionKey: null,
+      timelineSelectionFocusRow: null
+    })
+  },
+
+  locateSelectionPeak() {
+    return locateSelectionPeak()
+  },
+
+  submitSelectionAnalysis,
 
   clearTimelineFocus() {
     setState({ timelineFocus: null })

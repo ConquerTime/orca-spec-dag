@@ -263,10 +263,14 @@ function defaultPromptFor(questionType: AnalysisQuestionType, question: string |
 function sanitizeScopeRef(raw: unknown): AnalysisScopeRef | null {
   if (!isObject(raw)) return null
   const kind = asString(raw.kind)
-  if (kind !== 'requirement' && kind !== 'run' && kind !== 'task' && kind !== 'dispatch') return null
+  if (kind !== 'requirement' && kind !== 'run' && kind !== 'task' && kind !== 'dispatch' && kind !== 'selection') return null
   const pick = (key: string, max = 160): string | null => {
     const v = asString(raw[key])
     return v ? sanitizeText(v, max) : null
+  }
+  const num = (key: string): number | null => {
+    const v = raw[key]
+    return typeof v === 'number' && Number.isFinite(v) ? v : null
   }
   return {
     kind,
@@ -277,7 +281,9 @@ function sanitizeScopeRef(raw: unknown): AnalysisScopeRef | null {
     dispatchId: pick('dispatchId'),
     entityKind: raw.entityKind === 'project' || raw.entityKind === 'bot' ? raw.entityKind : null,
     botName: pick('botName'),
-    projectKey: pick('projectKey')
+    projectKey: pick('projectKey'),
+    windowStart: num('windowStart'),
+    windowEnd: num('windowEnd')
   }
 }
 
@@ -308,6 +314,8 @@ function notBoundScope(inputScope: AnalysisScopeRef | null, input: AnalysisChatI
     runId: inputScope?.runId ?? null,
     taskId: inputScope?.taskId ?? null,
     dispatchId: inputScope?.dispatchId ?? null,
+    windowStart: inputScope?.windowStart ?? null,
+    windowEnd: inputScope?.windowEnd ?? null,
     snapshotId: asString(input.snapshotId) ?? null,
     revision: typeof input.revision === 'number' && Number.isFinite(input.revision) ? Math.floor(input.revision) : null,
     dataVersion: null,
@@ -324,6 +332,8 @@ function frozenScopeFromMeta(meta: SnapshotMeta): AnalysisFrozenScope {
     runId: meta.scope.runId,
     taskId: meta.scope.taskId,
     dispatchId: meta.scope.dispatchId,
+    windowStart: meta.scope.selection?.start ?? null,
+    windowEnd: meta.scope.selection?.end ?? null,
     snapshotId: meta.snapshotId,
     revision: meta.versions.revision,
     dataVersion: meta.versions.dataVersion,
