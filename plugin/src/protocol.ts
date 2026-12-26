@@ -1146,6 +1146,11 @@ export type SnapshotScopeRequest = {
   dispatchId?: string | null
   range?: TimelineRange
   timezone?: string | null
+  /**
+   * Verified analysis/caller session allowed to read trace metadata and evidence snippets
+   * bound to this snapshot. Stored separately from the snapshot meta and never returned in refs.
+   */
+  authorizedSessionId?: string | null
 }
 
 export type SnapshotCreateInput = SnapshotScopeRequest
@@ -1312,7 +1317,161 @@ export type SnapshotTurnsData = {
   turns: SnapshotTurnItem[]
 }
 
-export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns'
+export type SnapshotTraceKind = 'tool' | 'error' | 'compaction' | 'model_activity'
+
+export type SnapshotTraceEventState =
+  | 'paired'
+  | 'open'
+  | 'missing_return'
+  | 'orphan_return'
+  | 'point'
+  | 'interval'
+
+export type SnapshotTraceConfidence = 'observed' | 'estimated'
+
+export type SnapshotCompactionDetail = {
+  trigger: string | null
+  preTokens: number | null
+  postTokens: number | null
+}
+
+export type SnapshotTraceEvent = {
+  eventId: string
+  /** Opaque reference bound to snapshot, session, object, selection and source version. Never a credential. */
+  evidenceRef: string | null
+  kind: SnapshotTraceKind
+  provider: string
+  sessionId: string
+  dispatchId: string | null
+  turnId: string | null
+  callId: string | null
+  toolFamily: string | null
+  toolName: string | null
+  state: SnapshotTraceEventState
+  outcome: 'ok' | 'error' | 'unknown' | null
+  confidence: SnapshotTraceConfidence
+  basis: string
+  at: number | null
+  start: number | null
+  end: number | null
+  durationSec: number | null
+  usageTurnId: string | null
+  errorClass: string | null
+  compaction: SnapshotCompactionDetail | null
+  missing: boolean
+  reason: string | null
+  sourceVersion: string | null
+}
+
+export type SnapshotTraceGap = {
+  code: string
+  message: string
+  provider?: string | null
+  sessionId?: string | null
+  dispatchId?: string | null
+  count?: number
+  knownTokens?: number | null
+}
+
+export type SnapshotTraceFilters = {
+  sessionId: string | null
+  dispatchId: string | null
+  kinds: SnapshotTraceKind[]
+  turnId: string | null
+  aroundTs: number | null
+  radiusSec: number | null
+  windowStart: number | null
+  windowEnd: number | null
+}
+
+export type SnapshotTraceData = {
+  events: SnapshotTraceEvent[]
+  gaps: SnapshotTraceGap[]
+  filters: SnapshotTraceFilters
+  access: 'verified' | 'unverified'
+}
+
+export type SnapshotEvidenceSelectionInput = {
+  dispatchId?: string | null
+  turnId?: string | null
+  windowStart?: number | null
+  windowEnd?: number | null
+}
+
+export type SnapshotEvidenceSnippet = {
+  text: string
+  chars: number
+  maxChars: number
+  truncated: boolean
+  redacted: boolean
+  lineStart: number
+  lineEnd: number
+}
+
+export type SnapshotEvidenceBindingView = {
+  sessionId: string
+  dispatchId: string | null
+  turnId: string | null
+  objectKey: string
+  sourceVersion: string
+  selection: {
+    dispatchId: string | null
+    turnId: string | null
+    windowStart: number | null
+    windowEnd: number | null
+  }
+}
+
+export type SnapshotEvidenceStatus = 'ok' | 'denied' | 'expired' | 'not_found' | 'unavailable'
+
+export type SnapshotEvidenceData = {
+  ref: string
+  status: SnapshotEvidenceStatus
+  available: boolean
+  reason: string
+  snippet: SnapshotEvidenceSnippet | null
+  known: SnapshotTraceEvent | null
+  binding: SnapshotEvidenceBindingView | null
+  gaps: SnapshotTraceGap[]
+  maxChars: number
+}
+
+/** Stored in the private index only: structural locator + sanitized event metadata, never raw text. */
+export type SnapshotEvidenceBindingRow = {
+  ref: string
+  eventId: string
+  kind: SnapshotTraceKind
+  provider: string
+  sessionId: string
+  dispatchId: string | null
+  turnId: string | null
+  objectKey: string
+  scopeKind: SnapshotScopeKind
+  sourceVersion: string
+  fileIndex: number
+  fileVersion: string
+  lineStart: number
+  lineEnd: number
+  selection: {
+    dispatchId: string | null
+    turnId: string | null
+    windowStart: number | null
+    windowEnd: number | null
+  }
+  event: SnapshotTraceEvent
+}
+
+export type SnapshotTraceSessionRecord = {
+  sessionId: string
+  dispatchId: string | null
+  runId: string | null
+  provider: string
+  sourceVersion: string | null
+  status: 'indexed' | 'unavailable' | 'unsupported'
+  reason: string | null
+}
+
+export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns' | 'trace' | 'evidence'
 
 export type SnapshotPageInfo = {
   kind: SnapshotQueryKind
@@ -1335,9 +1494,26 @@ export type SnapshotQueryInput = {
   limit?: number
   cursor?: string | null
   dispatchId?: string | null
+  /** Verified caller identity bound to the snapshot grant; required for trace/evidence reads. */
+  requesterSessionId?: string | null
+  sessionId?: string | null
+  turnId?: string | null
+  kinds?: SnapshotTraceKind[] | null
+  aroundTs?: number | null
+  radiusSec?: number | null
+  windowStart?: number | null
+  windowEnd?: number | null
+  ref?: string | null
+  selection?: SnapshotEvidenceSelectionInput | null
+  maxChars?: number | null
 }
 
-export type SnapshotQueryData = SnapshotSummaryData | SnapshotTasksData | SnapshotTurnsData
+export type SnapshotQueryData =
+  | SnapshotSummaryData
+  | SnapshotTasksData
+  | SnapshotTurnsData
+  | SnapshotTraceData
+  | SnapshotEvidenceData
 
 export type SnapshotQueryResponse<T extends SnapshotQueryData = SnapshotQueryData> = {
   meta: SnapshotMeta

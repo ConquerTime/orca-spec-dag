@@ -20,6 +20,7 @@ import {
   type NodeStatus,
   type PluginSettings,
   type RequirementTimeMetrics,
+  type SnapshotEvidenceBindingRow,
   type SnapshotMissingReason,
   type SnapshotResolvedScope,
   type SnapshotScopeRequest,
@@ -27,6 +28,9 @@ import {
   type SnapshotTaskDependency,
   type SnapshotTaskDispatch,
   type SnapshotTaskItem,
+  type SnapshotTraceEvent,
+  type SnapshotTraceGap,
+  type SnapshotTraceSessionRecord,
   type SnapshotTurnItem,
   type SnapshotWorkerRunUsage,
   type TimeMetrics,
@@ -45,10 +49,12 @@ import {
 } from './timeStats.ts'
 import {
   type DispatchTokenMetric,
+  type SessionTraceSource,
   type TokenCollectionResult,
   type TokenEvent
 } from './tokenTailer.ts'
 import { computeTimelineTokenUsage } from './tokenUsage.ts'
+import { buildTraceIndex } from './traceEvidence.ts'
 
 const round1 = (v: number): number => Math.round(v * 10) / 10
 
@@ -414,6 +420,8 @@ type BuildContext = {
   settings: PluginSettings
   nowSec: number
   timezone?: string | null
+  /** In-memory raw session sources used to build the restricted trace index; never persisted raw. */
+  traceSources?: Map<string, SessionTraceSource>
 }
 
 /** Build the complete fixed-scope snapshot payload without touching SQLite. */
@@ -427,6 +435,10 @@ export function buildSnapshotData(opts: BuildContext): {
   summary: SnapshotSummaryData
   tasks: SnapshotTaskItem[]
   turns: SnapshotTurnItem[]
+  trace: SnapshotTraceEvent[]
+  traceGaps: SnapshotTraceGap[]
+  evidence: SnapshotEvidenceBindingRow[]
+  traceSessions: SnapshotTraceSessionRecord[]
 } {
   const request = opts.scope
   const nowSec = Math.round(opts.nowSec)
@@ -1010,6 +1022,17 @@ export function buildSnapshotData(opts: BuildContext): {
     ...summaryCore,
     versions
   }
+  const traceBuilt = opts.traceSources
+    ? buildTraceIndex({
+        scope,
+        dispatches,
+        tokenResult: opts.tokenResult,
+        traceSources: opts.traceSources,
+        windowStart,
+        windowEnd,
+        nowSec
+      })
+    : { events: [], gaps: [], evidence: [], sessions: [] }
   return {
     scope,
     tz,
@@ -1019,6 +1042,10 @@ export function buildSnapshotData(opts: BuildContext): {
     dataVersion,
     summary,
     tasks: taskItems,
-    turns
+    turns,
+    trace: traceBuilt.events,
+    traceGaps: traceBuilt.gaps,
+    evidence: traceBuilt.evidence,
+    traceSessions: traceBuilt.sessions
   }
 }

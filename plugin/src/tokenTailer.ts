@@ -4,7 +4,7 @@
 // and global cross-Run deduplication by dispatchId + sessionId.
 
 import { createHash } from 'node:crypto'
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import type { StoragePort } from './githubSync.ts'
@@ -125,6 +125,22 @@ export type CoordinatorTokenMetric = {
   extendedToAsOf?: boolean
   events?: TokenEvent[]
   gapReason?: CoordinatorGapReason | null
+}
+
+export type SessionTraceSourceFile = {
+  /** Content fingerprint; raw text stays in memory only and is never written to the index. */
+  version: string
+  content: string
+}
+
+export type SessionTraceSource = {
+  sessionId: string
+  provider: string
+  available: boolean
+  reason: 'missing_session_record' | 'missing_source_file' | 'read_error' | 'unsupported_provider' | null
+  /** Session-level source version over the ordered file fingerprints. */
+  version: string | null
+  files: SessionTraceSourceFile[]
 }
 
 export type TokenCollectionResult = {
@@ -633,6 +649,84 @@ export class TokenTailer {
     this.scanned = { claude: false, codex: false, agy: false, omp: false }
     this.fileTailer.clear()
     this.l2Cache = null
+  }
+
+  /**
+   * Resolve raw session logs for restricted evidence queries. Reads source content into memory and
+   * returns content fingerprints only; callers must never persist paths or raw text into the index.
+   */
+  readTraceSources(sessionIds: string[]): Map<string, SessionTraceSource> {
+    const out = new Map<string, SessionTraceSource>()
+    const unique = [...new Set(sessionIds.filter(Boolean))]
+    const records = this.lookupSessionRecords(unique)
+    for (const sessionId of unique) {
+      const rec = records.get(sessionId)
+      if (!rec) {
+        out.set(sessionId, {
+          sessionId,
+          provider: 'unknown',
+          available: false,
+          reason: 'missing_session_record',
+          version: null,
+          files: []
+        })
+        continue
+      }
+      const provider = typeof rec.provider === 'string' && rec.provider ? rec.provider : 'unknown'
+      if (provider !== 'claude' && provider !== 'codex') {
+        out.set(sessionId, {
+          sessionId,
+          provider,
+          available: false,
+          reason: 'unsupported_provider',
+          version: null,
+          files: []
+        })
+        continue
+      }
+      const resolved = this.resolveSessionFiles(rec, true)
+      const paths = resolved.paths.slice().sort()
+      if (paths.length === 0) {
+        out.set(sessionId, {
+          sessionId,
+          provider,
+          available: false,
+          reason: 'missing_source_file',
+          version: null,
+          files: []
+        })
+        continue
+      }
+      const files: SessionTraceSourceFile[] = []
+      let readFailed = false
+      for (const p of paths) {
+        try {
+          const content = readFileSync(p, 'utf8')
+          const version = createHash('sha256').update(content).digest('hex').slice(0, 16)
+          files.push({ version, content })
+        } catch {
+          readFailed = true
+          break
+        }
+      }
+      if (readFailed || files.length === 0) {
+        out.set(sessionId, {
+          sessionId,
+          provider,
+          available: false,
+          reason: 'read_error',
+          version: null,
+          files: []
+        })
+        continue
+      }
+      const version = createHash('sha256')
+        .update(files.map((f) => f.version).join('|'))
+        .digest('hex')
+        .slice(0, 16)
+      out.set(sessionId, { sessionId, provider, available: true, reason: null, version, files })
+    }
+    return out
   }
 
   private async loadL2(storage?: StoragePort): Promise<L2CacheBlob> {

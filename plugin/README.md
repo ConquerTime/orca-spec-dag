@@ -35,14 +35,25 @@
 - 业务库连接保持 `{ readOnly: true }`；私有索引仅存结构 ID、时间、数值用量与固定缺失原因，不存任务正文、绝对路径或密钥。
 - 单次面板响应不超过 500 KiB，推送保持 ≤ 200 KiB；超出阈值时 `snapshot.query` 返回 `nextCursor` 与分页提示。只读 CLI 通过 `--limit` / `--cursor` 使用同一分页逻辑。
 
+### 脱敏工具与压缩证据（trace / evidence）
+
+- `snapshot.query` 新增 `kind: "trace"`：按调用 ID（Claude `tool_use.id` ↔ `tool_result.tool_use_id`，Codex `call_id`）配对往返时间；只有存在返回时给出事件点，未闭合调用只保留起点并标记缺口与 `missing`；错误与上下文压缩保留已知数值；模型活动仅在相邻记录且未跨越用户空闲时按估算生成并带 `confidence: "estimated"` 与 `basis`。工具只有在同一记录携带用量时才关联 `usageTurnId`，不按时间猜测。
+- `snapshot.create` 可绑定 `authorizedSessionId`（单独保存，不写入快照元数据或引用）。`trace` / `evidence` 请求必须携带匹配的 `requesterSessionId`（CLI `--requester`）；未绑定、不匹配或缺少身份时不返回追踪事件与片段，摘要、任务与逐轮用量查询保持原样。
+- 每条追踪事件携带不透明引用 `evidenceRef`，绑定快照版本、获准会话、对象、选区（派发/轮次/窗口）与来源版本（内容指纹）。`evidence` 请求校验身份、范围、选区与来源版本后，才只读回源读取必要的原始行，先脱敏（密钥、授权头、本机绝对路径）再裁剪到 `maxChars` 返回；索引本身不保存原始正文。
+- 伪造引用、跨快照/跨范围、选区不匹配或身份未知时明确拒绝且不返回片段；来源被追加、替换或删除后旧引用标记为失效/不可读，但已知事件数值、缺口与固定快照的摘要/任务/逐轮统计保持不变。
+- 追踪明细优先覆盖 Claude 与 Codex；Antigravity 与 OMP 仅保留基础用量统计，并在 `trace.gaps` 中标注 `provider_trace_unsupported`（含已知 Token 小计），不编造工具或压缩事件。
+- 只读 CLI 提供同结构的 `trace` 与 `evidence` 命令，支持 `--dispatch`、`--session`、`--turn`、`--kind`、`--around`、`--radius`、`--window-start`、`--window-end`、`--ref`、`--max-chars`、`--requester` 及来源根参数（`--orca-dir`、`--claude-root`、`--codex-root`）。模拟宿主 Worker 公共请求/响应与 CLI 输出逐字段一致。
+
 ```bash
-# 只读查询固定快照（summary / tasks / turns；usage 为 turns 别名）
+# 只读查询固定快照（summary / tasks / turns / trace / evidence；usage 为 turns 别名）
 node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --limit 100
 node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId>
+node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --requester <已获准会话> --turn <turnId> --radius 60 --kind tool,error,compaction
+node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --requester <已获准会话> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400 --orca-dir "<orcaAppData>" --claude-root "<claude日志根>" --codex-root "<codex日志根>"
 ```
 
-CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。
+CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。`evidence` 的原生日志根默认继承用户目录，也可用 `--claude-root` / `--codex-root` 覆盖；日志来源始终只读。
 
 ## 本地校验命令
 

@@ -1342,6 +1342,17 @@ export function createWorkerRuntime(
   disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
   disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
 
+  function collectTraceSources(tokenResult: TokenCollectionResult) {
+    const sessionIds = new Set<string>()
+    for (const metric of tokenResult.byDispatch.values()) {
+      if (metric.sessionId) sessionIds.add(metric.sessionId)
+    }
+    for (const metric of tokenResult.byCoordinatorSessionRun.values()) {
+      if (metric.sessionId) sessionIds.add(metric.sessionId)
+    }
+    return tailer.readTraceSources([...sessionIds])
+  }
+
   async function resolveSnapshotContext(input: SnapshotCreateInput) {
     const timezone = input.timezone ?? null
     if (input.kind === 'requirement') {
@@ -1372,7 +1383,8 @@ export function createWorkerRuntime(
         tokenResult: ctx.tokenResult,
         ghGraph: ctx.ghGraph,
         settings,
-        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+        traceSources: collectTraceSources(ctx.tokenResult)
       })
     }
     let runId = input.runId ?? null
@@ -1413,17 +1425,27 @@ export function createWorkerRuntime(
       tokenResult: ctx.tokenResult,
       ghGraph: ctx.ghGraph,
       settings,
-      nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+      traceSources: collectTraceSources(ctx.tokenResult)
     })
   }
 
   disposables.push(
     orca.panels.handle('snapshot.create', async (input) => {
       const built = await resolveSnapshotContext(input)
-      return persistSnapshot(snapshotIndexDir, built)
+      return persistSnapshot(snapshotIndexDir, {
+        ...built,
+        authorizedSessionId: input.authorizedSessionId ?? null
+      })
     })
   )
-  disposables.push(orca.panels.handle('snapshot.query', async (input) => querySnapshot(snapshotIndexDir, input)))
+  disposables.push(
+    orca.panels.handle('snapshot.query', async (input) =>
+      querySnapshot(snapshotIndexDir, input, {
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
+      })
+    )
+  )
   disposables.push(orca.panels.handle('snapshot.status', async () => snapshotIndexStatus(snapshotIndexDir)))
   disposables.push(orca.panels.handle('snapshot.initialize', async () => initializeSnapshotIndex(snapshotIndexDir)))
   disposables.push(orca.panels.handle('snapshot.rebuild', async () => rebuildSnapshotIndex(snapshotIndexDir)))

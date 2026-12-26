@@ -119,9 +119,11 @@ orca plugin install ./plugin --approve
 node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
+node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --requester <已获准会话> --dispatch <dispatchId> --kind tool,error,compaction
+node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --requester <已获准会话> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400 --orca-dir "<orcaAppData>" --claude-root "<claude日志根>" --codex-root "<codex日志根>"
 ```
 
-输出包含时区、数据时间、规则/数据/快照版本、去重用量与缺失原因；过期版本或索引版本不兼容会明确失败并给出初始化提示，不会静默改用新数据。
+输出包含时区、数据时间、规则/数据/快照版本、去重用量与缺失原因；过期版本或索引版本不兼容会明确失败并给出初始化提示，不会静默改用新数据。`trace` 可按 `--turn <turnId>` 或 `--around <秒>` 查询可疑轮次附近的工具、错误、压缩与估算模型活动；`evidence` 校验引用绑定的身份、范围、选区与来源版本后，才从只读来源裁剪并脱敏返回片段，来源变化或不可读时保留已知数值与缺口且不返回片段。
 
 ### 构建面板
 

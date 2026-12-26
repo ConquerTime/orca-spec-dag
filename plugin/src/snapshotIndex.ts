@@ -11,6 +11,9 @@ import {
   SNAPSHOT_RULES_VERSION,
   SNAPSHOT_SCHEMA_VERSION,
   type SnapshotCreateResponse,
+  type SnapshotEvidenceBindingRow,
+  type SnapshotEvidenceData,
+  type SnapshotEvidenceSelectionInput,
   type SnapshotIndexStatus,
   type SnapshotMeta,
   type SnapshotPageInfo,
@@ -20,8 +23,24 @@ import {
   type SnapshotRebuildOutput,
   type SnapshotSummaryData,
   type SnapshotTaskItem,
+  type SnapshotTraceData,
+  type SnapshotTraceEvent,
+  type SnapshotTraceFilters,
+  type SnapshotTraceGap,
+  type SnapshotTraceSessionRecord,
   type SnapshotTurnItem
 } from './protocol.ts'
+import type { SessionTraceSource } from './tokenTailer.ts'
+import {
+  buildTraceAnchorWindow,
+  denialEvidenceData,
+  evidenceDataForMeta,
+  extractEvidenceSnippet,
+  normalizeSnippetMaxChars,
+  normalizeTraceFilters,
+  selectionMatchesBinding,
+  verifyRequesterIdentity
+} from './traceEvidence.ts'
 
 const INDEX_FILENAME = 'specdag-index.sqlite'
 const INDEX_LOCATION_LABEL = 'plugins-data/<pluginKey>/specdag-index.sqlite'
@@ -130,6 +149,58 @@ function createSchema(db: SqliteDatabase): void {
       PRIMARY KEY (snapshot_id, revision, ord)
     );
   `)
+  ensureTraceSchema(db)
+}
+
+const TRACE_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS snapshot_grants (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    authorized_session_id TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision)
+  );
+  CREATE TABLE IF NOT EXISTS snapshot_trace (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    dispatch_id TEXT,
+    at INTEGER,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision, ord)
+  );
+  CREATE TABLE IF NOT EXISTS snapshot_trace_gaps (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision, ord)
+  );
+  CREATE TABLE IF NOT EXISTS snapshot_evidence (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ref TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision, ref)
+  );
+  CREATE TABLE IF NOT EXISTS snapshot_trace_sessions (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    dispatch_id TEXT,
+    run_id TEXT,
+    provider TEXT NOT NULL,
+    source_version TEXT,
+    status TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (snapshot_id, revision, ord)
+  );
+`
+
+function ensureTraceSchema(db: SqliteDatabase): void {
+  db.exec(TRACE_SCHEMA_SQL)
 }
 
 function setMeta(db: SqliteDatabase, key: string, value: string): void {
@@ -175,6 +246,7 @@ function openWritable(indexDir: string): SqliteDatabase {
     db.close()
     throw snapshotError('index_version_incompatible', hint ?? incompatibleHint(null, null), hint ?? undefined)
   }
+  ensureTraceSchema(db)
   return db
 }
 
@@ -243,7 +315,9 @@ export function initializeSnapshotIndex(indexDir: string): SnapshotIndexStatus {
   const dbPath = snapshotIndexDbPath(indexDir)
   const db = openSqlite(dbPath)
   try {
-    db.exec('DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta;')
+    db.exec(
+      'DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS snapshot_grants; DROP TABLE IF EXISTS snapshot_trace; DROP TABLE IF EXISTS snapshot_trace_gaps; DROP TABLE IF EXISTS snapshot_evidence; DROP TABLE IF EXISTS snapshot_trace_sessions;'
+    )
     createSchema(db)
     setMeta(db, 'schema_version', String(SNAPSHOT_SCHEMA_VERSION))
     setMeta(db, 'rules_version', SNAPSHOT_RULES_VERSION)
@@ -267,6 +341,11 @@ export function persistSnapshot(
     summary: SnapshotSummaryData
     tasks: SnapshotTaskItem[]
     turns: SnapshotTurnItem[]
+    trace?: SnapshotTraceEvent[]
+    traceGaps?: SnapshotTraceGap[]
+    evidence?: SnapshotEvidenceBindingRow[]
+    traceSessions?: SnapshotTraceSessionRecord[]
+    authorizedSessionId?: string | null
   }
 ): SnapshotCreateResponse {
   const db = openWritable(indexDir)
@@ -330,6 +409,64 @@ export function persistSnapshot(
       )
       built.turns.forEach((turn, ord) => {
         insertTurn.run(snapshotId, revision, ord, turn.dispatchId, turn.at, JSON.stringify(turn))
+      })
+      const grant =
+        typeof built.authorizedSessionId === 'string' && built.authorizedSessionId.trim()
+          ? built.authorizedSessionId.trim().slice(0, 160)
+          : null
+      if (grant) {
+        db.prepare('INSERT OR REPLACE INTO snapshot_grants (snapshot_id, revision, authorized_session_id) VALUES (?, ?, ?)').run(
+          snapshotId,
+          revision,
+          grant
+        )
+      }
+      const insertTrace = db.prepare(
+        `INSERT INTO snapshot_trace (snapshot_id, revision, ord, session_id, dispatch_id, at, kind, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      ;(built.trace ?? []).forEach((event, ord) => {
+        insertTrace.run(
+          snapshotId,
+          revision,
+          ord,
+          event.sessionId,
+          event.dispatchId,
+          event.at ?? event.start ?? event.end,
+          event.kind,
+          JSON.stringify(event)
+        )
+      })
+      const insertGap = db.prepare(
+        `INSERT INTO snapshot_trace_gaps (snapshot_id, revision, ord, payload_json) VALUES (?, ?, ?, ?)`
+      )
+      ;(built.traceGaps ?? []).forEach((gap, ord) => {
+        insertGap.run(snapshotId, revision, ord, JSON.stringify(gap))
+      })
+      const insertEvidence = db.prepare(
+        `INSERT OR REPLACE INTO snapshot_evidence (snapshot_id, revision, ref, payload_json) VALUES (?, ?, ?, ?)`
+      )
+      ;(built.evidence ?? []).forEach((binding) => {
+        insertEvidence.run(snapshotId, revision, binding.ref, JSON.stringify(binding))
+      })
+      const insertSession = db.prepare(
+        `INSERT INTO snapshot_trace_sessions
+          (snapshot_id, revision, ord, session_id, dispatch_id, run_id, provider, source_version, status, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      ;(built.traceSessions ?? []).forEach((session, ord) => {
+        insertSession.run(
+          snapshotId,
+          revision,
+          ord,
+          session.sessionId,
+          session.dispatchId,
+          session.runId,
+          session.provider,
+          session.sourceVersion,
+          session.status,
+          session.reason
+        )
       })
       db.exec('COMMIT')
       return { meta, index: snapshotIndexStatus(indexDir) }
@@ -396,6 +533,49 @@ function finalizeBytes<T extends SnapshotQueryResponse>(response: T): T {
   return final
 }
 
+function paginateTrace(opts: {
+  meta: SnapshotMeta
+  events: SnapshotTraceEvent[]
+  gaps: SnapshotTraceGap[]
+  filters: SnapshotTraceFilters
+  access: 'verified' | 'unverified'
+  input: SnapshotQueryInput
+}): SnapshotQueryResponse {
+  const limit = normalizeLimit(opts.input.limit)
+  const offset = parseCursor(opts.input.cursor)
+  const total = opts.events.length
+  const capped = opts.events.slice(offset, offset + limit)
+  const emptyData: SnapshotTraceData = { events: [], gaps: opts.gaps, filters: opts.filters, access: opts.access }
+  const basePage = buildPage('trace', limit, offset, 0, total)
+  const baseBytes = jsonBytes({ meta: opts.meta, kind: 'trace', page: basePage, data: emptyData })
+  const chosen: SnapshotTraceEvent[] = []
+  let extra = 0
+  for (const event of capped) {
+    const itemBytes = jsonBytes(event)
+    const nextExtra = extra + (chosen.length > 0 ? 1 : 0) + itemBytes
+    if (chosen.length > 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) break
+    if (chosen.length === 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) {
+      throw snapshotError(
+        'response_too_large',
+        '单条记录超过 500 KiB 响应预算，无法分页返回；请缩小范围或升级索引格式。'
+      )
+    }
+    chosen.push(event)
+    extra = nextExtra
+  }
+  const page = buildPage('trace', limit, offset, chosen.length, total)
+  const response = finalizeBytes({
+    meta: opts.meta,
+    kind: 'trace',
+    page,
+    data: { events: chosen, gaps: opts.gaps, filters: opts.filters, access: opts.access } satisfies SnapshotTraceData
+  } as SnapshotQueryResponse)
+  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+    throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
+  }
+  return response
+}
+
 function paginateItems<T>(opts: {
   meta: SnapshotMeta
   kind: 'tasks' | 'turns'
@@ -438,15 +618,110 @@ function paginateItems<T>(opts: {
   return response
 }
 
+export type SnapshotQueryOptions = {
+  /** Resolve raw session sources for restricted evidence reads; paths/content stay in memory. */
+  readTraceSources?: (sessionIds: string[]) => Map<string, SessionTraceSource>
+}
+
+function readGrant(db: SqliteDatabase, snapshotId: string, revision: number): string | null {
+  try {
+    const row = db
+      .prepare('SELECT authorized_session_id FROM snapshot_grants WHERE snapshot_id = ? AND revision = ?')
+      .get(snapshotId, revision)
+    const value = row ? String(row.authorized_session_id ?? '').trim() : ''
+    return value || null
+  } catch {
+    return null
+  }
+}
+
+function readStoredTraceGaps(db: SqliteDatabase, snapshotId: string, revision: number): SnapshotTraceGap[] {
+  try {
+    const rows = db
+      .prepare('SELECT payload_json FROM snapshot_trace_gaps WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, revision)
+    return rows.map((r) => JSON.parse(String(r.payload_json)) as SnapshotTraceGap)
+  } catch {
+    return []
+  }
+}
+
+function readStoredTraceEvents(db: SqliteDatabase, snapshotId: string, revision: number): SnapshotTraceEvent[] {
+  try {
+    const rows = db
+      .prepare('SELECT payload_json FROM snapshot_trace WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, revision)
+    return rows.map((r) => JSON.parse(String(r.payload_json)) as SnapshotTraceEvent)
+  } catch {
+    return []
+  }
+}
+
+function readStoredTraceSessions(
+  db: SqliteDatabase,
+  snapshotId: string,
+  revision: number
+): Array<{ sessionId: string; dispatchId: string | null }> {
+  try {
+    const rows = db
+      .prepare('SELECT session_id, dispatch_id FROM snapshot_trace_sessions WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, revision)
+    return rows.map((r) => ({
+      sessionId: String(r.session_id ?? ''),
+      dispatchId: r.dispatch_id === null || r.dispatch_id === undefined ? null : String(r.dispatch_id)
+    }))
+  } catch {
+    return []
+  }
+}
+
+function readStoredTurns(db: SqliteDatabase, snapshotId: string, revision: number): SnapshotTurnItem[] {
+  try {
+    const rows = db
+      .prepare('SELECT payload_json FROM snapshot_turns WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, revision)
+    return rows.map((r) => JSON.parse(String(r.payload_json)) as SnapshotTurnItem)
+  } catch {
+    return []
+  }
+}
+
+function readStoredEvidenceBinding(
+  db: SqliteDatabase,
+  snapshotId: string,
+  revision: number,
+  ref: string
+): SnapshotEvidenceBindingRow | null {
+  try {
+    const row = db
+      .prepare('SELECT payload_json FROM snapshot_evidence WHERE snapshot_id = ? AND revision = ? AND ref = ?')
+      .get(snapshotId, revision, ref)
+    if (!row) return null
+    return JSON.parse(String(row.payload_json)) as SnapshotEvidenceBindingRow
+  } catch {
+    return null
+  }
+}
+
+function singleEvidenceResponse(meta: SnapshotMeta, data: SnapshotEvidenceData): SnapshotQueryResponse {
+  const page = buildPage('evidence', 1, 0, 1, 1)
+  const response = finalizeBytes({ meta, kind: 'evidence', page, data } as SnapshotQueryResponse)
+  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+    throw snapshotError('response_too_large', '证据响应超过 500 KiB 预算，无法返回。')
+  }
+  return response
+}
+
 export async function querySnapshot(
   indexDir: string,
-  input: SnapshotQueryInput
+  input: SnapshotQueryInput,
+  options?: SnapshotQueryOptions
 ): Promise<SnapshotQueryResponse> {
   const snapshotId = typeof input?.snapshotId === 'string' ? input.snapshotId.trim() : ''
   if (!snapshotId) throw snapshotError('invalid_params', '缺少快照标识 snapshotId')
   const kind = input?.kind
-  if (kind !== 'summary' && kind !== 'tasks' && kind !== 'turns') {
-    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks 或 turns')
+  if (kind !== 'summary' && kind !== 'tasks' && kind !== 'turns' && kind !== 'trace' && kind !== 'evidence') {
+    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks、turns、trace 或 evidence')
   }
   const revision = input?.revision
   if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) {
@@ -485,6 +760,216 @@ export async function querySnapshot(
       const items = rows.map((r) => JSON.parse(String(r.payload_json)) as SnapshotTaskItem)
       return paginateItems({ meta, kind: 'tasks', items, input })
     }
+    if (kind === 'trace') {
+      const filters = normalizeTraceFilters({
+        sessionId: input.sessionId,
+        dispatchId: input.dispatchId,
+        kinds: input.kinds,
+        turnId: input.turnId,
+        aroundTs: input.aroundTs,
+        radiusSec: input.radiusSec,
+        windowStart: input.windowStart,
+        windowEnd: input.windowEnd
+      })
+      const grant = readGrant(db, snapshotId, storedRevision)
+      const identity = verifyRequesterIdentity(input.requesterSessionId, grant)
+      if (!identity.ok) {
+        return paginateTrace({
+          meta,
+          events: [],
+          gaps: [
+            {
+              code: identity.reason,
+              message:
+                identity.reason === 'identity_not_bound'
+                  ? '该快照未绑定可验证的调用会话，仅开放摘要/任务/逐轮数据，不开放追踪与证据'
+                  : '调用会话身份未验证，不返回追踪或证据片段'
+            }
+          ],
+          filters,
+          access: 'unverified',
+          input
+        })
+      }
+      const scope = meta.scope
+      const storedGaps = readStoredTraceGaps(db, snapshotId, storedRevision)
+      const allEvents = readStoredTraceEvents(db, snapshotId, storedRevision)
+      const crossWindow =
+        (filters.windowStart !== null && scope.windowStart !== null && filters.windowStart < scope.windowStart) ||
+        (filters.windowEnd !== null && scope.windowEnd !== null && filters.windowEnd > scope.windowEnd)
+      if (crossWindow) {
+        return paginateTrace({
+          meta,
+          events: [],
+          gaps: [...storedGaps, { code: 'cross_scope_window', message: '查询窗口超出固定范围，不返回范围外追踪事件' }],
+          filters,
+          access: 'verified',
+          input
+        })
+      }
+      const sessions = readStoredTraceSessions(db, snapshotId, storedRevision)
+      let anchorSession: string | null = null
+      let start: number | null = filters.windowStart
+      let end: number | null = filters.windowEnd
+      const extraGaps: SnapshotTraceGap[] = []
+      if (filters.turnId !== null || filters.aroundTs !== null) {
+        const turns = filters.turnId
+          ? readStoredTurns(db, snapshotId, storedRevision).map((t) => ({
+              turnId: t.turnId,
+              dispatchId: t.dispatchId,
+              at: t.at
+            }))
+          : []
+        const anchor = buildTraceAnchorWindow({ filters, turns, bindingSessions: sessions })
+        if (anchor.gap) extraGaps.push(anchor.gap)
+        anchorSession = anchor.sessionId
+        start = anchor.start
+        end = anchor.end
+      }
+      const effectiveSession = filters.sessionId ?? anchorSession
+      const filtered = allEvents.filter((event) => {
+        if (effectiveSession !== null && event.sessionId !== effectiveSession) return false
+        if (filters.dispatchId !== null && event.dispatchId !== filters.dispatchId) return false
+        if (filters.kinds.length > 0 && !filters.kinds.includes(event.kind)) return false
+        const linkedTurn = filters.turnId !== null && event.turnId === filters.turnId
+        if (linkedTurn) return true
+        if (start === null && end === null) return true
+        const eventTime = event.at ?? event.start ?? event.end
+        if (eventTime === null) return false
+        if (start !== null && eventTime < start) return false
+        if (end !== null && eventTime >= end) return false
+        return true
+      })
+      return paginateTrace({
+        meta,
+        events: filtered,
+        gaps: [...storedGaps, ...extraGaps],
+        filters: { ...filters, sessionId: effectiveSession },
+        access: 'verified',
+        input
+      })
+    }
+    if (kind === 'evidence') {
+      const maxChars = normalizeSnippetMaxChars(input.maxChars)
+      const ref = typeof input.ref === 'string' ? input.ref.trim() : ''
+      if (!ref) throw snapshotError('invalid_params', '证据查询缺少引用 ref')
+      const grant = readGrant(db, snapshotId, storedRevision)
+      const identity = verifyRequesterIdentity(input.requesterSessionId, grant)
+      if (!identity.ok) {
+        return singleEvidenceResponse(meta, denialEvidenceData(ref, 'denied', identity.reason, maxChars))
+      }
+      const binding = readStoredEvidenceBinding(db, snapshotId, storedRevision, ref)
+      if (!binding) {
+        return singleEvidenceResponse(meta, denialEvidenceData(ref, 'not_found', 'ref_not_found', maxChars))
+      }
+      if (binding.dispatchId !== null) {
+        if (!meta.scope.dispatchIds.includes(binding.dispatchId)) {
+          return singleEvidenceResponse(meta, denialEvidenceData(ref, 'denied', 'cross_scope_dispatch', maxChars))
+        }
+      } else if (binding.scopeKind !== meta.scope.kind) {
+        return singleEvidenceResponse(meta, denialEvidenceData(ref, 'denied', 'cross_scope_object', maxChars))
+      }
+      const sessions = readStoredTraceSessions(db, snapshotId, storedRevision)
+      if (!sessions.some((s) => s.sessionId === binding.sessionId)) {
+        return singleEvidenceResponse(meta, denialEvidenceData(ref, 'denied', 'cross_scope_session', maxChars))
+      }
+      const selection: SnapshotEvidenceSelectionInput = input.selection ?? {
+        dispatchId: input.dispatchId ?? null,
+        turnId: input.turnId ?? null,
+        windowStart: input.windowStart ?? null,
+        windowEnd: input.windowEnd ?? null
+      }
+      const match = selectionMatchesBinding({
+        binding,
+        selection,
+        scope: meta.scope,
+        requestWindowStart: input.windowStart,
+        requestWindowEnd: input.windowEnd,
+        requestDispatchId: input.dispatchId
+      })
+      if (!match.ok) {
+        return singleEvidenceResponse(meta, denialEvidenceData(ref, 'denied', match.reason, maxChars))
+      }
+      const includeBinding = true
+      const unreadable = (reason: string): SnapshotQueryResponse =>
+        singleEvidenceResponse(
+          meta,
+          evidenceDataForMeta({
+            binding,
+            status: 'unavailable',
+            reason,
+            snippet: null,
+            gaps: [{ code: 'evidence_source_unavailable', message: '来源不可读，保留已知事件数值与缺口，不返回原始片段', sessionId: binding.sessionId, dispatchId: binding.dispatchId }],
+            maxChars,
+            includeBinding
+          })
+        )
+      if (!options?.readTraceSources) {
+        return unreadable('source_reader_unavailable')
+      }
+      const sources = options.readTraceSources([binding.sessionId])
+      const source = sources.get(binding.sessionId)
+      if (!source || !source.available || source.files.length === 0) {
+        return unreadable(source?.reason ?? 'source_unavailable')
+      }
+      if (source.version !== binding.sourceVersion) {
+        return singleEvidenceResponse(
+          meta,
+          evidenceDataForMeta({
+            binding,
+            status: 'expired',
+            reason: 'source_changed',
+            snippet: null,
+            gaps: [{ code: 'evidence_expired', message: '来源版本已变化，旧引用失效，不返回片段；已知事件数值保留', sessionId: binding.sessionId, dispatchId: binding.dispatchId }],
+            maxChars,
+            includeBinding
+          })
+        )
+      }
+      const snippetResult = extractEvidenceSnippet({
+        files: source.files,
+        fileIndex: binding.fileIndex,
+        fileVersion: binding.fileVersion,
+        lineStart: binding.lineStart,
+        lineEnd: binding.lineEnd,
+        maxChars
+      })
+      if (!snippetResult.ok) {
+        const data =
+          snippetResult.status === 'expired'
+            ? evidenceDataForMeta({
+                binding,
+                status: 'expired',
+                reason: snippetResult.reason,
+                snippet: null,
+                gaps: [{ code: 'evidence_expired', message: '来源内容与固定版本不一致，旧引用失效，不返回片段；已知事件数值保留', sessionId: binding.sessionId, dispatchId: binding.dispatchId }],
+                maxChars,
+                includeBinding
+              })
+            : evidenceDataForMeta({
+                binding,
+                status: 'unavailable',
+                reason: snippetResult.reason,
+                snippet: null,
+                gaps: [{ code: 'evidence_source_unavailable', message: '来源文件不可读，保留已知事件数值与缺口，不返回片段', sessionId: binding.sessionId, dispatchId: binding.dispatchId }],
+                maxChars,
+                includeBinding
+              })
+        return singleEvidenceResponse(meta, data)
+      }
+      return singleEvidenceResponse(
+        meta,
+        evidenceDataForMeta({
+          binding,
+          status: 'ok',
+          reason: 'ok',
+          snippet: snippetResult.snippet,
+          gaps: [],
+          maxChars,
+          includeBinding
+        })
+      )
+    }
     const dispatchId = typeof input.dispatchId === 'string' && input.dispatchId.trim() ? input.dispatchId.trim() : null
     const rows = dispatchId
       ? db
@@ -518,7 +1003,9 @@ export function rebuildSnapshotIndex(indexDir: string): SnapshotRebuildOutput {
     const cleared = Number(countRow?.c ?? 0)
     db.exec('BEGIN IMMEDIATE')
     try {
-      db.exec('DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots;')
+      db.exec(
+        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_grants; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions;'
+      )
       db.prepare("UPDATE meta SET value = '0' WHERE key = 'snapshot_seq'").run()
       db.exec('COMMIT')
     } catch (error) {
