@@ -29,6 +29,23 @@ import {
 } from './evidenceHarness.ts'
 
 const VALID_PANEL_CALLER = { panel: 'spec-dag' } as const
+const FIXED_NOW_MS = Date.UTC(2026, 11, 25, 9, 50, 0)
+
+type TestClock = { setTime(epochMs: number): void; restore(): void }
+
+function pinTestClock(epochMs: number): TestClock {
+  const originalNow = Date.now
+  let current = epochMs
+  Date.now = () => current
+  return {
+    setTime(next) {
+      current = next
+    },
+    restore() {
+      Date.now = originalNow
+    }
+  }
+}
 
 type Handler = (input: unknown, context: unknown) => unknown
 
@@ -533,6 +550,9 @@ test('creator panel binding fails closed on stale versions, tampered scope/dataV
   const env = evidenceFixture()
   if (!env) return
   let mounted = await mountContextWorker(env)
+  // Pin the test clock so asOf/dataVersion stay fixed and the rebuild-recreated snapshot
+  // keeps the same deterministic snapshotId even if a real second boundary passes.
+  const clock = pinTestClock(FIXED_NOW_MS)
   try {
     const ctxA = panelContext('panel-A')
     const ctxB = panelContext('panel-B')
@@ -671,6 +691,7 @@ test('creator panel binding fails closed on stale versions, tampered scope/dataV
     assert.equal(restartSeq.data.access, 'unverified')
     assert.ok(restartSeq.data.gaps.some((g) => g.code === 'panel_not_bound'))
   } finally {
+    clock.restore()
     await mounted.worker.deactivate()
     mounted.runtimeHolder.current?.dispose()
     rmSync(env.root, { recursive: true, force: true })
@@ -922,11 +943,14 @@ test('snapshot rebuild/initialize and worker dispose invalidate in-flight create
   if (!env) return
   const barrier = createAsyncBarrier()
   let mounted = await mountContextWorker(env, { asyncBarrier: barrier })
+  const clock = pinTestClock(FIXED_NOW_MS)
   try {
     const ctx = panelContext('panel-rebuild')
     const rebuildGate = barrier.arm()
     const rebuildPending = mounted.invoke<CreatedSnapshot>('snapshot.create', RUN_SCOPE, ctx)
     await rebuildGate.hit
+    // Advance across a real second boundary while the old request is still in flight.
+    clock.setTime(FIXED_NOW_MS + 5000)
     await mounted.invoke('snapshot.rebuild', {}, ctx)
     rebuildGate.release()
     await assert.rejects(() => rebuildPending, isStaleSnapshotCreate)
@@ -982,6 +1006,7 @@ test('snapshot rebuild/initialize and worker dispose invalidate in-flight create
     await assert.rejects(() => disposePending, isStaleSnapshotCreate)
     assert.equal(readSnapshotCount(env), 1)
   } finally {
+    clock.restore()
     await mounted.worker.deactivate()
     mounted.runtimeHolder.current?.dispose()
     rmSync(env.root, { recursive: true, force: true })
