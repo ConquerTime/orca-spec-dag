@@ -45,7 +45,7 @@ import {
   type DispatchTokenMetric,
   type TokenCollectionResult
 } from './tokenTailer.ts'
-import { computeTimeMetrics, toTimedDispatchInput } from './timeStats.ts'
+import { computeRequirementDurations, computeTimeMetrics, toTimedDispatchInput } from './timeStats.ts'
 
 const SPEC_COLORS = [
   '#3B82F6', // blue
@@ -924,8 +924,10 @@ export function projectSpecDashboard(opts: {
   availableRuns: RunOption[]
   settings: PluginSettings
   freshness: SyncFreshness
+  nowSec?: number
 }): DashboardPayload {
   const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
+  const nowSec = opts.nowSec ?? Date.now() / 1000
 
   // Map every GitHub sub-issue number -> owning specKey (for cross-Spec dependency resolution)
   const issueToSpecKey = new Map<number, string>()
@@ -1167,7 +1169,7 @@ export function projectSpecDashboard(opts: {
           },
           reworkCount,
           maxTurns,
-          time: timeMetricsForDispatches(allDs, globalReworkDispatchIds)
+          time: timeMetricsForDispatches(allDs, globalReworkDispatchIds, nowSec)
         })
       }
 
@@ -1237,7 +1239,7 @@ export function projectSpecDashboard(opts: {
           reworkCount,
           maxTurns,
           isSpecLevelSlot: true,
-          time: timeMetricsForDispatches(slotAllDs, globalReworkDispatchIds)
+          time: timeMetricsForDispatches(slotAllDs, globalReworkDispatchIds, nowSec)
         })
       }
     } else {
@@ -1286,7 +1288,7 @@ export function projectSpecDashboard(opts: {
           },
           reworkCount: cls?.isRework ? 1 : 0,
           maxTurns: turns,
-          time: timeMetricsForDispatches(ds, globalReworkDispatchIds)
+          time: timeMetricsForDispatches(ds, globalReworkDispatchIds, nowSec)
         })
       }
     }
@@ -1334,6 +1336,17 @@ export function projectSpecDashboard(opts: {
 
     const foldMeta = computeFoldMeta(nodes, intraEdges)
     const displayTitle = parentGraph?.title ?? sp.itemTitle
+    const specRunIds = [sp.currentRunId, ...sp.historicalRunIds].filter((x): x is string => Boolean(x))
+    const durationMetrics = computeRequirementDurations({
+      scope: 'requirement',
+      evidence: sp.timeEvidence,
+      runCreatedAts: specRunIds.map((rid) => opts.bundle.runs.get(rid)?.createdAt ?? null),
+      taskCompletedAts: allSpecTasks.map((t) => t.completedAt),
+      dispatches: allSpecDispatches.map((d) =>
+        toTimedDispatchInput(d, globalReworkDispatchIds.has(d.dispatchId))
+      ),
+      nowSec
+    })
 
     swimlanes.push({
       specKey: sp.specKey,
@@ -1360,7 +1373,9 @@ export function projectSpecDashboard(opts: {
       intraEdges,
       foldMeta,
       hasCycle: topo.hasCycle,
-      time: timeMetricsForDispatches(allSpecDispatches, globalReworkDispatchIds)
+      time: timeMetricsForDispatches(allSpecDispatches, globalReworkDispatchIds, nowSec),
+      ...(sp.timeEvidence !== undefined ? { timeEvidence: sp.timeEvidence } : {}),
+      durationMetrics
     })
   })
 
@@ -1394,6 +1409,7 @@ export function projectSpecDashboard(opts: {
 
   return {
     mode: 'spec',
+    asOf: nowSec,
     botName: opts.botName,
     repo: opts.repo,
     selectedRunId: null,
@@ -1416,7 +1432,9 @@ export function projectRunDashboard(opts: {
   availableRuns: RunOption[]
   settings: PluginSettings
   freshness: SyncFreshness
+  nowSec?: number
 }): DashboardPayload {
+  const nowSec = opts.nowSec ?? Date.now() / 1000
   const run = opts.bundle.runs.get(opts.runId)
   const tasks = opts.bundle.tasksByRun.get(opts.runId) ?? []
   const dispatches = opts.bundle.dispatchesByRun.get(opts.runId) ?? []
@@ -1486,7 +1504,7 @@ export function projectRunDashboard(opts: {
       },
       reworkCount: cls.isRework ? 1 : 0,
       maxTurns: turns,
-      time: timeMetricsForDispatches(ds, reworkDispatchIds)
+      time: timeMetricsForDispatches(ds, reworkDispatchIds, nowSec)
     })
   }
 
@@ -1541,7 +1559,17 @@ export function projectRunDashboard(opts: {
         intraEdges,
         foldMeta: computeFoldMeta(nodes, intraEdges),
         hasCycle: topo.hasCycle,
-        time: timeMetricsForDispatches(dispatches, reworkDispatchIds)
+        time: timeMetricsForDispatches(dispatches, reworkDispatchIds, nowSec),
+        durationMetrics: computeRequirementDurations({
+          scope: 'run',
+          evidence: undefined,
+          runCreatedAts: run ? [run.createdAt] : [],
+          taskCompletedAts: tasks.map((t) => t.completedAt),
+          dispatches: dispatches.map((d) =>
+            toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId))
+          ),
+          nowSec
+        })
       }
     : null
 
@@ -1568,6 +1596,7 @@ export function projectRunDashboard(opts: {
 
   return {
     mode: 'run',
+    asOf: nowSec,
     botName: null,
     repo: null,
     selectedRunId: opts.runId,

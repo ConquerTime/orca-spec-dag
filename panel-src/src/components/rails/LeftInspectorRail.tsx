@@ -18,6 +18,7 @@ import {
 import { timeMetricsFromDetail } from '../../lib/timelineMath'
 import { Icon, categoryIcon, provenanceIcon, statusIcon } from '../icons/Icon'
 import { MiniBadges } from '../MiniBadges'
+import RequirementTimeCard from './RequirementTimeCard'
 import TimeMetricsCard from './TimeMetricsCard'
 import TokenCard from './TokenCard'
 
@@ -396,6 +397,7 @@ export default function LeftInspectorRail() {
   // ── Spec summary inspector ──────────────────────────────────────────────
   const tlLane = state.mode === 'timeline' ? (state.timeline?.lanes.find((l) => l.specKey === sp.specKey) || null) : null
   const specTimeMetrics = tlLane?.metrics || sp.time || null
+  const specDurations = tlLane?.durations || sp.durationMetrics || null
   const specTimeScope = state.mode === 'timeline' ? timelineRangeLabel(state.timelineRange) : '全部'
   return (
     <>
@@ -453,10 +455,10 @@ export default function LeftInspectorRail() {
       </div>
       <div className="pane-section">
         <div className="section-title">
-          <span>执行时间</span>
-          <span>{specTimeScope}</span>
+          <span>历时与并行</span>
+          <span>{specDurations?.scope === 'run' ? '单 Run' : '需求'} · {specTimeScope}</span>
         </div>
-        <TimeMetricsCard m={specTimeMetrics} />
+        {specDurations ? <RequirementTimeCard m={specDurations} /> : <TimeMetricsCard m={specTimeMetrics} />}
       </div>
       <div className="pane-section">
         <div className="section-title">

@@ -1191,6 +1191,7 @@ export function createWorkerRuntime(
       })
 
       return {
+        asOf: Math.floor(Date.now() / 1000),
         runId: raw.runId,
         taskId: raw.taskId,
         title: raw.title,

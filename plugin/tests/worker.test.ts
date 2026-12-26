@@ -208,6 +208,19 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
     assert.equal(dash.specs.length, 1)
     assert.equal(dash.coordinationItems.length, 1)
     assert.ok(Buffer.byteLength(JSON.stringify(dash), 'utf8') < 500 * 1024)
+    // Named requirement durations use one fixed cutoff per response; missing acceptance stays missing.
+    const dashSpec = dash.specs[0]
+    assert.equal(typeof dash.asOf, 'number')
+    assert.ok(dashSpec.durationMetrics)
+    assert.equal(dashSpec.durationMetrics.asOf, dash.asOf)
+    assert.equal(dashSpec.time?.asOf, dash.asOf)
+    assert.equal(dashSpec.durationMetrics.durations.delivery.state, 'missing')
+    assert.equal(
+      dashSpec.durationMetrics.boundaries.find((b: { key: string }) => b.key === 'accepted')?.missingReason,
+      '缺少验收记录'
+    )
+    assert.ok((dashSpec.durationMetrics.dispatch.cumulativeSec ?? 0) >= 3000)
+    assert.ok(dashSpec.durationMetrics.primaryKey !== null)
 
     // Run mode works independently
     const runDash = await worker.request('dashboard.load', { mode: 'run', runId: 'run_active' })
@@ -222,11 +235,29 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
     assert.ok(timeline.lanes[0].nodes.some((n: { id: string }) => n.id === 'gh-101'))
     assert.ok(timeline.summary.nodeCount >= 1)
     assert.ok(Buffer.byteLength(JSON.stringify(timeline), 'utf8') < 500 * 1024)
+    assert.equal(typeof timeline.summary.dispatchSumSec, 'number')
+    assert.equal(timeline.summary.dispatchPeak, timeline.summary.peakConcurrency)
+    assert.ok(timeline.summary.dispatchPeak >= 1)
+    assert.equal(typeof timeline.summary.avgParallelism, 'number')
+    const tlLane = timeline.lanes[0]
+    assert.equal(tlLane.metrics.asOf, timeline.nowSec)
+    assert.equal(tlLane.durations?.asOf, timeline.nowSec)
+    assert.equal(tlLane.durations?.scope, 'requirement')
+    assert.equal(tlLane.durations?.durations.execution.state, 'ongoing')
+    assert.equal(tlLane.durations?.durations.execution.end, timeline.nowSec)
+    assert.equal(tlLane.durations?.durations.delivery.state, 'missing')
 
     const runTimeline = await worker.request('timeline.load', { runId: 'run_active', range: '7d' })
     assert.equal(runTimeline.runId, 'run_active')
     assert.equal(runTimeline.range, '7d')
     assert.equal(runTimeline.lanes[0].specKey, 'run:run_active')
+    assert.equal(runTimeline.lanes[0].durations?.scope, 'run')
+    assert.equal(runTimeline.lanes[0].durations?.asOf, runTimeline.nowSec)
+    assert.equal(runTimeline.lanes[0].durations?.durations.execution.state, 'ongoing')
+    assert.equal(runTimeline.lanes[0].durations?.durations.execution.end, runTimeline.nowSec)
+    assert.equal(runTimeline.lanes[0].durations?.durations.delivery.state, 'missing')
+    assert.equal(typeof runTimeline.summary.dispatchSumSec, 'number')
+    assert.ok(runTimeline.summary.dispatchPeak >= 1)
 
     // Layer-2 steps (current & history)
     const curSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'current', issueNumber: 101, botName: 'alpha-bot' })
