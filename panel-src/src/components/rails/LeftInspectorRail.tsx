@@ -12,8 +12,10 @@ import {
   fmtDurLong,
   fmtTok,
   provTip,
+  signalTip,
   statusTip,
-  timelineRangeLabel
+  timelineRangeLabel,
+  workloadTip
 } from '../../lib/format'
 import { timeMetricsFromDetail } from '../../lib/timelineMath'
 import { criticalEntry, criticalRole } from '../../lib/criticalPathUi'
@@ -59,7 +61,7 @@ export default function LeftInspectorRail() {
               </span>
               <span
                 className={`tag ${st.isRework ? 'tag-orange' : 'tag-neutral'}`}
-                title={`步骤分类：${categoryTip(st.category)}`}
+                title={`步骤分类：${categoryTip(st.category)}${st.classificationBasis ? ` · 依据：${st.classificationBasis}` : ''}`}
               >
                 <Icon name={categoryIcon(st.category)} size={10} />
                 {st.category}
@@ -70,6 +72,12 @@ export default function LeftInspectorRail() {
                 </span>
               ))}
             </div>
+            {(det?.classificationBasis || st.classificationBasis) ? (
+              <div className="prov-row" title="任务级分类依据；每次派发的分类与线索见「派发分类依据」">
+                <Icon name="help" size={12} />
+                <span>{det?.classificationBasis || st.classificationBasis}</span>
+              </div>
+            ) : null}
             <div className="jump-row">
               {st.workspaceId ? (
                 <button
@@ -131,6 +139,77 @@ export default function LeftInspectorRail() {
                     <div className="v">{fmtAbsIso(st.completedAt)}</div>
                   </div>
                 </div>
+              </div>
+            )}
+          </div>
+
+          <div className="pane-section" id="dispatch-class-list">
+            <div className="section-title">
+              <span>派发分类依据</span>
+              <span>{det ? `${det.dispatches.length} 次派发` : ''}</span>
+            </div>
+            {det ? (
+              det.dispatches.length > 0 ? (
+                det.dispatches.map((d, i) => (
+                  <div
+                    key={`${d.dispatchId}-${i}`}
+                    className="token-card"
+                    data-dispatch-id={d.dispatchId}
+                    data-dispatch-workload={d.workload}
+                    data-dispatch-rework={d.isRework ? '1' : '0'}
+                    style={{ marginBottom: 6 }}
+                  >
+                    <div className="meta-row">
+                      <span
+                        className={`tag ${
+                          d.workload === 'rework'
+                            ? 'tag-orange'
+                            : d.workload === 'sync'
+                              ? 'tag-cyan'
+                              : d.workload === 'unknown'
+                                ? 'tag-ready'
+                                : 'tag-neutral'
+                        }`}
+                        title={workloadTip(d.workload)}
+                      >
+                        {i + 1}/{det.dispatches.length} · {workloadTip(d.workload)}
+                      </span>
+                      <span className="tag tag-neutral">{d.status}</span>
+                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10 }}>
+                        {d.dispatchId.slice(0, 12)}
+                      </span>
+                    </div>
+                    <div className="kv">
+                      <div className="k">分类依据</div>
+                      <div className="v" style={{ fontSize: 10.5, textAlign: 'left' }}>
+                        {d.classificationReason}
+                      </div>
+                    </div>
+                    {d.signals.length > 0 ? (
+                      <div className="prov-row warn" style={{ marginTop: 4 }}>
+                        <span>
+                          线索：{d.signals.map(signalTip).join(' · ')}（仅事实或规则提示，不单独判为浪费）
+                        </span>
+                      </div>
+                    ) : null}
+                    <div className="meta-row" style={{ marginTop: 4 }}>
+                      <span className="tag tag-neutral">{provTip(d.provenance)}</span>
+                      <span className="tag tag-neutral">{fmtTok(d.tokens.total)} Token</span>
+                      {d.retryOf ? <span className="tag tag-orange">retry_of {d.retryOf.slice(0, 8)}</span> : null}
+                      {d.followUpOf ? (
+                        <span className="tag tag-neutral">follow_up {d.followUpOf.slice(0, 8)}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="empty-state" style={{ padding: 8 }}>
+                  无派发记录
+                </div>
+              )
+            ) : (
+              <div className="empty-state" style={{ padding: 8 }}>
+                {state.loadingDetailKey ? '正在加载派发分类…' : '暂无派发详情'}
               </div>
             )}
           </div>
@@ -524,7 +603,7 @@ export default function LeftInspectorRail() {
         <div className="section-title">
           <span>Spec 汇总账单</span>
         </div>
-        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} />
+        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} coordUsage={sp.coordinatorUsage} />
       </div>
       {sp.itemWaitText || sp.itemQuestion ? (
         <div className="pane-section">

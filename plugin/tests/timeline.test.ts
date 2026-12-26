@@ -15,7 +15,14 @@ import {
   type TimedDispatchInput
 } from '../src/timeStats.ts'
 import { DEFAULT_SETTINGS, type SyncFreshness } from '../src/protocol.ts'
-import { emptyTokenBucket, type TokenCollectionResult } from '../src/tokenTailer.ts'
+import {
+  emptyTokenBucket,
+  sumTokenEvents,
+  type PendingTokenEvent,
+  type TokenCollectionResult,
+  type TokenEvent
+} from '../src/tokenTailer.ts'
+import { computeTimelineTokenUsage } from '../src/tokenUsage.ts'
 
 const DAY = 86400
 // Use real epoch time so projection's Date.now()-based all-time metrics stay coherent;
@@ -377,6 +384,10 @@ test('projectTimeline builds Spec groups, clips to range, and aggregates project
   assert.equal(all.summary.peakConcurrency, 2)
   assert.equal(all.summary.reworkSec, 1200)
   assert.equal(all.summary.reworkPct, 28.6)
+  assert.equal(all.summary.reviewSec, 600)
+  assert.equal(all.summary.syncSec, 0)
+  assert.equal(all.summary.unknownSec, 300)
+  assert.equal(all.summary.normalSec, 2400)
   assert.equal(all.summary.completedCount, 2)
   assert.equal(all.summary.dispatchCount, 5)
   assert.equal(all.summary.nodeCount, 4)
@@ -397,9 +408,19 @@ test('projectTimeline builds Spec groups, clips to range, and aggregates project
   assert.ok(curTask)
   assert.equal(curTask.category, 'rework_fix')
   assert.equal(curTask.isRework, true)
+  assert.equal(curTask.workload, 'rework')
+  assert.ok(curTask.classificationBasis.includes('明确修复'))
   assert.equal(curTask.isCurrentRun, true)
   assert.equal(curTask.dispatches[0].tokensTotal, 500)
   assert.equal(curTask.dispatches[0].turns, 3)
+  assert.equal(curTask.dispatches[0].workload, 'rework')
+  assert.equal(curTask.dispatches[0].isRework, true)
+  assert.ok(curTask.dispatches[0].classificationReason.includes('明确修复'))
+  const acceptTask = all.tasks['run_cur::t_102b']
+  assert.ok(acceptTask)
+  assert.equal(acceptTask.isRework, false)
+  assert.equal(acceptTask.dispatches[0].workload, 'quality')
+  assert.equal(acceptTask.dispatches[0].isRework, false)
 
   // Node 102: in_progress, two tasks, wait gap 1200s, ongoing dispatch ends at now.
   const n102 = lane.nodes.find((n) => n.id === 'gh-102')!
@@ -502,6 +523,201 @@ test('projectTimeline supports single-Run scope via Run dashboard', () => {
   // Completed task nodes: t_cur (1200s), t_102 (1800s), t_slot (300s) => mean 1100s.
   assert.equal(tl.summary.completedCount, 3)
   assert.equal(tl.summary.avgCycleSec, 1100)
+})
+
+function tokenEvent(
+  key: string,
+  t: number | null,
+  input: number,
+  output = 0,
+  cacheRead = 0,
+  cacheWrite = 0
+): TokenEvent {
+  return { key, t, model: 'm1', input, output, cacheRead, cacheWrite }
+}
+
+function dispatchTokenMetric(
+  dispatchId: string,
+  sessionId: string,
+  events: TokenEvent[],
+  extra?: { provenance?: 'exact_exclusive' | 'exact_window_split'; detail?: 'events' | 'summary_only' | 'missing' }
+) {
+  return {
+    dispatchId,
+    sessionId,
+    provider: 'claude',
+    model: 'm1',
+    provenance: extra?.provenance ?? 'exact_exclusive',
+    usage: sumTokenEvents(events),
+    events,
+    detail: extra?.detail ?? 'events',
+    durationSec: 1200
+  }
+}
+
+test('projectTimeline clips deduped token usage to the window with breakdown and boundary exclusion', () => {
+  const fx = makeTimelineFixture()
+  const curEvents: TokenEvent[] = [
+    tokenEvent('c1', NOW - 90 * 60, 9000),
+    tokenEvent('c3', NOW - 10 * 60, 110, 90, 800),
+    tokenEvent('c4', null, 777)
+  ]
+  const byDispatch = new Map([['d_cur', dispatchTokenMetric('d_cur', 's-d_cur', curEvents)]])
+  const tokenResult: TokenCollectionResult = { ...fx.tokenResult, byDispatch }
+
+  const boundary = NOW - 3600
+  const hour = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: '1h',
+    nowSec: NOW
+  })
+  // [NOW-3600, NOW): only the recent 1,000-token event; 90-minute-old usage stays in the earlier window.
+  assert.equal(hour.tokens?.bucket.total, 1000)
+  assert.equal(hour.tokens?.bucket.input, 110)
+  assert.equal(hour.tokens?.bucket.output, 90)
+  assert.equal(hour.tokens?.bucket.cacheRead, 800)
+  assert.equal(hour.tokens?.bucket.cacheWrite, 0)
+  assert.equal(hour.tokens?.bucket.cacheHitRate, 87.9)
+  assert.equal(hour.tokens?.windowStart, boundary)
+  assert.equal(hour.tokens?.windowEnd, NOW)
+  assert.equal(hour.tokens?.untimed.input, 777)
+  assert.equal(hour.tokens?.untimedEvents, 1)
+
+  const dCur = hour.tasks['run_cur::t_cur'].dispatches[0]
+  assert.equal(dCur.tokensTotal, 1000)
+  assert.equal(hour.tasks['run_cur::t_cur'].tokens?.bucket.total, 1000)
+  const n101 = hour.lanes[0].nodes.find((n) => n.id === 'gh-101')!
+  assert.equal(n101.tokens?.bucket.total, 1000)
+
+  const week = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: '7d',
+    nowSec: NOW
+  })
+  assert.equal(week.tokens?.bucket.total, 10000)
+  assert.equal(week.tokens?.untimed.input, 777)
+  assert.equal(week.tokens?.status, 'partial')
+  assert.equal(week.tokens?.coverage.dispatchWithEvents, 1)
+  assert.equal(week.tokens?.coverage.dispatchMissing, 4)
+  assert.ok(week.tokens?.coverage.notes.some((n) => n.includes('Claude')))
+  assert.ok(week.tokens?.coverage.notes.some((n) => n.includes('缺少时间戳')))
+
+  const all = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    nowSec: NOW
+  })
+  assert.equal(all.tokens?.bucket.total, 10777)
+  assert.equal(all.tokens?.untimed.input, 777)
+})
+
+test('timeline token usage dedupes repeated references and keeps overlap/unmatched usage pending', () => {
+  const fx = makeTimelineFixture()
+  // d_102a [NOW-3600, NOW-1800) and d_slot [NOW-3000, NOW-2700) share one session.
+  const sharedEvents: TokenEvent[] = [
+    tokenEvent('x1', NOW - 3500, 300),
+    tokenEvent('x2', NOW - 2900, 400),
+    tokenEvent('x3', NOW - 1000, 500)
+  ]
+  const byDispatch = new Map([
+    ['d_102a', dispatchTokenMetric('d_102a', 's-shared', sharedEvents.slice(0, 1), { provenance: 'exact_window_split' })],
+    ['d_slot', dispatchTokenMetric('d_slot', 's-shared', [], { provenance: 'exact_window_split' })]
+  ])
+  const pending: PendingTokenEvent[] = [
+    { ...sharedEvents[1], sessionId: 's-shared', provider: 'claude', reason: 'overlapping_dispatches' },
+    { ...sharedEvents[2], sessionId: 's-shared', provider: 'claude', reason: 'no_matching_dispatch' }
+  ]
+  const tokenResult: TokenCollectionResult = { ...fx.tokenResult, byDispatch, pending }
+
+  const tl = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    nowSec: NOW
+  })
+  assert.equal(tl.tokens?.bucket.input, 300)
+  assert.equal(tl.tokens?.pending.input, 900)
+  assert.equal(tl.tokens?.pendingEvents, 2)
+  const overlap = tl.tokens?.pendingReasons.find((r) => r.reason === 'overlapping_dispatches')
+  assert.equal(overlap?.events, 1)
+  assert.equal(overlap?.tokens, 400)
+  const noMatch = tl.tokens?.pendingReasons.find((r) => r.reason === 'no_matching_dispatch')
+  assert.equal(noMatch?.tokens, 500)
+  assert.equal(tl.tokens?.status, 'partial')
+
+  const n102 = tl.lanes[0].nodes.find((n) => n.id === 'gh-102')!
+  assert.equal(n102.tokens?.bucket.input, 300)
+  assert.equal(n102.tokens?.pending.input, 900)
+  const d102a = tl.tasks['run_cur::t_102'].dispatches[0]
+  assert.equal(d102a.tokensTotal, 300)
+
+  // Repeated dispatch references at node/lane/summary level count once.
+  const dup = computeTimelineTokenUsage(tokenResult, {
+    dispatchIds: ['d_102a', 'd_102a', 'd_slot', 'd_slot'],
+    windowStart: null,
+    windowEnd: null
+  })
+  assert.equal(dup.bucket.input, 300)
+  assert.equal(dup.pending.input, 900)
+})
+
+test('timeline marks summary-only metrics unknown for a bounded window but keeps full-bill summary', () => {
+  const fx = makeTimelineFixture()
+  const week = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: '7d',
+    nowSec: NOW
+  })
+  assert.equal(week.tokens?.coverage.dispatchSummaryOnly, 1)
+  assert.equal(week.tokens?.bucket.total, 0)
+  assert.equal(week.tokens?.status, 'unknown')
+  assert.ok(week.tokens?.coverage.notes.some((n) => n.includes('摘要不足')))
+
+  const all = projectTimeline({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: fx.ghGraph,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    nowSec: NOW
+  })
+  assert.equal(all.tokens?.bucket.total, 500)
+  assert.equal(all.tokens?.status, 'partial')
+})
+
+test('window clipping is left-closed right-open so boundary events enter exactly one window', () => {
+  const fx = makeTimelineFixture()
+  const events = [tokenEvent('b1', 100, 50), tokenEvent('b2', 200, 60)]
+  const tokenResult: TokenCollectionResult = {
+    ...fx.tokenResult,
+    byDispatch: new Map([['d_cur', dispatchTokenMetric('d_cur', 's-d_cur', events)]])
+  }
+  const at = (start: number | null, end: number | null) =>
+    computeTimelineTokenUsage(tokenResult, { dispatchIds: ['d_cur'], windowStart: start, windowEnd: end })
+  assert.equal(at(0, 100).bucket.total, 0)
+  assert.equal(at(100, 200).bucket.total, 50)
+  assert.equal(at(200, 300).bucket.total, 60)
+  assert.equal(at(100, 300).bucket.total, 110)
 })
 
 test('computeTimeMetrics reports cumulative dispatch time, dispatch peak and average parallelism', () => {
@@ -953,4 +1169,111 @@ test('pre-first-dispatch wait stays out of dispatch gaps and ongoing or terminal
   assert.equal(md.dispatch.ongoing, false)
   assert.equal(md.dispatch.lastEnd, null)
   assert.equal(md.durations.orchestration.durationSec, null)
+})
+
+test('projectTimeline unions overlapping rework, separates review/sync/unknown and keeps per-dispatch classes', () => {
+  const base = NOW - 10000
+  const tDev = makeTask({ id: 't_dev', runId: 'r1', title: '#101@dev Build API', status: 'completed' })
+  const tFix = makeTask({ id: 't_fix', runId: 'r1', title: '#101@fix Repair API', status: 'completed' })
+  const tReview = makeTask({ id: 't_review', runId: 'r1', title: '#102@review Review API', status: 'completed' })
+  const tSync = makeTask({ id: 't_sync', runId: 'r1', title: '#103@sync Sync main', status: 'completed' })
+  const tUnknown = makeTask({ id: 't_unknown', runId: 'r1', title: 'Misc checks', status: 'completed' })
+  const dDev = makeDisp({ dispatchId: 'd_dev', taskId: 't_dev', runId: 'r1', startTs: base, endTs: base + 3000 })
+  const dFix = makeDisp({ dispatchId: 'd_fix', taskId: 't_fix', runId: 'r1', startTs: base + 3000, endTs: base + 3300 })
+  const dRetry = makeDisp({
+    dispatchId: 'd_retry',
+    taskId: 't_fix',
+    runId: 'r1',
+    retryOfDispatchId: 'd_fix',
+    startTs: base + 3200,
+    endTs: base + 3600
+  })
+  const dReview = makeDisp({ dispatchId: 'd_review', taskId: 't_review', runId: 'r1', startTs: base + 3600, endTs: base + 3900 })
+  const dSync = makeDisp({ dispatchId: 'd_sync', taskId: 't_sync', runId: 'r1', startTs: base + 3900, endTs: base + 4200 })
+  const dUnknown = makeDisp({ dispatchId: 'd_unknown', taskId: 't_unknown', runId: 'r1', startTs: base + 4200, endTs: base + 4500 })
+  const all = [dDev, dFix, dRetry, dReview, dSync, dUnknown]
+  const bundle: LocalRunsBundle = {
+    available: true,
+    note: 'ok',
+    runs: new Map([['r1', { id: 'r1', objective: 'Run', coordinatorSessionId: null, createdAt: 'recent', updatedAt: 'recent' }]]),
+    tasksByRun: new Map([['r1', [tDev, tFix, tReview, tSync, tUnknown]]]),
+    dispatchesByRun: new Map([['r1', all]]),
+    dispatchesByTask: new Map([
+      ['t_dev', [dDev]],
+      ['t_fix', [dFix, dRetry]],
+      ['t_review', [dReview]],
+      ['t_sync', [dSync]],
+      ['t_unknown', [dUnknown]]
+    ]),
+    allDispatches: [...all, dFix],
+    boundTerminalByDispatch: new Map()
+  }
+  const bucket = (id: string, total: number) => ({
+    dispatchId: id,
+    sessionId: `s-${id}`,
+    provider: 'codex',
+    model: 'm1',
+    provenance: 'exact_exclusive' as const,
+    usage: { ...emptyTokenBucket(), total, turns: 1, primaryModel: 'm1' },
+    durationSec: 300
+  })
+  const tokenResult = emptyTokenResult(
+    new Map([
+      ['d_dev', bucket('d_dev', 90000)],
+      ['d_fix', bucket('d_fix', 10000)],
+      ['d_retry', bucket('d_retry', 2000)],
+      ['d_review', bucket('d_review', 5000)],
+      ['d_sync', bucket('d_sync', 4000)],
+      ['d_unknown', bucket('d_unknown', 3000)]
+    ])
+  )
+  const host: HostSnapshot = { workspaces: [], agents: [], workspaceAvailable: true, agentAvailable: true, note: '' }
+  const dashboard = projectRunDashboard({
+    runId: 'r1',
+    bundle,
+    tokenResult,
+    host,
+    availableRuns: [],
+    settings: DEFAULT_SETTINGS,
+    freshness: makeFreshness()
+  })
+  const tl = projectTimeline({
+    dashboard,
+    bundle,
+    tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    runId: 'r1',
+    nowSec: NOW
+  })
+  assert.equal(tl.summary.reworkSec, 600)
+  assert.equal(tl.summary.reviewSec, 300)
+  assert.equal(tl.summary.syncSec, 300)
+  assert.equal(tl.summary.unknownSec, 300)
+  assert.equal(tl.summary.normalSec, 3000)
+  assert.equal(tl.summary.activeSec, 4500)
+  assert.equal(tl.summary.reworkPct, 13.3)
+  const devTask = tl.tasks['r1::t_dev']
+  assert.ok(devTask)
+  assert.equal(devTask.isRework, false)
+  assert.equal(devTask.dispatches[0].workload, 'normal')
+  assert.equal(devTask.dispatches[0].isRework, false)
+  const fixTask = tl.tasks['r1::t_fix']
+  assert.ok(fixTask)
+  assert.equal(fixTask.isRework, true)
+  assert.equal(fixTask.dispatches[0].isRework, true)
+  assert.ok(fixTask.dispatches[0].classificationReason.includes('明确修复'))
+  assert.equal(fixTask.dispatches[1].isRework, true)
+  assert.ok(fixTask.dispatches[1].classificationReason.includes('retry_of=d_fix'))
+  const reviewTask = tl.tasks['r1::t_review']
+  assert.ok(reviewTask)
+  assert.equal(reviewTask.isRework, false)
+  assert.equal(reviewTask.dispatches[0].workload, 'quality')
+  assert.equal(tl.tasks['r1::t_sync'].dispatches[0].workload, 'sync')
+  assert.equal(tl.tasks['r1::t_unknown'].dispatches[0].workload, 'unknown')
+  // Rework node union: d_fix 300 + d_retry 400 overlapping 100 => 600.
+  const fixNode = tl.lanes[0].nodes.find((n) => n.id === 't_fix')!
+  assert.equal(fixNode.metrics.reworkSec, 600)
+  assert.equal(fixNode.metrics.reviewSec, 0)
 })

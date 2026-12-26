@@ -18,8 +18,42 @@ export type StepCategory =
   | 'sync_wave'
   | 'isolated_wave'
   | 'cross_check'
+  | 'unclassified'
 
 export type ReworkReason = 'none' | 'structural' | 'rule' | 'both'
+
+/** Mutually exclusive main workload class for one dispatch. */
+export type DispatchWorkload = 'normal' | 'quality' | 'rework' | 'sync' | 'unknown'
+
+/** Overlay facts/rules shown in task detail; never rework on their own. */
+export type DispatchSignalCode =
+  | 'retry'
+  | 'follow_up'
+  | 'failed'
+  | 'cancelled'
+  | 'high_turns'
+  | 'wordlist'
+  | 'repeated_dispatch'
+
+export type DispatchReasonCode =
+  | 'retry_of'
+  | 'explicit_fix'
+  | 'quality_review'
+  | 'collaboration_sync'
+  | 'first_dev'
+  | 'follow_up'
+  | 'normal_repeat'
+  | 'unclassified'
+
+export type DispatchClassification = {
+  dispatchId: string | null
+  workload: DispatchWorkload
+  category: StepCategory
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  reason: string
+  signals: DispatchSignalCode[]
+}
 
 export type TokenProvenance =
   | 'exact_exclusive'
@@ -88,6 +122,11 @@ export type DualTokenLedger = {
   dispatchCountTotal: number
   reworkTokensTotal: number
   reworkStepsTotal: number
+  /** Separate confirmed classes; unknown is never folded into normal. */
+  normalTokensTotal?: number
+  reviewTokensTotal?: number
+  syncTokensTotal?: number
+  unknownTokensTotal?: number
 }
 
 export type PrSummary = {
@@ -130,6 +169,11 @@ export type TimeMetrics = {
   avgParallelism: number | null
   reworkSec: number | null
   reworkPct: number | null
+  /** Confirmed dispatch classes kept separate from rework; unknown is not normal. */
+  normalSec?: number | null
+  reviewSec?: number | null
+  syncSec?: number | null
+  unknownSec?: number | null
   dispatchCount: number
   firstStart: number | null
   lastEnd: number | null
@@ -288,6 +332,7 @@ export type SubTaskNode = {
   historyStepCount: number
   flags: SubTaskFlags
   reworkCount: number
+  pendingCount?: number
   maxTurns: number
   isSpecLevelSlot?: boolean
   time?: TimeMetrics
@@ -311,6 +356,62 @@ export type CoordinatorApproxSummary = {
   provider: string
   model: string | null
   runId: string
+}
+
+export type CoordinatorGapReason =
+  | 'missing_start'
+  | 'missing_end'
+  | 'missing_source'
+  | 'missing_event_time'
+  | 'overlapping_runs'
+  | 'outside_window'
+
+export type CoordinatorGap = {
+  reason: CoordinatorGapReason
+  runId: string | null
+  sessionId: string | null
+  events: number
+  tokens: number
+  /** False when the source log/record is missing and the gap amount is unknown. */
+  amountKnown: boolean
+}
+
+export type CoordinatorRunUsage = {
+  runId: string
+  sessionId: string
+  startTs: number | null
+  endTs: number | null
+  /** Window ends at the fixed as-of cutoff because work in this Run is still active. */
+  extendedToAsOf: boolean
+  estimated: boolean
+  bucket: TokenBucket
+  events: number
+  provider: string
+  model: string | null
+  gapReason: CoordinatorGapReason | null
+}
+
+/**
+ * Requirement-level coordinator bill, kept separate from the Worker ledger.
+ * `bucket` = unique events inside valid Run windows (cross-Run overlaps counted once).
+ * `unidentifiable` = events that cannot be assigned to one Run (overlap / no match / untimed / missing start).
+ */
+export type CoordinatorUsageLedger = {
+  workerTotal: number
+  bucket: TokenBucket
+  combinedTotal: number
+  /** coordinator ÷ (Worker + coordinator), 1 decimal; null when combinedTotal is 0. */
+  sharePct: number | null
+  estimated: boolean
+  windowStart: number | null
+  windowEnd: number | null
+  asOf: number
+  status: 'ok' | 'partial' | 'unknown' | 'unassigned'
+  runs: CoordinatorRunUsage[]
+  unidentifiable: TokenBucket
+  unidentifiableEvents: number
+  gaps: CoordinatorGap[]
+  notes: string[]
 }
 
 export type FoldMeta = {
@@ -340,6 +441,7 @@ export type SpecSwimlane = {
   counts: SpecCounts
   tokens: DualTokenLedger
   coordinatorApprox: CoordinatorApproxSummary | null
+  coordinatorUsage?: CoordinatorUsageLedger
   nodes: SubTaskNode[]
   intraEdges: Array<{ from: string; to: string; isCycle?: boolean }>
   foldMeta: FoldMeta
@@ -401,6 +503,8 @@ export type StepNode = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload?: DispatchWorkload
+  classificationBasis?: string
   role: string | null
   issueNumber: number | null
   deps: string[]
@@ -473,6 +577,11 @@ export type TaskDetailDispatch = {
   durationSec: number | null
   retryOf: string | null
   followUpOf: string | null
+  workload: DispatchWorkload
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokens: TokenBucket
   lastFailure: string
 }
@@ -487,6 +596,8 @@ export type TaskDetailPayload = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload: DispatchWorkload
+  classificationBasis: string
   specExcerpt: string
   resultSubject: string
   resultBody: string
@@ -529,6 +640,10 @@ export type DashboardSummary = {
   totalSteps: number
   reworkTokensPct: number
   reworkStepsPct: number
+  reviewTokens?: number
+  syncTokens?: number
+  unknownTokens?: number
+  normalTokens?: number
   coordinatorApproxTokens: number
   coordinatorApproxTurns: number
   conflictingPrs: number
@@ -710,7 +825,41 @@ export type SyncPatchEvent = {
   reloadRequired?: boolean
 }
 
-export type TimelineRange = '7d' | '30d' | 'all'
+export type TimelineRange = '1h' | '7d' | '30d' | 'all'
+
+export type TokenAttributionReason =
+  | 'overlapping_dispatches'
+  | 'no_matching_dispatch'
+  | 'missing_event_time'
+  | 'missing_source'
+  | 'summary_only'
+
+export type TokenPendingReason = {
+  reason: TokenAttributionReason
+  events: number
+  tokens: number
+}
+
+export type TimelineTokenCoverage = {
+  dispatchTotal: number
+  dispatchWithEvents: number
+  dispatchSummaryOnly: number
+  dispatchMissing: number
+  notes: string[]
+}
+
+export type TimelineTokenUsage = {
+  windowStart: number | null
+  windowEnd: number | null
+  bucket: TokenBucket
+  pending: TokenBucket
+  pendingEvents: number
+  pendingReasons: TokenPendingReason[]
+  untimed: TokenBucket
+  untimedEvents: number
+  coverage: TimelineTokenCoverage
+  status: 'ok' | 'partial' | 'unknown'
+}
 
 export type TimelineDispatch = {
   id: string
@@ -720,9 +869,14 @@ export type TimelineDispatch = {
   anomalous: boolean
   invalid: boolean
   status: string
+  workload: DispatchWorkload
+  isRework: boolean
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokensTotal: number
   turns: number
   model: string | null
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineTask = {
@@ -733,8 +887,11 @@ export type TimelineTask = {
   rawStatus: string
   category: StepCategory
   isRework: boolean
+  workload: DispatchWorkload
+  classificationBasis: string
   isCurrentRun: boolean
   dispatches: TimelineDispatch[]
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineNode = {
@@ -747,6 +904,7 @@ export type TimelineNode = {
   isSpecLevelSlot?: boolean
   metrics: TimeMetrics
   taskKeys: string[]
+  tokens?: TimelineTokenUsage
 }
 
 export type TimelineLane = {
@@ -759,6 +917,8 @@ export type TimelineLane = {
   metrics: TimeMetrics
   activeSegments: Array<{ s: number; e: number }>
   nodes: TimelineNode[]
+  tokens?: TimelineTokenUsage
+  coordinator?: CoordinatorUsageLedger
   timeEvidence?: SpecTimeEvidence
   durations?: RequirementTimeMetrics
 }
@@ -773,6 +933,10 @@ export type TimelineSummary = {
   avgCycleSec: number | null
   reworkSec: number
   reworkPct: number | null
+  normalSec?: number
+  reviewSec?: number
+  syncSec?: number
+  unknownSec?: number
   completedCount: number
   dispatchCount: number
   nodeCount: number
@@ -792,6 +956,10 @@ export type TimelinePayload = {
   /** Shared task pool keyed by `${runId}::${taskId}` so tasks matched to multiple nodes stay deduplicated. */
   tasks: Record<string, TimelineTask>
   lanes: TimelineLane[]
+  /** Deduplicated window-scoped Worker token usage for all dispatches in the selected scope. */
+  tokens?: TimelineTokenUsage
+  /** Deduplicated coordinator estimate over the same Run scope and window. */
+  coordinator?: CoordinatorUsageLedger
   emptyMessage: string | null
 }
 
@@ -801,6 +969,161 @@ export type TimelineLoadInput = {
   projectKey?: string
   runId?: string | null
   range: TimelineRange
+}
+
+// ── AI 分析对话：能力检测、单次提交、回执区分与复制回退 ─────────────────
+
+export type AnalysisWorkspaceOption = {
+  id: string
+  name: string
+  kind: 'worktree' | 'folder'
+  branch: string | null
+  /** 显式传给 `--worktree` 的本地工作区选择器，禁止依赖当前目录推断。 */
+  selector: string
+  hostId: string
+}
+
+export type AnalysisChatCapabilities = {
+  checkedAt: string
+  host: {
+    apiMajor: number
+    apiMinor: number
+    /** 宿主 CLI 版本；未取得时为 null。 */
+    version: string | null
+    versionSource: string
+  }
+  cli: {
+    available: boolean
+    discovery: string
+    version: string | null
+    supportsChatSurface: boolean | null
+    hint: string | null
+  }
+  skill: {
+    available: boolean
+    name: string
+    checked: string[]
+    hint: string | null
+  }
+  privateIndex: {
+    available: boolean
+    location: string
+    storageKey: string
+    hint: string | null
+  }
+  workspaces: AnalysisWorkspaceOption[]
+  identityVerification: {
+    method: string
+    available: boolean | null
+    note: string
+  }
+  focus: {
+    requested: boolean
+    tested: boolean
+    supported: boolean | null
+    note: string
+  }
+  review: {
+    tested: boolean
+    supported: boolean | null
+    note: string
+  }
+  controlled: {
+    state: 'not_run' | 'simulated' | 'verified'
+    hostVersion: string | null
+    workspace: string | null
+    identityVerifiable: boolean | null
+    note: string
+  }
+  initializationHints: string[]
+}
+
+export type AnalysisChatStatus =
+  | 'blocked'
+  | 'launching'
+  | 'launch_rejected'
+  | 'launch_unexpected_terminal'
+  | 'launch_unconfirmed'
+  | 'sending'
+  | 'send_rejected'
+  | 'send_unconfirmed'
+  | 'accepted'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'unconfirmed'
+
+export type AnalysisChatStep = {
+  at: string
+  phase: 'capability' | 'launch' | 'identify' | 'send' | 'wait' | 'replay'
+  result: string
+  detail: string
+}
+
+export type AnalysisChatInput = {
+  /** 同一分析对象重复点击必须复用；为空时由 Worker 生成。 */
+  analysisId?: string | null
+  agent: string
+  workspaceId?: string | null
+  prompt: string
+  summary: string
+  questionType?: string | null
+  scopeLabel?: string | null
+  focus?: boolean
+}
+
+export type AnalysisChatRecord = {
+  analysisId: string
+  createdAt: string
+  updatedAt: string
+  status: AnalysisChatStatus
+  statusLabel: string
+  /** CLI 回执已受理发送请求（不等于 agent 实际完成）。 */
+  accepted: boolean
+  /** 已取得完成或失败证据。 */
+  outcomeConfirmed: boolean
+  /** 仅当 wait 返回 done + success 时为 true。 */
+  succeeded: boolean
+  target: {
+    agent: string
+    workspaceId: string | null
+    workspaceName: string | null
+    worktreeSelector: string | null
+    scopeLabel: string | null
+    questionType: string | null
+    focusRequested: boolean
+  }
+  sessionId: string | null
+  sessionAddress: string | null
+  requestId: string | null
+  operationId: string | null
+  retrySafe: boolean
+  retryKind: 'launch' | 'send' | 'none'
+  identity: { verified: boolean; method: string; detail: string } | null
+  usage: { note: string }
+  error: { code: string; message: string } | null
+  result: {
+    outcome: string
+    turn: 'own' | 'shared' | null
+    stage?: string | null
+    reason?: string | null
+  } | null
+  steps: AnalysisChatStep[]
+  copyText: string
+  fallback: {
+    available: true
+    reason: string
+    hint: string
+    copyText: string
+    sessionAddress: string | null
+    requestId: string | null
+    operationId: string | null
+  }
+  limitations: string[]
+}
+
+export type AnalysisChatListOutput = {
+  records: AnalysisChatRecord[]
 }
 
 declare module 'orca' {
@@ -817,6 +1140,23 @@ declare module 'orca' {
     'nav.openTarget': { input: NavTargetInput; output: NavResult }
     'settings.get': { input: Record<string, never> | undefined; output: PluginSettings }
     'settings.update': { input: SettingsUpdateInput; output: PluginSettings }
+    'analysis.chat.capabilities': {
+      input: { workspaceId?: string | null } | undefined
+      output: AnalysisChatCapabilities
+    }
+    'analysis.chat.start': { input: AnalysisChatInput; output: AnalysisChatRecord }
+    'analysis.chat.wait': {
+      input: { analysisId: string; timeoutSec?: number }
+      output: AnalysisChatRecord
+    }
+    'analysis.chat.replay': {
+      input: { analysisId: string }
+      output: AnalysisChatRecord
+    }
+    'analysis.chat.list': {
+      input: Record<string, never> | undefined
+      output: AnalysisChatListOutput
+    }
   }
   interface PluginPanelEvents {
     'sync.patch': SyncPatchEvent

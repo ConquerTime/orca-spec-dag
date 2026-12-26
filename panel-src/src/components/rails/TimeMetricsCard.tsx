@@ -78,6 +78,26 @@ export default function TimeMetricsCard({ m }: { m: TimeMetrics | null | undefin
             {reworkTxt}
           </div>
         </div>
+        {m.reviewSec !== undefined && m.reviewSec !== null ? (
+          <div className="kv" title="质量保障 / 复审（单列，不计返工）">
+            <div className="k">复审质量保障</div>
+            <div className="v">{fmtDurLong(m.reviewSec)}</div>
+          </div>
+        ) : null}
+        {m.syncSec !== undefined && m.syncSec !== null ? (
+          <div className="kv" title="主干同步 / 隔离补验（协作投入，单列）">
+            <div className="k">协作同步</div>
+            <div className="v">{fmtDurLong(m.syncSec)}</div>
+          </div>
+        ) : null}
+        {m.unknownSec !== undefined && m.unknownSec !== null ? (
+          <div className="kv" title="无法确认分类，不计入正常投入">
+            <div className="k">待判定</div>
+            <div className="v" style={{ color: m.unknownSec > 0 ? 'var(--amber)' : undefined }}>
+              {fmtDurLong(m.unknownSec)}
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>
   )

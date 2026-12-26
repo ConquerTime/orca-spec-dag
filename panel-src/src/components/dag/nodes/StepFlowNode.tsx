@@ -23,7 +23,7 @@ export default function StepFlowNode({ data }: NodeProps<StepFlowNodeType>) {
     .filter(Boolean)
     .join(' ')
   const pct = st.tokens.total > 0 ? Math.max(5, Math.round((st.tokens.total / maxTokens) * 100)) : 0
-  const tip = `${st.title}\n状态：${statusTip(st.status)} (${st.rawStatus})\n分类：${st.category}${st.isRework ? ` · 返工(${st.reworkReason})` : ''}\nToken：${fmtTok(st.tokens.total)} · ${st.tokens.turns}轮 · ${provTip(st.provenance)}`
+  const tip = `${st.title}\n状态：${statusTip(st.status)} (${st.rawStatus})\n分类：${st.category}${st.isRework ? ` · 确认返工(${st.reworkReason})` : ''}${st.classificationBasis ? `\n依据：${st.classificationBasis}` : ''}\nToken：${fmtTok(st.tokens.total)} · ${st.tokens.turns}轮 · ${provTip(st.provenance)}`
 
   return (
     <div className={cls} data-step-id={st.id} data-run-id={st.runId} title={tip}>
@@ -36,7 +36,7 @@ export default function StepFlowNode({ data }: NodeProps<StepFlowNodeType>) {
           <span
             className={`tag ${st.isRework ? 'tag-orange' : 'tag-neutral'}`}
             style={{ padding: '1px 4px' }}
-            title={`步骤分类：${categoryTip(st.category)}${st.role ? ` · 角色 @${st.role}` : ''}${st.isRework ? ` · 返工(${st.reworkReason})` : ''}`}
+            title={`步骤分类：${categoryTip(st.category)}${st.role ? ` · 角色 @${st.role}` : ''}${st.isRework ? ` · 确认返工(${st.reworkReason})` : ''}${st.classificationBasis ? ` · 依据：${st.classificationBasis}` : ''}`}
           >
             <Icon name={categoryIcon(st.category)} size={10} />
             {st.role ? `@${st.role}` : ''}

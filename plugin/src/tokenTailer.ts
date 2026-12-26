@@ -22,6 +22,8 @@ export type TailerEnv = {
 }
 
 export type TokenEvent = {
+  /** Stable native identity within a session (provider-prefixed), used for cross-reference dedupe. */
+  key?: string
   t: number | null
   model: string
   input: number
@@ -30,6 +32,34 @@ export type TokenEvent = {
   cacheWrite: number
 }
 
+const PROVIDER_COVERAGE_NOTES: Record<string, string> = {
+  claude: 'Claude：新增输入取 input_tokens，缓存读/写取 cache_read_input_tokens / cache_creation_input_tokens；忽略合成消息',
+  codex: 'Codex：原始 input_tokens 扣除 cached_input_tokens 得新增输入；缓存写取 cache_write_input_tokens / cache_creation_input_tokens（缺省记 0）；重复 total_token_usage 签名已忽略',
+  antigravity: 'Antigravity：按 step_index 覆盖去重；输出含 thinking_tokens；缓存读/写取 cache_read_tokens / cache_creation_tokens',
+  omp: 'OMP：读取 message.usage 的新增输入、输出、缓存读写；随 message 记录模型',
+  unknown: '未知来源：缺少会话记录或日志，无法核对分项（显示未知）'
+}
+
+/** Human-readable coverage explanation for one provider's four-part usage extraction. */
+export function providerCoverageNote(provider: string): string {
+  return PROVIDER_COVERAGE_NOTES[provider] ?? PROVIDER_COVERAGE_NOTES.unknown
+}
+
+export type PendingAttributionReason =
+  | 'overlapping_dispatches'
+  | 'no_matching_dispatch'
+  | 'missing_event_time'
+  | 'missing_source'
+  | 'summary_only'
+
+export type PendingTokenEvent = TokenEvent & {
+  sessionId: string
+  provider: string
+  reason: PendingAttributionReason
+}
+
+export type TokenEventDetail = 'events' | 'summary_only' | 'missing'
+
 export type DispatchTokenMetric = {
   dispatchId: string
   sessionId: string
@@ -37,7 +67,50 @@ export type DispatchTokenMetric = {
   model: string
   provenance: TokenProvenance
   usage: TokenBucket
+  /** Attributed events (deduped, native keys) used for window clipping. */
+  events?: TokenEvent[]
+  detail?: TokenEventDetail
   durationSec: number | null
+}
+
+export type CoordinatorGapReason = 'missing_start' | 'missing_end' | 'missing_source'
+
+export type CoordinatorWindowInput = {
+  runId: string
+  sessionId: string
+  startTs: number | null
+  endTs: number | null
+  extendedToAsOf?: boolean
+  gapReason?: CoordinatorGapReason | null
+}
+
+export type CoordinatorWindowInfo = {
+  runId: string
+  sessionId: string
+  startTs: number | null
+  endTs: number | null
+  extendedToAsOf: boolean
+  gapReason: CoordinatorGapReason | null
+}
+
+export type CoordinatorPendingReason =
+  | 'overlapping_runs'
+  | 'no_matching_run'
+  | 'missing_event_time'
+  | 'missing_start'
+  | 'missing_end'
+
+export type PendingCoordinatorEvent = TokenEvent & {
+  sessionId: string
+  provider: string
+  runIds: string[]
+  reason: CoordinatorPendingReason
+}
+
+export type CoordinatorWindowGap = {
+  runId: string
+  sessionId: string
+  reason: CoordinatorGapReason
 }
 
 export type CoordinatorTokenMetric = {
@@ -46,11 +119,22 @@ export type CoordinatorTokenMetric = {
   model: string | null
   provenance: 'interval_approx'
   bucket: TokenBucket
+  runId?: string
+  startTs?: number | null
+  endTs?: number | null
+  extendedToAsOf?: boolean
+  events?: TokenEvent[]
+  gapReason?: CoordinatorGapReason | null
 }
 
 export type TokenCollectionResult = {
   byDispatch: Map<string, DispatchTokenMetric>
   byCoordinatorSessionRun: Map<string, CoordinatorTokenMetric> // key: `${runId}:${sessionId}`
+  /** Deduped usage events that could not be attributed to a single dispatch (listed as pending). */
+  pending?: PendingTokenEvent[]
+  coordinatorWindows?: CoordinatorWindowInfo[]
+  coordinatorPending?: PendingCoordinatorEvent[]
+  coordinatorWindowGaps?: CoordinatorWindowGap[]
   coveragePct: number
   cacheHits: number
   totalSessions: number
@@ -69,7 +153,7 @@ type FileTailState = {
   events: TokenEvent[]
 }
 
-type CompactEventTuple = [number | null, number, number, number, number]
+type CompactEventTuple = [number | null, number, number, number, number, string?]
 
 type L2CacheEntry = {
   sig: string
@@ -81,12 +165,13 @@ type L2CacheEntry = {
 }
 
 type L2CacheBlob = {
-  version: 1
+  version: 1 | 2
   entries: Record<string, L2CacheEntry>
 }
 
 const L2_CACHE_KEY = 'tokenCache.v1'
 const L2_MAX_BYTES = 1_800_000
+const L2_MAX_COMPACT_EVENTS = 250
 const DEFAULT_SETTLED_QUIET_MS = 120_000
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'circuit_broken', 'abandoned', 'stopped'])
 
@@ -203,6 +288,7 @@ function consumeLineIntoState(state: FileTailState, line: string): void {
     const reqId = typeof r.requestId === 'string' ? r.requestId : ''
     const key = mid && reqId ? `${mid}:${reqId}` : mid || `line:${idx}`
     const ev: TokenEvent = {
+      key: `claude:${key}`,
       t: parseTsSec(r.timestamp),
       model,
       input: Number(uso.input_tokens ?? 0) || 0,
@@ -235,12 +321,14 @@ function consumeLineIntoState(state: FileTailState, line: string): void {
       const cached = Number(uso.cached_input_tokens ?? 0) || 0
       const rawIn = Number(uso.input_tokens ?? 0) || 0
       state.events.push({
+        key: `codex:${idx}`,
         t: parseTsSec(r.timestamp),
         model: state.model,
         input: Math.max(0, rawIn - cached),
         output: Number(uso.output_tokens ?? 0) || 0,
         cacheRead: cached,
-        cacheWrite: 0
+        cacheWrite:
+          Number(uso.cache_write_input_tokens ?? uso.cache_creation_input_tokens ?? 0) || 0
       })
     }
     return
@@ -255,6 +343,7 @@ function consumeLineIntoState(state: FileTailState, line: string): void {
     if (!hasTok) return
     const key = r.step_index !== undefined && r.step_index !== null ? String(r.step_index) : `l${idx}`
     state.dedupMap.set(key, {
+      key: `agy:${key}`,
       t: parseTsSec(r.created_at ?? r.timestamp),
       model: state.model,
       input: Number(r.input_tokens ?? 0) || 0,
@@ -271,19 +360,30 @@ function consumeLineIntoState(state: FileTailState, line: string): void {
     const uso = msg.usage && typeof msg.usage === 'object' ? (msg.usage as Record<string, unknown>) : null
     if (!uso) return
     if (!uso.input && !uso.output && !uso.cacheRead && !uso.totalTokens) return
-    state.events.push({
+    const nativeKey =
+      typeof msg.id === 'string' && msg.id
+        ? msg.id
+        : typeof r.id === 'string' && r.id
+          ? r.id
+          : `l${idx}`
+    const ev: TokenEvent = {
+      key: `omp:${nativeKey}`,
       t: parseTsSec(r.timestamp ?? msg.timestamp),
       model: typeof msg.model === 'string' && msg.model ? msg.model : state.model,
       input: Number(uso.input ?? 0) || 0,
       output: Number(uso.output ?? 0) || 0,
       cacheRead: Number(uso.cacheRead ?? 0) || 0,
       cacheWrite: Number(uso.cacheWrite ?? 0) || 0
-    })
+    }
+    const prevOmp = state.dedupMap.get(nativeKey)
+    const newTotal = ev.input + ev.output + ev.cacheRead + ev.cacheWrite
+    const prevTotal = prevOmp ? prevOmp.input + prevOmp.output + prevOmp.cacheRead + prevOmp.cacheWrite : -1
+    if (!prevOmp || newTotal >= prevTotal) state.dedupMap.set(nativeKey, ev)
   }
 }
 
 function finalizeStateEvents(state: FileTailState): TokenEvent[] {
-  if (state.provider === 'claude' || state.provider === 'antigravity') {
+  if (state.provider === 'claude' || state.provider === 'antigravity' || state.provider === 'omp') {
     return [...state.dedupMap.values()]
   }
   return state.events
@@ -426,43 +526,70 @@ function computeFileSignature(fileStats: Array<{ path: string; size: number; mti
   return createHash('sha256').update(raw).digest('hex').slice(0, 16)
 }
 
-function partitionEventsAcrossDispatches(
+function dedupeSessionEvents(events: TokenEvent[]): TokenEvent[] {
+  const byKey = new Map<string, number>()
+  const out: TokenEvent[] = []
+  for (const ev of events) {
+    const key = ev.key ?? `idx:${out.length}`
+    const existingIdx = byKey.get(key)
+    if (existingIdx === undefined) {
+      byKey.set(key, out.length)
+      out.push(ev.key ? ev : { ...ev, key })
+      continue
+    }
+    const prev = out[existingIdx]
+    const prevTotal = prev.input + prev.output + prev.cacheRead + prev.cacheWrite
+    const curTotal = ev.input + ev.output + ev.cacheRead + ev.cacheWrite
+    if (curTotal >= prevTotal) out[existingIdx] = ev.key ? ev : { ...ev, key }
+  }
+  return out
+}
+
+/** Half-open attribution window `[start, end)` for a dispatch; null when no reliable start exists. */
+function dispatchAttributionWindow(d: LocalDispatchRecord, nowSec: number): { start: number; end: number } | null {
+  if (d.startTs === null || !Number.isFinite(d.startTs)) return null
+  let end: number
+  if (d.endTs !== null && Number.isFinite(d.endTs)) {
+    end = d.endTs
+  } else if (!TERMINAL_STATUSES.has(d.status)) {
+    end = Math.max(d.startTs, nowSec)
+  } else {
+    return null
+  }
+  if (end <= d.startTs) return null
+  return { start: d.startTs, end }
+}
+
+function attributeSharedSessionEvents(
   allEvents: TokenEvent[],
-  dlist: LocalDispatchRecord[]
-): Map<string, TokenEvent[]> {
-  const sorted = dlist.slice().sort((a, b) => (a.startTs ?? 0) - (b.startTs ?? 0))
+  dlist: LocalDispatchRecord[],
+  sessionId: string,
+  provider: string,
+  nowSec: number
+): { byDispatch: Map<string, TokenEvent[]>; pending: PendingTokenEvent[] } {
+  const sorted = dlist.slice().sort((a, b) => (a.startTs ?? 0) - (b.startTs ?? 0) || a.dispatchId.localeCompare(b.dispatchId))
   const buckets = new Map<string, TokenEvent[]>()
   for (const d of sorted) buckets.set(d.dispatchId, [])
+  const windows = sorted.map((d) => ({ d, win: dispatchAttributionWindow(d, nowSec) }))
+  const pending: PendingTokenEvent[] = []
 
   for (const ev of allEvents) {
-    const et = ev.t
-    let chosen: string | null = null
-    if (et !== null) {
-      for (const d of sorted) {
-        const start = (d.startTs ?? 0) - 5
-        const end = (d.endTs ?? Number.POSITIVE_INFINITY) + 5
-        if (et >= start && et <= end) {
-          chosen = d.dispatchId
-          break
-        }
-      }
-      if (chosen === null) {
-        let bestDist = Number.POSITIVE_INFINITY
-        for (const d of sorted) {
-          const mid = ((d.startTs ?? 0) + (d.endTs ?? d.startTs ?? 0)) / 2
-          const dist = Math.abs(et - mid)
-          if (dist < bestDist) {
-            bestDist = dist
-            chosen = d.dispatchId
-          }
-        }
-      }
+    if (ev.t === null) {
+      pending.push({ ...ev, sessionId, provider, reason: 'missing_event_time' })
+      continue
     }
-    const targetId = chosen ?? sorted[0].dispatchId
-    buckets.get(targetId)!.push(ev)
+    const matches = windows.filter((w) => w.win && ev.t! >= w.win.start && ev.t! < w.win.end)
+    if (matches.length === 1) {
+      buckets.get(matches[0].d.dispatchId)!.push(ev)
+    } else if (matches.length === 0) {
+      pending.push({ ...ev, sessionId, provider, reason: 'no_matching_dispatch' })
+    } else {
+      pending.push({ ...ev, sessionId, provider, reason: 'overlapping_dispatches' })
+    }
   }
-  return buckets
+  return { byDispatch: buckets, pending }
 }
+
 
 function normalizeEnv(env?: TailerEnv) {
   return {
@@ -511,22 +638,22 @@ export class TokenTailer {
   private async loadL2(storage?: StoragePort): Promise<L2CacheBlob> {
     if (this.l2Cache) return this.l2Cache
     if (!storage) {
-      this.l2Cache = { version: 1, entries: {} }
+      this.l2Cache = { version: 2, entries: {} }
       return this.l2Cache
     }
     try {
       const raw = await storage.get(L2_CACHE_KEY)
       if (raw && typeof raw === 'object') {
         const obj = raw as Partial<L2CacheBlob>
-        if (obj.version === 1 && obj.entries && typeof obj.entries === 'object') {
-          this.l2Cache = { version: 1, entries: { ...obj.entries } }
+        if ((obj.version === 1 || obj.version === 2) && obj.entries && typeof obj.entries === 'object') {
+          this.l2Cache = { version: 2, entries: { ...obj.entries } }
           return this.l2Cache
         }
       }
     } catch {
       // ignore corrupted cache
     }
-    this.l2Cache = { version: 1, entries: {} }
+    this.l2Cache = { version: 2, entries: {} }
     return this.l2Cache
   }
 
@@ -675,7 +802,7 @@ export class TokenTailer {
 
   async collect(opts: {
     dispatches: LocalDispatchRecord[]
-    coordinatorWindows: Array<{ runId: string; sessionId: string; startTs: number; endTs: number }>
+    coordinatorWindows: CoordinatorWindowInput[]
     storage?: StoragePort
     allowRescan?: boolean
   }): Promise<TokenCollectionResult> {
@@ -706,21 +833,31 @@ export class TokenTailer {
     let totalDispatches = 0
     let attributedDispatches = 0
     let rescannedOnce = false
+    const pending: PendingTokenEvent[] = []
+    const nowSec = Math.round(now / 1000)
+    const durationOf = (d: LocalDispatchRecord): number | null =>
+      d.startTs !== null && d.endTs !== null ? Math.round((d.endTs - d.startTs) * 10) / 10 : null
 
     for (const [sid, dlist] of bySession) {
       totalDispatches += dlist.length
-      if (!sid || !records.has(sid)) {
+      const fillUnknown = (provider: string, model: string | null, detail: TokenEventDetail): void => {
         for (const d of dlist) {
           byDispatch.set(d.dispatchId, {
             dispatchId: d.dispatchId,
             sessionId: sid,
-            provider: 'unknown',
-            model: d.dockModel || 'unknown',
+            provider,
+            model: model || d.dockModel || provider || 'unknown',
             provenance: 'unknown_missing',
             usage: emptyTokenBucket(),
-            durationSec: d.startTs !== null && d.endTs !== null ? Math.round((d.endTs - d.startTs) * 10) / 10 : null
+            events: [],
+            detail,
+            durationSec: durationOf(d)
           })
         }
+      }
+
+      if (!sid || !records.has(sid)) {
+        fillUnknown('unknown', 'unknown', 'missing')
         continue
       }
 
@@ -728,61 +865,36 @@ export class TokenTailer {
       const allowRescan = Boolean(opts.allowRescan && !rescannedOnce)
       const resolved = this.resolveSessionFiles(rec, allowRescan)
       if (allowRescan && resolved.paths.length > 0) rescannedOnce = true
-
-      if (resolved.paths.length === 0) {
-        for (const d of dlist) {
-          byDispatch.set(d.dispatchId, {
-            dispatchId: d.dispatchId,
-            sessionId: sid,
-            provider: resolved.provider,
-            model: resolved.optModel || d.dockModel || resolved.provider,
-            provenance: 'unknown_missing',
-            usage: emptyTokenBucket(),
-            durationSec: d.startTs !== null && d.endTs !== null ? Math.round((d.endTs - d.startTs) * 10) / 10 : null
-          })
-        }
-        continue
-      }
-
-      const fileStats: Array<{ path: string; size: number; mtimeMs: number }> = []
-      let maxMtime = 0
-      for (const p of resolved.paths) {
-        try {
-          const st = statSync(p)
-          fileStats.push({ path: p, size: st.size, mtimeMs: st.mtimeMs })
-          if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
-        } catch {
-          // ignore disappeared file
-        }
-      }
-      const sig = computeFileSignature(fileStats)
-      const isSettled =
-        dlist.every((d) => TERMINAL_STATUSES.has(d.status)) &&
-        maxMtime > 0 &&
-        now - maxMtime >= this.env.settledQuietMs
-
       const l2Hit = cache.entries[sid]
-      const canUseL2 =
-        Boolean(l2Hit && l2Hit.sig === sig) &&
-        (dlist.length === 1 || Boolean(l2Hit?.compactEvents))
 
-      if (canUseL2 && l2Hit) {
-        cacheHits++
-        l2Hit.lastAccessedAt = now
-        if (dlist.length === 1) {
-          const d = dlist[0]
-          attributedDispatches++
-          byDispatch.set(d.dispatchId, {
-            dispatchId: d.dispatchId,
-            sessionId: sid,
-            provider: l2Hit.provider,
-            model: l2Hit.model || resolved.optModel || d.dockModel || l2Hit.provider,
-            provenance: 'exact_exclusive',
-            usage: l2Hit.bucket,
-            durationSec: d.startTs !== null && d.endTs !== null ? Math.round((d.endTs - d.startTs) * 10) / 10 : null
-          })
-        } else {
-          const events: TokenEvent[] = (l2Hit.compactEvents ?? []).map(([t, input, output, cacheRead, cacheWrite]) => ({
+      let provider = resolved.provider
+      let modelHint = resolved.optModel
+      let events: TokenEvent[] | null = null
+      let summaryBucket: TokenBucket | null = null
+
+      if (resolved.paths.length > 0) {
+        const fileStats: Array<{ path: string; size: number; mtimeMs: number }> = []
+        let maxMtime = 0
+        for (const p of resolved.paths) {
+          try {
+            const st = statSync(p)
+            fileStats.push({ path: p, size: st.size, mtimeMs: st.mtimeMs })
+            if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
+          } catch {
+            // ignore disappeared file
+          }
+        }
+        const sig = computeFileSignature(fileStats)
+        const isSettled =
+          dlist.every((d) => TERMINAL_STATUSES.has(d.status)) &&
+          maxMtime > 0 &&
+          now - maxMtime >= this.env.settledQuietMs
+
+        if (l2Hit && l2Hit.sig === sig && l2Hit.compactEvents) {
+          cacheHits++
+          l2Hit.lastAccessedAt = now
+          events = (l2Hit.compactEvents ?? []).map(([t, input, output, cacheRead, cacheWrite, key], idx) => ({
+            key: key || `idx:${idx}`,
             t,
             model: l2Hit.model || l2Hit.provider,
             input,
@@ -790,113 +902,279 @@ export class TokenTailer {
             cacheRead,
             cacheWrite
           }))
-          const split = partitionEventsAcrossDispatches(events, dlist)
-          for (const d of dlist) {
-            attributedDispatches++
-            const usage = sumTokenEvents(split.get(d.dispatchId) ?? [])
-            byDispatch.set(d.dispatchId, {
-              dispatchId: d.dispatchId,
-              sessionId: sid,
-              provider: l2Hit.provider,
-              model: usage.primaryModel || l2Hit.model || resolved.optModel || d.dockModel || l2Hit.provider,
-              provenance: 'exact_window_split',
-              usage,
-              durationSec: d.startTs !== null && d.endTs !== null ? Math.round((d.endTs - d.startTs) * 10) / 10 : null
-            })
+          provider = l2Hit.provider || provider
+          modelHint = l2Hit.model || modelHint
+        } else {
+          // 摘要不足（无逐事件明细）或缓存失效时回源解析日志
+          const rawEvents: TokenEvent[] = []
+          for (const p of resolved.paths) {
+            const read = this.fileTailer.readFileEvents(resolved.provider, p)
+            if (read) rawEvents.push(...read.events)
+          }
+          events = dedupeSessionEvents(rawEvents)
+          const fullBucket = sumTokenEvents(events)
+          if (isSettled && fileStats.length > 0) {
+            const compactEvents: CompactEventTuple[] | undefined =
+              events.length <= L2_MAX_COMPACT_EVENTS
+                ? events.map((e) => [
+                    e.t !== null ? e.t : null,
+                    e.input,
+                    e.output,
+                    e.cacheRead,
+                    e.cacheWrite,
+                    e.key ?? ''
+                  ])
+                : undefined
+            cache.entries[sid] = {
+              sig,
+              provider: resolved.provider,
+              model: fullBucket.primaryModel ?? resolved.optModel,
+              bucket: fullBucket,
+              ...(compactEvents ? { compactEvents } : {}),
+              lastAccessedAt: now
+            }
+            cacheDirty = true
           }
         }
-        continue
+      } else if (l2Hit && l2Hit.compactEvents) {
+        cacheHits++
+        l2Hit.lastAccessedAt = now
+        events = (l2Hit.compactEvents ?? []).map(([t, input, output, cacheRead, cacheWrite, key], idx) => ({
+          key: key || `idx:${idx}`,
+          t,
+          model: l2Hit.model || l2Hit.provider,
+          input,
+          output,
+          cacheRead,
+          cacheWrite
+        }))
+        provider = l2Hit.provider || provider
+        modelHint = l2Hit.model || modelHint
+      } else if (l2Hit) {
+        // 源日志不可用但有一份仅汇总的缓存：全量账单可用，逐事件明细标记为不足。
+        summaryBucket = l2Hit.bucket
+        provider = l2Hit.provider || provider
+        modelHint = l2Hit.model || modelHint
       }
 
-      // L1 incremental tail parse
-      const allEvents: TokenEvent[] = []
-      for (const p of resolved.paths) {
-        const read = this.fileTailer.readFileEvents(resolved.provider, p)
-        if (read) allEvents.push(...read.events)
-      }
-
-      const fullBucket = sumTokenEvents(allEvents)
-      if (isSettled && fileStats.length > 0) {
-        const compactEvents: CompactEventTuple[] | undefined =
-          dlist.length > 1 && allEvents.length <= 250
-            ? allEvents.map((e) => [
-                e.t !== null ? Math.round(e.t) : null,
-                e.input,
-                e.output,
-                e.cacheRead,
-                e.cacheWrite
-              ])
-            : undefined
-        cache.entries[sid] = {
-          sig,
-          provider: resolved.provider,
-          model: fullBucket.primaryModel ?? resolved.optModel,
-          bucket: fullBucket,
-          ...(compactEvents ? { compactEvents } : {}),
-          lastAccessedAt: now
-        }
-        cacheDirty = true
-      }
-
-      if (dlist.length === 1) {
-        const d = dlist[0]
-        attributedDispatches++
-        byDispatch.set(d.dispatchId, {
-          dispatchId: d.dispatchId,
-          sessionId: sid,
-          provider: resolved.provider,
-          model: fullBucket.primaryModel || resolved.optModel || d.dockModel || resolved.provider,
-          provenance: 'exact_exclusive',
-          usage: fullBucket,
-          durationSec: d.startTs !== null && d.endTs !== null ? Math.round((d.endTs - d.startTs) * 10) / 10 : null
-        })
-      } else {
-        const split = partitionEventsAcrossDispatches(allEvents, dlist)
-        for (const d of dlist) {
+      if (events !== null) {
+        const fullBucket = sumTokenEvents(events)
+        if (dlist.length === 1) {
+          const d = dlist[0]
           attributedDispatches++
-          const usage = sumTokenEvents(split.get(d.dispatchId) ?? [])
           byDispatch.set(d.dispatchId, {
             dispatchId: d.dispatchId,
             sessionId: sid,
-            provider: resolved.provider,
-            model: usage.primaryModel || fullBucket.primaryModel || resolved.optModel || d.dockModel || resolved.provider,
-            provenance: 'exact_window_split',
-            usage,
-            durationSec: d.startTs !== null && d.endTs !== null ? Math.round((d.endTs - d.startTs) * 10) / 10 : null
+            provider,
+            model: fullBucket.primaryModel || modelHint || d.dockModel || provider,
+            provenance: 'exact_exclusive',
+            usage: fullBucket,
+            events,
+            detail: 'events',
+            durationSec: durationOf(d)
+          })
+        } else {
+          const attr = attributeSharedSessionEvents(events, dlist, sid, provider, nowSec)
+          for (const d of dlist) {
+            attributedDispatches++
+            const dEvents = attr.byDispatch.get(d.dispatchId) ?? []
+            const usage = sumTokenEvents(dEvents)
+            byDispatch.set(d.dispatchId, {
+              dispatchId: d.dispatchId,
+              sessionId: sid,
+              provider,
+              model: usage.primaryModel || fullBucket.primaryModel || modelHint || d.dockModel || provider,
+              provenance: 'exact_window_split',
+              usage,
+              events: dEvents,
+              detail: 'events',
+              durationSec: durationOf(d)
+            })
+          }
+          pending.push(...attr.pending)
+        }
+      } else if (summaryBucket) {
+        if (dlist.length === 1) {
+          const d = dlist[0]
+          attributedDispatches++
+          byDispatch.set(d.dispatchId, {
+            dispatchId: d.dispatchId,
+            sessionId: sid,
+            provider,
+            model: modelHint || summaryBucket.primaryModel || d.dockModel || provider,
+            provenance: 'exact_exclusive',
+            usage: summaryBucket,
+            events: [],
+            detail: 'summary_only',
+            durationSec: durationOf(d)
+          })
+        } else {
+          fillUnknown(provider, modelHint, 'summary_only')
+          pending.push({
+            key: `${sid}:summary`,
+            t: null,
+            model: modelHint || summaryBucket.primaryModel || '',
+            input: summaryBucket.input,
+            output: summaryBucket.output,
+            cacheRead: summaryBucket.cacheRead,
+            cacheWrite: summaryBucket.cacheWrite,
+            sessionId: sid,
+            provider,
+            reason: 'summary_only'
           })
         }
+      } else {
+        fillUnknown(provider, modelHint, 'missing')
       }
     }
 
-    // Coordinator sessions (approximate interval attribution — kept strictly separate from Worker totals)
-    const byCoordinatorSessionRun = new Map<string, CoordinatorTokenMetric>()
-    const coordEventsCache = new Map<string, { provider: string; optModel: string | null; events: TokenEvent[] }>()
+    // Coordinator sessions (approximate interval attribution — kept strictly separate from Worker totals).
+    // Attribution happens once over every coordinator window in the complete related set:
+    // a single event belongs to at most one Run window, overlapping runs leave it pending
+    // (counted once at the parent scope), and a missing start never guesses a lookback window.
+    const coordinatorWindows: CoordinatorWindowInfo[] = []
+    const seenCoordWin = new Set<string>()
     for (const cw of opts.coordinatorWindows) {
-      const rec = records.get(cw.sessionId)
-      if (!rec) continue
-      let loaded = coordEventsCache.get(cw.sessionId)
-      if (!loaded) {
-        const resolved = this.resolveSessionFiles(rec, false)
-        if (resolved.paths.length === 0) continue
-        const evs: TokenEvent[] = []
-        for (const p of resolved.paths) {
-          const read = this.fileTailer.readFileEvents(resolved.provider, p)
-          if (read) evs.push(...read.events)
-        }
-        loaded = { provider: resolved.provider, optModel: resolved.optModel, events: evs }
-        coordEventsCache.set(cw.sessionId, loaded)
+      if (!cw.runId || !cw.sessionId) continue
+      const key = `${cw.runId}:${cw.sessionId}`
+      if (seenCoordWin.has(key)) continue
+      seenCoordWin.add(key)
+      const startTs = typeof cw.startTs === 'number' && Number.isFinite(cw.startTs) ? cw.startTs : null
+      const endTs = typeof cw.endTs === 'number' && Number.isFinite(cw.endTs) ? cw.endTs : null
+      let gapReason: CoordinatorGapReason | null = cw.gapReason ?? null
+      if (!gapReason) {
+        if (startTs === null) gapReason = 'missing_start'
+        else if (endTs === null || endTs <= startTs) gapReason = 'missing_end'
       }
-      const winStart = cw.startTs - 60
-      const winEnd = cw.endTs + 300
-      const windowEvents = loaded.events.filter((e) => e.t !== null && e.t >= winStart && e.t <= winEnd)
-      const bucket = sumTokenEvents(windowEvents)
-      byCoordinatorSessionRun.set(`${cw.runId}:${cw.sessionId}`, {
+      coordinatorWindows.push({
+        runId: cw.runId,
         sessionId: cw.sessionId,
-        provider: loaded.provider,
-        model: bucket.primaryModel ?? loaded.optModel,
-        provenance: 'interval_approx',
-        bucket
+        startTs,
+        endTs,
+        extendedToAsOf: Boolean(cw.extendedToAsOf),
+        gapReason
       })
+    }
+    const byCoordinatorSessionRun = new Map<string, CoordinatorTokenMetric>()
+    const coordinatorPending: PendingCoordinatorEvent[] = []
+    const coordWindowGaps = new Map<string, CoordinatorWindowGap>()
+    for (const w of coordinatorWindows) {
+      if (w.gapReason) {
+        coordWindowGaps.set(`${w.runId}:${w.sessionId}`, {
+          runId: w.runId,
+          sessionId: w.sessionId,
+          reason: w.gapReason
+        })
+      }
+    }
+    const coordWindowsBySession = new Map<string, CoordinatorWindowInfo[]>()
+    for (const w of coordinatorWindows) {
+      const arr = coordWindowsBySession.get(w.sessionId) ?? []
+      arr.push(w)
+      coordWindowsBySession.set(w.sessionId, arr)
+    }
+    for (const [sessionId, windows] of coordWindowsBySession) {
+      const rec = records.get(sessionId)
+      const markMissingSource = (): void => {
+        for (const w of windows) {
+          coordWindowGaps.set(`${w.runId}:${w.sessionId}`, {
+            runId: w.runId,
+            sessionId,
+            reason: 'missing_source'
+          })
+        }
+      }
+      if (!rec) {
+        markMissingSource()
+        continue
+      }
+      const resolved = this.resolveSessionFiles(rec, false)
+      if (resolved.paths.length === 0) {
+        markMissingSource()
+        continue
+      }
+      const rawEvents: TokenEvent[] = []
+      for (const p of resolved.paths) {
+        const read = this.fileTailer.readFileEvents(resolved.provider, p)
+        if (read) rawEvents.push(...read.events)
+      }
+      const events = dedupeSessionEvents(rawEvents)
+      const validWindows = windows.filter(
+        (w): w is CoordinatorWindowInfo & { startTs: number; endTs: number } =>
+          !w.gapReason && w.startTs !== null && w.endTs !== null
+      )
+      const missingStartWindows = windows.filter((w) => w.gapReason === 'missing_start')
+      const missingEndWindows = windows.filter((w) => w.gapReason === 'missing_end')
+      const runEvents = new Map<string, TokenEvent[]>()
+      for (const w of windows) runEvents.set(w.runId, [])
+
+      for (const ev of events) {
+        if (ev.t === null) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: windows.map((w) => w.runId),
+            reason: 'missing_event_time'
+          })
+          continue
+        }
+        const t = ev.t
+        const matches = validWindows.filter((w) => t >= w.startTs && t < w.endTs)
+        if (matches.length === 1) {
+          runEvents.get(matches[0].runId)!.push(ev)
+        } else if (matches.length > 1) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: matches.map((w) => w.runId),
+            reason: 'overlapping_runs'
+          })
+        } else if (missingStartWindows.length > 0) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: missingStartWindows.map((w) => w.runId),
+            reason: 'missing_start'
+          })
+        } else if (missingEndWindows.length > 0) {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: missingEndWindows.map((w) => w.runId),
+            reason: 'missing_end'
+          })
+        } else {
+          coordinatorPending.push({
+            ...ev,
+            sessionId,
+            provider: resolved.provider,
+            runIds: windows.map((w) => w.runId),
+            reason: 'no_matching_run'
+          })
+        }
+      }
+
+      for (const w of windows) {
+        const dEvents = runEvents.get(w.runId) ?? []
+        const bucket = sumTokenEvents(dEvents)
+        byCoordinatorSessionRun.set(`${w.runId}:${sessionId}`, {
+          sessionId,
+          provider: resolved.provider,
+          model: bucket.primaryModel ?? resolved.optModel,
+          provenance: 'interval_approx',
+          bucket,
+          runId: w.runId,
+          startTs: w.startTs,
+          endTs: w.endTs,
+          extendedToAsOf: w.extendedToAsOf,
+          events: dEvents,
+          ...(w.gapReason ? { gapReason: w.gapReason } : {})
+        })
+      }
     }
 
     if (cacheDirty) {
@@ -907,6 +1185,10 @@ export class TokenTailer {
     return {
       byDispatch,
       byCoordinatorSessionRun,
+      pending,
+      coordinatorWindows,
+      coordinatorPending,
+      coordinatorWindowGaps: [...coordWindowGaps.values()],
       coveragePct: totalDispatches > 0 ? Math.round((attributedDispatches / totalDispatches) * 1000) / 10 : 100,
       cacheHits,
       totalSessions,

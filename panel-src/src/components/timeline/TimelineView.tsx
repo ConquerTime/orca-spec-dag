@@ -15,11 +15,16 @@ import {
 } from '../../store/useDashboardStore'
 import {
   dispatchTip,
+  fmtAbsTs,
   fmtDurLong,
+  fmtTok,
   primaryDurationShort,
   requirementTimeTip,
   timeMetricsTip,
-  timelineRangeLabel
+  timelineRangeLabel,
+  tokenBreakdownText,
+  tokenUsageTip,
+  workloadTip
 } from '../../lib/format'
 import {
   TL_BASE_W,
@@ -37,6 +42,7 @@ import {
 import { Icon, statusIcon } from '../icons/Icon'
 
 const RANGES: Array<[TimelineRange, string]> = [
+  ['1h', '1小时'],
   ['7d', '7天'],
   ['30d', '30天'],
   ['all', '全部']
@@ -55,14 +61,25 @@ function DispatchSegment({
 }) {
   const left = x(sp.s)
   const width = Math.max(2, x(sp.e) - left)
-  const dashed =
-    t.category === 'rework_fix' ||
-    t.category === 'rework_review' ||
-    t.category === 'sync_wave' ||
-    t.category === 'isolated_wave'
+  const workload = d.workload || (d.isRework || t.isRework ? 'rework' : 'normal')
+  const cat =
+    workload === 'rework'
+      ? 'rework_fix'
+      : workload === 'sync'
+        ? t.category === 'isolated_wave'
+          ? 'isolated_wave'
+          : 'sync_wave'
+        : workload === 'quality'
+          ? t.category === 'core_dev' || t.category === 'rework_fix' || t.category === 'unclassified'
+            ? 'core_review'
+            : t.category
+          : workload === 'unknown'
+            ? 'unclassified'
+            : 'core_dev'
+  const dashed = workload === 'rework' || workload === 'sync'
   const cls = [
     'tl-seg',
-    `cat-${t.category}`,
+    `cat-${cat}`,
     dashed ? 'tl-dash' : '',
     d.status === 'failed' ? 'failed' : '',
     d.ongoing ? 'ongoing' : ''
@@ -73,6 +90,7 @@ function DispatchSegment({
     <div
       className={cls}
       data-tl-seg="1"
+      data-tl-workload={workload}
       style={{ left: `${left.toFixed(1)}px`, width: `${width.toFixed(1)}px` }}
       title={dispatchTip(t, d)}
     />
@@ -128,6 +146,10 @@ function TimelineToolbar({
         <span className="tl-leg">
           <i className="tl-swatch cat-sync_wave tl-dash" />
           同步
+        </span>
+        <span className="tl-leg">
+          <i className="tl-swatch cat-unclassified" />
+          待判定
         </span>
         <span className="tl-leg">
           <i className="tl-swatch tl-wait-swatch" />
@@ -331,9 +353,9 @@ export default function TimelineView() {
       visibleNodes,
       laneUnion,
       laneWait,
-      laneTip: lane.durations
-        ? requirementTimeTip(lane.title, lane.durations)
-        : timeMetricsTip(lane.title, lane.metrics),
+      laneTip: `${
+        lane.durations ? requirementTimeTip(lane.title, lane.durations) : timeMetricsTip(lane.title, lane.metrics)
+      }${lane.tokens ? `\n${tokenUsageTip(lane.tokens)}` : ''}`,
       collapsed
     })
   }
@@ -380,7 +402,7 @@ export default function TimelineView() {
       </div>
       <div
         className="tl-metric"
-        title={`返工/同步类别活跃时长 ${fmtDurLong(sm.reworkSec)} ÷ 总活跃时长`}
+        title={`确认返工派发区间并集 ${fmtDurLong(sm.reworkSec)} ÷ 总活跃时长（不含首次开发、复审与同步）`}
       >
         <Icon name="flame" size={13} />
         <div>
@@ -390,12 +412,71 @@ export default function TimelineView() {
           </div>
         </div>
       </div>
-      <div className="tl-metric tl-metric-meta" title="所选范围内 Dispatch / 子任务 / 进行中数量">
+      {validPay.tokens ? (
+        <div className="tl-metric" title={tokenUsageTip(validPay.tokens)}>
+          <Icon name="target" size={13} />
+          <div>
+            <div className="k">
+              窗口 Token · 覆盖 {validPay.tokens.coverage.dispatchWithEvents}/
+              {validPay.tokens.coverage.dispatchTotal}
+              {validPay.tokens.coverage.dispatchSummaryOnly
+                ? ` · 摘要不足 ${validPay.tokens.coverage.dispatchSummaryOnly}`
+                : ''}
+            </div>
+            <div className="v">
+              {validPay.tokens.status === 'unknown' && validPay.tokens.coverage.dispatchTotal > 0
+                ? '未知'
+                : fmtTok(validPay.tokens.bucket.total)}
+              {validPay.tokens.pending.total > 0 ? (
+                <span className="tl-tok-pending"> · 待定 {fmtTok(validPay.tokens.pending.total)}</span>
+              ) : null}
+            </div>
+            <div className="tl-tok-split">{tokenBreakdownText(validPay.tokens.bucket)}</div>
+          </div>
+        </div>
+      ) : null}
+      {validPay.coordinator && validPay.coordinator.status !== 'unassigned' ? (
+        <div
+          className="tl-metric"
+          title={[
+            '协调者估算（区间近似，与 Worker 分列，跨 Run 交叠只计一次）',
+            ` Worker ${fmtTok(validPay.coordinator.workerTotal)} + 协调者 ${fmtTok(validPay.coordinator.bucket.total)} = ${fmtTok(validPay.coordinator.combinedTotal)} · 协调占比 ${validPay.coordinator.sharePct === null ? '—' : `${validPay.coordinator.sharePct}%`}`,
+            ` 无法区分 ${fmtTok(validPay.coordinator.unidentifiable.total)}（${validPay.coordinator.unidentifiableEvents} 条）`,
+            ...validPay.coordinator.notes.map((n) => `\n${n}`)
+          ].join('\n')}
+        >
+          <Icon name="approx" size={13} />
+          <div>
+            <div className="k">
+              协调者估算 · 占比{' '}
+              {validPay.coordinator.sharePct === null ? '—' : `${validPay.coordinator.sharePct}%`}
+            </div>
+            <div className="v">
+              {validPay.coordinator.status === 'unknown' && validPay.coordinator.bucket.total === 0
+                ? '未知'
+                : fmtTok(validPay.coordinator.bucket.total)}
+              {validPay.coordinator.unidentifiable.total > 0 ? (
+                <span className="tl-tok-pending">
+                  {' '}
+                  · 无法区分 {fmtTok(validPay.coordinator.unidentifiable.total)}
+                </span>
+              ) : null}
+            </div>
+            <div className="tl-tok-split">
+              {validPay.coordinator.windowStart !== null || validPay.coordinator.windowEnd !== null
+                ? `${fmtAbsTs(validPay.coordinator.windowStart)} → ${fmtAbsTs(validPay.coordinator.windowEnd)}`
+                : '估算区间未知'}
+            </div>
+          </div>
+        </div>
+      ) : null}
+      <div className="tl-metric tl-metric-meta" title="所选范围内 Dispatch / 子任务 / 进行中数量；复审与同步单列，待判定不计入正常投入">
         <div>
           <div className="k">范围口径 · {timelineRangeLabel(validPay.range)}</div>
           <div className="v">
             {sm.dispatchCount} 派发 · {sm.nodeCount} 子任务
             {sm.ongoingCount ? ` · ${sm.ongoingCount} 进行中` : ''}
+            {` · 复审 ${fmtDurLong(sm.reviewSec ?? 0)} · 同步 ${fmtDurLong(sm.syncSec ?? 0)} · 待判定 ${fmtDurLong(sm.unknownSec ?? 0)}`}
           </div>
         </div>
       </div>
@@ -525,7 +606,9 @@ export default function TimelineView() {
                       state.selectedKind === 'node' &&
                       state.selectedSpecKey === lane.specKey &&
                       state.selectedNodeId === n.id
-                    const nodeTip = timeMetricsTip(`${n.label} ${n.title}`, n.metrics)
+                    const nodeTip = `${timeMetricsTip(`${n.label} ${n.title}`, n.metrics)}${
+                      n.tokens ? `\n${tokenUsageTip(n.tokens)}` : ''
+                    }`
                     const nodeTasks = timelineTasksForNode(n, validPay)
                     const dispatchItems = nodeClippedDispatchList(n, validPay)
                     const mergedNode = mergeClientSpans(
@@ -571,6 +654,9 @@ export default function TimelineView() {
                                 : n.metrics.activeSec
                                   ? fmtDurLong(n.metrics.activeSec)
                                   : '无执行'}
+                              {n.tokens && n.tokens.coverage.dispatchTotal > 0
+                                ? ` · ${n.tokens.status === 'unknown' ? 'Token未知' : fmtTok(n.tokens.bucket.total)}`
+                                : ''}
                             </span>
                           </div>
                           <div className="tl-track" style={{ width: trackW }}>
@@ -617,7 +703,9 @@ export default function TimelineView() {
                             const tMerged = mergeClientSpans(tItems.map((it) => ({ s: it.sp.s, e: it.sp.e })))
                             const tWait = gapsFromMerged(tMerged)
                             const tMetrics = clientMetricsFromDispatches(t.dispatches, validPay, t.isRework)
-                            const tTip = timeMetricsTip(t.title, tMetrics)
+                            const tTip = `${timeMetricsTip(t.title, tMetrics)}${
+                              t.tokens ? `\n${tokenUsageTip(t.tokens)}` : ''
+                            }`
                             return (
                               <div key={`task-${tkey}`}>
                                 <div
@@ -652,6 +740,9 @@ export default function TimelineView() {
                                     </span>
                                     <span className="tl-row-metrics">
                                       {tMetrics.unknown ? '未知' : fmtDurLong(tMetrics.activeSec)}
+                                      {t.tokens && t.tokens.coverage.dispatchTotal > 0
+                                        ? ` · ${t.tokens.status === 'unknown' ? 'Token未知' : fmtTok(t.tokens.bucket.total)}`
+                                        : ''}
                                     </span>
                                   </div>
                                   <div className="tl-track" style={{ width: trackW }}>
@@ -705,11 +796,15 @@ export default function TimelineView() {
                                         <div className="tl-label tl-label-disp">
                                           <span className="tl-disp-model">{d.model || '—'}</span>
                                           <span className="tl-row-name">
+                                            {d.workload ? `${workloadTip(d.workload)} · ` : ''}
                                             {d.status}
                                             {d.ongoing ? ' · 进行中' : ''}
                                           </span>
                                           <span className="tl-row-metrics">
                                             {fmtDurLong(dur)}
+                                            {d.tokens && d.tokens.coverage.dispatchTotal > 0
+                                              ? ` · ${d.tokens.status === 'unknown' ? 'Token未知' : fmtTok(d.tokens.bucket.total)}`
+                                              : ''}
                                             {d.turns ? ` · ${d.turns}r` : ''}
                                           </span>
                                         </div>

@@ -3,6 +3,7 @@
 // cross-Run deduplicated Token ledgers, large-Spec auto-folding, and manager alerts.
 
 import type { DiscoveredSpec } from './discovery.ts'
+import { computeCoordinatorLedger } from './coordinatorUsage.ts'
 import type { GhPrNode, GhRepoGraph, GhSubIssueNode } from './githubSync.ts'
 import type {
   HostSnapshot,
@@ -20,6 +21,10 @@ import {
   type CrossSpecLink,
   type DashboardPayload,
   type DashboardSummary,
+  type DispatchClassification,
+  type DispatchReasonCode,
+  type DispatchSignalCode,
+  type DispatchWorkload,
   type DualTokenLedger,
   type FoldMeta,
   type NodeStatus,
@@ -63,11 +68,14 @@ const SYNC_PATCH_SAFE_BYTES = 180 * 1024 // strict safety margin under 200 KiB b
 
 function timeMetricsForDispatches(
   dispatches: LocalDispatchRecord[],
-  reworkDispatchIds: Set<string>,
+  dispatchWorkloads: Map<string, DispatchWorkload>,
   nowSec: number = Date.now() / 1000
 ) {
   return computeTimeMetrics(
-    dispatches.map((d) => toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId))),
+    dispatches.map((d) => {
+      const workload = dispatchWorkloads.get(d.dispatchId) ?? 'unknown'
+      return toTimedDispatchInput(d, workload === 'rework', workload)
+    }),
     { nowSec }
   )
 }
@@ -222,67 +230,202 @@ export function extractRoleFromTitle(title: string): string | null {
   return m ? m[1] : null
 }
 
+export type StepClassification = {
+  category: StepCategory
+  role: string | null
+  workload: DispatchWorkload
+  isRework: boolean
+  reworkReason: ReworkReason
+  basis: string
+  dispatchClasses: DispatchClassification[]
+}
+
 export function classifyStep(opts: {
   title: string
   status: string
   dispatches: LocalDispatchRecord[]
   turns: number
+  turnsByDispatch?: Map<string, number>
   reworkRegex: RegExp
   highTurnsThreshold: number
-}): {
-  category: StepCategory
-  role: string | null
-  isRework: boolean
-  reworkReason: ReworkReason
-} {
+}): StepClassification {
   const role = extractRoleFromTitle(opts.title)
   const rLow = (role ?? '').toLowerCase()
   const tLow = opts.title.toLowerCase()
 
-  let category: StepCategory = 'core_dev'
-  let ruleHit = opts.reworkRegex.test(opts.title)
+  let category: StepCategory = 'unclassified'
+  let explicitFix = false
 
   if (rLow === 'dev' || rLow === 'work') {
     category = 'core_dev'
-    ruleHit = false
   } else if (rLow === 'review') {
     category = 'core_review'
-    ruleHit = false
   } else if (rLow === 'accept') {
     category = 'core_accept'
-    ruleHit = false
   } else if (rLow.startsWith('sync') || /同步|合入最新|\bsync\b/i.test(tLow)) {
     category = 'sync_wave'
-    ruleHit = true
   } else if (rLow.startsWith('isolated') || /隔离|\bisolated\b/i.test(tLow)) {
     category = 'isolated_wave'
-    ruleHit = true
-  } else if (rLow.startsWith('fix') || rLow.startsWith('final') || rLow.startsWith('preview') || /返工|修复|重跑|must-fix/i.test(opts.title)) {
+  } else if (rLow.startsWith('fix') || rLow.startsWith('rework') || /返工|修复|重跑|must-fix/i.test(tLow)) {
     category = 'rework_fix'
-    ruleHit = true
-  } else if ((rLow.startsWith('review') && rLow !== 'review') || /复审|r[2-9]\b|增量审查/i.test(opts.title)) {
+    explicitFix = true
+  } else if (rLow.startsWith('review') || /复审|r[2-9]\b|增量审查/i.test(tLow)) {
     category = 'rework_review'
-    ruleHit = true
-  } else if (/双轴审查|独立.*审查|独审|\breview\b/i.test(opts.title)) {
+  } else if (/双轴审查|独立.*审查|独审|\breview\b/i.test(tLow)) {
     category = 'core_review'
-  } else if (/核对|盘点|追溯|杂项|核查/.test(opts.title) && !/归集|实现|开发/.test(opts.title)) {
+  } else if (/核对|盘点|追溯|杂项|核查/.test(tLow) && !/归集|实现|开发/.test(tLow)) {
     category = 'cross_check'
+  } else if (rLow.startsWith('final') || rLow.startsWith('preview')) {
+    category = 'core_review'
   }
 
-  const structuralHit =
-    opts.dispatches.length > 1 ||
-    opts.dispatches.some((d) => Boolean(d.retryOfDispatchId || d.followUpOfDispatchId)) ||
-    opts.status === 'failed' ||
-    opts.turns > opts.highTurnsThreshold
+  const roleLocksRule =
+    rLow === 'dev' || rLow === 'work' || rLow === 'review' || rLow === 'accept'
+  const wordlistHit = !roleLocksRule && opts.reworkRegex.test(opts.title)
+  const isQuality =
+    category === 'core_review' ||
+    category === 'core_accept' ||
+    category === 'rework_review' ||
+    category === 'cross_check'
+  const isSync = category === 'sync_wave' || category === 'isolated_wave'
 
+  const dispatchClasses: DispatchClassification[] = opts.dispatches.map((d, idx) => {
+    const signals: DispatchSignalCode[] = []
+    if (d.retryOfDispatchId) signals.push('retry')
+    if (d.followUpOfDispatchId) signals.push('follow_up')
+    if (d.status === 'failed') signals.push('failed')
+    if (d.status === 'cancelled') signals.push('cancelled')
+    const turnsForDispatch = opts.turnsByDispatch?.get(d.dispatchId)
+    const highTurns =
+      typeof turnsForDispatch === 'number'
+        ? turnsForDispatch > opts.highTurnsThreshold
+        : idx === 0 && opts.turns > opts.highTurnsThreshold
+    if (highTurns) signals.push('high_turns')
+    if (wordlistHit) signals.push('wordlist')
+    if (opts.dispatches.length > 1) signals.push('repeated_dispatch')
+
+    const base = {
+      dispatchId: d.dispatchId || null,
+      signals
+    }
+
+    if (d.retryOfDispatchId) {
+      const reasonCode: DispatchReasonCode = 'retry_of'
+      return {
+        ...base,
+        workload: 'rework' as const,
+        category: 'rework_fix' as const,
+        isRework: true,
+        reasonCode,
+        reason: `确认失败重试关系（retry_of=${d.retryOfDispatchId}）`
+      }
+    }
+
+    if (isSync) {
+      return {
+        ...base,
+        workload: 'sync' as const,
+        category,
+        isRework: false,
+        reasonCode: 'collaboration_sync' as const,
+        reason: category === 'isolated_wave' ? '协作投入：隔离补验，单列不计返工' : '协作投入：主干同步，单列不计返工'
+      }
+    }
+
+    if (explicitFix) {
+      return {
+        ...base,
+        workload: 'rework' as const,
+        category: 'rework_fix' as const,
+        isRework: true,
+        reasonCode: 'explicit_fix' as const,
+        reason: idx === 0 ? '首次派发即为明确修复任务' : '明确修复任务的后续派发'
+      }
+    }
+
+    if (isQuality) {
+      return {
+        ...base,
+        workload: 'quality' as const,
+        category,
+        isRework: false,
+        reasonCode: 'quality_review' as const,
+        reason: category === 'rework_review' ? '复审/质量保障，单列不计返工' : '质量保障（审查/验收/核查），单列不计返工'
+      }
+    }
+
+    if (category === 'core_dev') {
+      if (idx > 0) {
+        return {
+          ...base,
+          workload: 'normal' as const,
+          category: 'core_dev' as const,
+          isRework: false,
+          reasonCode: d.followUpOfDispatchId ? ('follow_up' as const) : ('normal_repeat' as const),
+          reason: d.followUpOfDispatchId
+            ? '后续跟进派发（follow_up），无确认失败重试关系，仅提示不计返工'
+            : '重复派发但无确认失败重试关系，仅提示不计返工'
+        }
+      }
+      return {
+        ...base,
+        workload: 'normal' as const,
+        category: 'core_dev' as const,
+        isRework: false,
+        reasonCode: 'first_dev' as const,
+        reason: '首次开发/正常推进'
+      }
+    }
+
+    return {
+      ...base,
+      workload: 'unknown' as const,
+      category: 'unclassified' as const,
+      isRework: false,
+      reasonCode: 'unclassified' as const,
+      reason:
+        signals.length > 0
+          ? '无法从标题或角色确认分类；仅保留事实/规则提示，待判定且不计入正常投入'
+          : '无法从标题或角色确认分类，待判定且不计入正常投入'
+    }
+  })
+
+  const hasRetry = dispatchClasses.some((c) => c.isRework && c.reasonCode === 'retry_of')
+  const hasExplicitFix = dispatchClasses.some((c) => c.isRework && c.reasonCode === 'explicit_fix')
   const reworkReason: ReworkReason =
-    structuralHit && ruleHit ? 'both' : structuralHit ? 'structural' : ruleHit ? 'rule' : 'none'
+    hasRetry && hasExplicitFix ? 'both' : hasRetry ? 'structural' : hasExplicitFix ? 'rule' : 'none'
+  const isRework = dispatchClasses.some((c) => c.isRework)
+
+  let workload: DispatchWorkload = 'normal'
+  if (isRework) workload = 'rework'
+  else if (dispatchClasses.some((c) => c.workload === 'sync')) workload = 'sync'
+  else if (dispatchClasses.some((c) => c.workload === 'quality')) workload = 'quality'
+  else if (dispatchClasses.length > 0 && dispatchClasses.every((c) => c.workload === 'unknown')) workload = 'unknown'
+  else if (dispatchClasses.length === 0 && category === 'unclassified') workload = 'unknown'
+
+  const firstRework = dispatchClasses.find((c) => c.isRework)
+  const primary = firstRework ?? dispatchClasses[0]
+  let basis = primary?.reason ?? '尚无派发记录'
+  if (!primary) {
+    if (explicitFix) basis = '明确修复任务（尚无派发记录）'
+    else if (isSync) basis = '协作同步任务（尚无派发记录）'
+    else if (isQuality) basis = '质量保障任务（尚无派发记录）'
+    else basis = '无法从标题或角色确认分类，尚无派发记录'
+  }
+  if (dispatchClasses.length === 0 && opts.status === 'failed') {
+    basis += '；终态失败仅作事实提示，不单独判定返工'
+  } else if (opts.turns > opts.highTurnsThreshold && !dispatchClasses.some((c) => c.signals.includes('high_turns'))) {
+    basis += '；超高轮次仅作事实提示，不单独判定返工'
+  }
 
   return {
     category,
     role,
-    isRework: structuralHit || ruleHit,
-    reworkReason
+    workload,
+    isRework,
+    reworkReason,
+    basis,
+    dispatchClasses
   }
 }
 
@@ -463,7 +606,7 @@ function aggregateLedgerFromDispatches(opts: {
   currentDispatches: LocalDispatchRecord[]
   allDispatches: LocalDispatchRecord[]
   tokenResult: TokenCollectionResult
-  reworkDispatchIds: Set<string>
+  dispatchWorkloads: Map<string, DispatchWorkload>
 }): DualTokenLedger {
   const seenCur = new Set<string>()
   const curBuckets: TokenBucket[] = []
@@ -477,9 +620,12 @@ function aggregateLedgerFromDispatches(opts: {
   const seenAll = new Set<string>()
   const allBuckets: TokenBucket[] = []
   const provSet = new Set<TokenProvenance>()
+  let normalTokensTotal = 0
+  let reviewTokensTotal = 0
+  let syncTokensTotal = 0
+  let unknownTokensTotal = 0
   let reworkTokensTotal = 0
   let reworkStepsTotal = 0
-  const reworkTasksSeen = new Set<string>()
 
   for (const d of opts.allDispatches) {
     if (!d.dispatchId || seenAll.has(d.dispatchId)) continue
@@ -488,13 +634,14 @@ function aggregateLedgerFromDispatches(opts: {
     if (m) {
       allBuckets.push(m.usage)
       provSet.add(m.provenance)
-      if (opts.reworkDispatchIds.has(d.dispatchId)) {
+      const workload = opts.dispatchWorkloads.get(d.dispatchId) ?? 'unknown'
+      if (workload === 'rework') {
         reworkTokensTotal += m.usage.total
-        if (!reworkTasksSeen.has(d.taskId)) {
-          reworkTasksSeen.add(d.taskId)
-          reworkStepsTotal++
-        }
-      }
+        reworkStepsTotal++
+      } else if (workload === 'quality') reviewTokensTotal += m.usage.total
+      else if (workload === 'sync') syncTokensTotal += m.usage.total
+      else if (workload === 'unknown') unknownTokensTotal += m.usage.total
+      else normalTokensTotal += m.usage.total
     }
   }
 
@@ -512,7 +659,11 @@ function aggregateLedgerFromDispatches(opts: {
     dispatchCountCurrent: seenCur.size,
     dispatchCountTotal: seenAll.size,
     reworkTokensTotal,
-    reworkStepsTotal
+    reworkStepsTotal,
+    normalTokensTotal,
+    reviewTokensTotal,
+    syncTokensTotal,
+    unknownTokensTotal
   }
 }
 
@@ -821,8 +972,8 @@ export function buildManagerAlerts(opts: {
           severity: 'P2',
           kind: 'high_rework',
           anchor: node.issueNumber ? `#${node.issueNumber}` : spec.shortLabel.slice(0, 6),
-          summary: `返工 ${node.reworkCount} 步`,
-          tooltip: `${node.title} 累计 ${node.reworkCount} 个返工/同步步骤`,
+          summary: `返工 ${node.reworkCount} 次`,
+          tooltip: `${node.title} 确认返工 ${node.reworkCount} 次派发（已排除首次开发、复审与同步）`,
           specKey: spec.specKey,
           nodeId: node.id
         })
@@ -851,9 +1002,10 @@ function buildDashboardSummary(opts: {
   coordinationItems: CoordinationItem[]
   bundle: LocalRunsBundle
   tokenResult: TokenCollectionResult
-  reworkDispatchIds: Set<string>
+  dispatchWorkloads: Map<string, DispatchWorkload>
   reworkTaskKeys: Set<string>
   totalTaskKeys: number
+  nowSec: number
 }): DashboardSummary {
   let totalTasks = 0
   let completed = 0
@@ -894,6 +1046,10 @@ function buildDashboardSummary(opts: {
   let nonCacheTokens = 0
   let workerTurns = 0
   let reworkTokens = 0
+  let normalTokens = 0
+  let reviewTokens = 0
+  let syncTokens = 0
+  let unknownTokens = 0
 
   for (const d of opts.bundle.allDispatches) {
     if (seenDisp.has(d.dispatchId)) continue
@@ -904,15 +1060,26 @@ function buildDashboardSummary(opts: {
     nonCacheTokens += m.usage.nonCache
     workerTurns += m.usage.turns
     if (currentRunIds.has(d.runId)) currentRunTokens += m.usage.total
-    if (opts.reworkDispatchIds.has(d.dispatchId)) reworkTokens += m.usage.total
+    const workload = opts.dispatchWorkloads.get(d.dispatchId) ?? 'unknown'
+    if (workload === 'rework') reworkTokens += m.usage.total
+    else if (workload === 'quality') reviewTokens += m.usage.total
+    else if (workload === 'sync') syncTokens += m.usage.total
+    else if (workload === 'unknown') unknownTokens += m.usage.total
+    else normalTokens += m.usage.total
   }
 
-  let coordinatorApproxTokens = 0
-  let coordinatorApproxTurns = 0
-  for (const cm of opts.tokenResult.byCoordinatorSessionRun.values()) {
-    coordinatorApproxTokens += cm.bucket.total
-    coordinatorApproxTurns += cm.bucket.turns
+  const scopedRunIds = new Set<string>()
+  for (const s of opts.specs) {
+    if (s.currentRunId) scopedRunIds.add(s.currentRunId)
+    for (const rid of s.historicalRunIds) scopedRunIds.add(rid)
   }
+  const coordinatorLedger = computeCoordinatorLedger(opts.tokenResult, {
+    runIds: scopedRunIds,
+    workerTotal: historicalTotalTokens,
+    asOf: opts.nowSec
+  })
+  const coordinatorApproxTokens = coordinatorLedger.bucket.total
+  const coordinatorApproxTurns = coordinatorLedger.bucket.turns
 
   return {
     totalTasks,
@@ -932,6 +1099,10 @@ function buildDashboardSummary(opts: {
     totalSteps: opts.totalTaskKeys,
     reworkTokensPct: historicalTotalTokens > 0 ? Math.round((reworkTokens / historicalTotalTokens) * 1000) / 10 : 0,
     reworkStepsPct: opts.totalTaskKeys > 0 ? Math.round((opts.reworkTaskKeys.size / opts.totalTaskKeys) * 1000) / 10 : 0,
+    normalTokens,
+    reviewTokens,
+    syncTokens,
+    unknownTokens,
     coordinatorApproxTokens,
     coordinatorApproxTurns,
     conflictingPrs: conflictPrs.size,
@@ -977,20 +1148,42 @@ export function projectSpecDashboard(opts: {
   }
 
   // Classify every task across involved runs once
-  const globalReworkDispatchIds = new Set<string>()
+  const globalDispatchWorkloads = new Map<string, DispatchWorkload>()
   const globalReworkTaskKeys = new Set<string>()
   let globalTotalTaskKeys = 0
   const taskClassMap = new Map<string, ReturnType<typeof classifyStep>>()
   const taskMaxTurns = new Map<string, number>()
 
+  const countWorkload = (tasks: LocalTaskRecord[], workload: DispatchWorkload): number => {
+    const seen = new Set<string>()
+    let n = 0
+    for (const t of tasks) {
+      const cls = taskClassMap.get(t.id)
+      if (!cls) continue
+      for (const c of cls.dispatchClasses) {
+        if (c.workload !== workload) continue
+        if (c.dispatchId) {
+          if (seen.has(c.dispatchId)) continue
+          seen.add(c.dispatchId)
+        }
+        n++
+      }
+    }
+    return n
+  }
+
   for (const [, tasks] of opts.bundle.tasksByRun) {
     for (const t of tasks) {
       globalTotalTaskKeys++
       const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+      const turnsByDispatch = new Map<string, number>()
       let turns = 0
       for (const d of ds) {
         const m = opts.tokenResult.byDispatch.get(d.dispatchId)
-        if (m) turns += m.usage.turns
+        if (m) {
+          turnsByDispatch.set(d.dispatchId, m.usage.turns)
+          turns += m.usage.turns
+        }
       }
       taskMaxTurns.set(t.id, turns)
       const cls = classifyStep({
@@ -998,14 +1191,15 @@ export function projectSpecDashboard(opts: {
         status: t.status,
         dispatches: ds,
         turns,
+        turnsByDispatch,
         reworkRegex,
         highTurnsThreshold: opts.settings.highTurnsThreshold
       })
       taskClassMap.set(t.id, cls)
-      if (cls.isRework) {
-        globalReworkTaskKeys.add(`${t.runId}:${t.id}`)
-        for (const d of ds) globalReworkDispatchIds.add(d.dispatchId)
+      for (const c of cls.dispatchClasses) {
+        if (c.dispatchId) globalDispatchWorkloads.set(c.dispatchId, c.workload)
       }
+      if (cls.isRework) globalReworkTaskKeys.add(`${t.runId}:${t.id}`)
     }
   }
 
@@ -1153,13 +1347,14 @@ export function projectSpecDashboard(opts: {
           }
         }
 
-        const reworkCount = allTs.filter((t) => taskClassMap.get(t.id)?.isRework).length
+        const reworkCount = countWorkload(allTs, 'rework')
+        const pendingCount = countWorkload(allTs, 'unknown')
         const maxTurns = Math.max(0, ...allTs.map((t) => taskMaxTurns.get(t.id) ?? 0))
         const ledger = aggregateLedgerFromDispatches({
           currentDispatches: curDs,
           allDispatches: allDs,
           tokenResult: opts.tokenResult,
-          reworkDispatchIds: globalReworkDispatchIds
+          dispatchWorkloads: globalDispatchWorkloads
         })
 
         const hasUnclosedCrossSpecBlocker = crossDepsIn.some((c) => c.peerState !== 'CLOSED')
@@ -1207,8 +1402,9 @@ export function projectSpecDashboard(opts: {
             cycleWarning: false
           },
           reworkCount,
+          pendingCount,
           maxTurns,
-          time: timeMetricsForDispatches(allDs, globalReworkDispatchIds, nowSec)
+          time: timeMetricsForDispatches(allDs, globalDispatchWorkloads, nowSec)
         })
       }
 
@@ -1231,7 +1427,8 @@ export function projectSpecDashboard(opts: {
         for (const t of specLevelHistTasks) slotAllDs.push(...(opts.bundle.dispatchesByTask.get(t.id) ?? []))
         const allSlotTs = [...specLevelCurTasks, ...specLevelHistTasks]
         const hostMatch = matchWorkspaceAndAgent([], slotAllDs, opts.host, opts.bundle.boundTerminalByDispatch)
-        const reworkCount = allSlotTs.filter((t) => taskClassMap.get(t.id)?.isRework).length
+        const reworkCount = countWorkload(allSlotTs, 'rework')
+        const pendingCount = countWorkload(allSlotTs, 'unknown')
         const maxTurns = Math.max(0, ...allSlotTs.map((t) => taskMaxTurns.get(t.id) ?? 0))
         const latest = specLevelCurTasks[specLevelCurTasks.length - 1] ?? null
         nodes.push({
@@ -1264,7 +1461,7 @@ export function projectSpecDashboard(opts: {
             currentDispatches: slotCurDs,
             allDispatches: slotAllDs,
             tokenResult: opts.tokenResult,
-            reworkDispatchIds: globalReworkDispatchIds
+            dispatchWorkloads: globalDispatchWorkloads
           }),
           currentStepCount: specLevelCurTasks.length,
           historyStepCount: specLevelHistTasks.length,
@@ -1276,9 +1473,10 @@ export function projectSpecDashboard(opts: {
             cycleWarning: false
           },
           reworkCount,
+          pendingCount,
           maxTurns,
           isSpecLevelSlot: true,
-          time: timeMetricsForDispatches(slotAllDs, globalReworkDispatchIds, nowSec)
+          time: timeMetricsForDispatches(slotAllDs, globalDispatchWorkloads, nowSec)
         })
       }
     } else {
@@ -1316,7 +1514,7 @@ export function projectSpecDashboard(opts: {
             currentDispatches: sp.currentRunId === t.runId ? ds : [],
             allDispatches: ds,
             tokenResult: opts.tokenResult,
-            reworkDispatchIds: globalReworkDispatchIds
+            dispatchWorkloads: globalDispatchWorkloads
           }),
           currentStepCount: sp.currentRunId === t.runId ? 1 : 0,
           historyStepCount: sp.currentRunId === t.runId ? 0 : 1,
@@ -1327,9 +1525,10 @@ export function projectSpecDashboard(opts: {
             waitingHuman: hostMatch.agentState === 'blocked' || hostMatch.agentState === 'waiting',
             cycleWarning: false
           },
-          reworkCount: cls?.isRework ? 1 : 0,
+          reworkCount: countWorkload([t], 'rework'),
+          pendingCount: countWorkload([t], 'unknown'),
           maxTurns: turns,
-          time: timeMetricsForDispatches(ds, globalReworkDispatchIds, nowSec)
+          time: timeMetricsForDispatches(ds, globalDispatchWorkloads, nowSec)
         })
       }
     }
@@ -1357,7 +1556,13 @@ export function projectSpecDashboard(opts: {
       currentDispatches: currentRunDispatches,
       allDispatches: allSpecDispatches,
       tokenResult: opts.tokenResult,
-      reworkDispatchIds: globalReworkDispatchIds
+      dispatchWorkloads: globalDispatchWorkloads
+    })
+    const specRunIds = [sp.currentRunId, ...sp.historicalRunIds].filter((x): x is string => Boolean(x))
+    const coordinatorUsage = computeCoordinatorLedger(opts.tokenResult, {
+      runIds: specRunIds,
+      workerTotal: specLedger.historicalTotal.total,
+      asOf: nowSec
     })
 
     let coordinatorApprox: CoordinatorApproxSummary | null = null
@@ -1378,15 +1583,15 @@ export function projectSpecDashboard(opts: {
 
     const foldMeta = computeFoldMeta(nodes, intraEdges)
     const displayTitle = parentGraph?.title ?? sp.itemTitle
-    const specRunIds = [sp.currentRunId, ...sp.historicalRunIds].filter((x): x is string => Boolean(x))
     const durationMetrics = computeRequirementDurations({
       scope: 'requirement',
       evidence: sp.timeEvidence,
       runCreatedAts: specRunIds.map((rid) => opts.bundle.runs.get(rid)?.createdAt ?? null),
       taskCompletedAts: allSpecTasks.map((t) => t.completedAt),
-      dispatches: allSpecDispatches.map((d) =>
-        toTimedDispatchInput(d, globalReworkDispatchIds.has(d.dispatchId))
-      ),
+      dispatches: allSpecDispatches.map((d) => {
+        const workload = globalDispatchWorkloads.get(d.dispatchId) ?? 'unknown'
+        return toTimedDispatchInput(d, workload === 'rework', workload)
+      }),
       nowSec
     })
 
@@ -1411,11 +1616,12 @@ export function projectSpecDashboard(opts: {
       counts,
       tokens: specLedger,
       coordinatorApprox,
+      coordinatorUsage,
       nodes,
       intraEdges,
       foldMeta,
       hasCycle: topo.hasCycle,
-      time: timeMetricsForDispatches(allSpecDispatches, globalReworkDispatchIds, nowSec),
+      time: timeMetricsForDispatches(allSpecDispatches, globalDispatchWorkloads, nowSec),
       ...(sp.timeEvidence !== undefined ? { timeEvidence: sp.timeEvidence } : {}),
       durationMetrics,
       criticalPath
@@ -1445,9 +1651,10 @@ export function projectSpecDashboard(opts: {
     coordinationItems: opts.coordinationItems,
     bundle: opts.bundle,
     tokenResult: opts.tokenResult,
-    reworkDispatchIds: globalReworkDispatchIds,
+    dispatchWorkloads: globalDispatchWorkloads,
     reworkTaskKeys: globalReworkTaskKeys,
-    totalTaskKeys: globalTotalTaskKeys
+    totalTaskKeys: globalTotalTaskKeys,
+    nowSec
   })
 
   return {
@@ -1483,7 +1690,7 @@ export function projectRunDashboard(opts: {
   const dispatches = opts.bundle.dispatchesByRun.get(opts.runId) ?? []
   const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
 
-  const reworkDispatchIds = new Set<string>()
+  const dispatchWorkloads = new Map<string, DispatchWorkload>()
   const reworkTaskKeys = new Set<string>()
   const nodes: SubTaskNode[] = []
   const taskIds = new Set(tasks.map((t) => t.id))
@@ -1493,23 +1700,28 @@ export function projectRunDashboard(opts: {
 
   for (const t of tasks) {
     const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+    const turnsByDispatch = new Map<string, number>()
     let turns = 0
     for (const d of ds) {
       const m = opts.tokenResult.byDispatch.get(d.dispatchId)
-      if (m) turns += m.usage.turns
+      if (m) {
+        turnsByDispatch.set(d.dispatchId, m.usage.turns)
+        turns += m.usage.turns
+      }
     }
     const cls = classifyStep({
       title: t.title,
       status: t.status,
       dispatches: ds,
       turns,
+      turnsByDispatch,
       reworkRegex,
       highTurnsThreshold: opts.settings.highTurnsThreshold
     })
-    if (cls.isRework) {
-      reworkTaskKeys.add(`${t.runId}:${t.id}`)
-      for (const d of ds) reworkDispatchIds.add(d.dispatchId)
+    for (const c of cls.dispatchClasses) {
+      if (c.dispatchId) dispatchWorkloads.set(c.dispatchId, c.workload)
     }
+    if (cls.isRework) reworkTaskKeys.add(`${t.runId}:${t.id}`)
     const hostMatch = matchWorkspaceAndAgent([], ds, opts.host, opts.bundle.boundTerminalByDispatch)
     const deps = t.deps.filter((d) => taskIds.has(d))
     const missingDeps = t.deps.filter((d) => !taskIds.has(d))
@@ -1538,7 +1750,7 @@ export function projectRunDashboard(opts: {
         currentDispatches: ds,
         allDispatches: ds,
         tokenResult: opts.tokenResult,
-        reworkDispatchIds
+        dispatchWorkloads
       }),
       currentStepCount: 1,
       historyStepCount: 0,
@@ -1549,9 +1761,20 @@ export function projectRunDashboard(opts: {
         waitingHuman: hostMatch.agentState === 'blocked' || hostMatch.agentState === 'waiting',
         cycleWarning: false
       },
-      reworkCount: cls.isRework ? 1 : 0,
+      reworkCount: new Set(
+        cls.dispatchClasses
+          .map((c, i) => ({ ...c, key: c.dispatchId ?? `${t.id}-${i}` }))
+          .filter((c) => c.isRework)
+          .map((c) => c.key)
+      ).size,
+      pendingCount: new Set(
+        cls.dispatchClasses
+          .map((c, i) => ({ ...c, key: c.dispatchId ?? `${t.id}-${i}` }))
+          .filter((c) => c.workload === 'unknown')
+          .map((c) => c.key)
+      ).size,
       maxTurns: turns,
-      time: timeMetricsForDispatches(ds, reworkDispatchIds, nowSec)
+      time: timeMetricsForDispatches(ds, dispatchWorkloads, nowSec)
     })
   }
 
@@ -1575,6 +1798,21 @@ export function projectRunDashboard(opts: {
       }
     }
   }
+  const runLedger = run
+    ? aggregateLedgerFromDispatches({
+        currentDispatches: dispatches,
+        allDispatches: dispatches,
+        tokenResult: opts.tokenResult,
+        dispatchWorkloads
+      })
+    : null
+  const coordinatorUsage = run
+    ? computeCoordinatorLedger(opts.tokenResult, {
+        runIds: [run.id],
+        workerTotal: runLedger?.historicalTotal.total ?? 0,
+        asOf: nowSec
+      })
+    : null
 
   const lane: SpecSwimlane | null = run
     ? {
@@ -1596,26 +1834,23 @@ export function projectRunDashboard(opts: {
         currentRunObjective: run.objective,
         historicalRunIds: [],
         counts: summarizeCounts(nodes),
-        tokens: aggregateLedgerFromDispatches({
-          currentDispatches: dispatches,
-          allDispatches: dispatches,
-          tokenResult: opts.tokenResult,
-          reworkDispatchIds
-        }),
+        tokens: runLedger!,
         coordinatorApprox,
+        ...(coordinatorUsage ? { coordinatorUsage } : {}),
         nodes,
         intraEdges,
         foldMeta: computeFoldMeta(nodes, intraEdges),
         hasCycle: topo.hasCycle,
-        time: timeMetricsForDispatches(dispatches, reworkDispatchIds, nowSec),
+        time: timeMetricsForDispatches(dispatches, dispatchWorkloads, nowSec),
         durationMetrics: computeRequirementDurations({
           scope: 'run',
           evidence: undefined,
           runCreatedAts: run ? [run.createdAt] : [],
           taskCompletedAts: tasks.map((t) => t.completedAt),
-          dispatches: dispatches.map((d) =>
-            toTimedDispatchInput(d, reworkDispatchIds.has(d.dispatchId))
-          ),
+          dispatches: dispatches.map((d) => {
+            const workload = dispatchWorkloads.get(d.dispatchId) ?? 'unknown'
+            return toTimedDispatchInput(d, workload === 'rework', workload)
+          }),
           nowSec
         }),
         criticalPath
@@ -1638,9 +1873,10 @@ export function projectRunDashboard(opts: {
     coordinationItems: [],
     bundle: opts.bundle,
     tokenResult: opts.tokenResult,
-    reworkDispatchIds,
+    dispatchWorkloads,
     reworkTaskKeys,
-    totalTaskKeys: tasks.length
+    totalTaskKeys: tasks.length,
+    nowSec
   })
 
   return {
@@ -1748,12 +1984,14 @@ export function projectSpecSteps(opts: {
     const providers = new Set<string>()
     const models = new Set<string>()
     const provs = new Set<TokenProvenance>()
+    const turnsByDispatch = new Map<string, number>()
     let durSec = 0
     let hasDur = false
     for (const d of ds) {
       const m = opts.tokenResult.byDispatch.get(d.dispatchId)
       if (m) {
         buckets.push(m.usage)
+        turnsByDispatch.set(d.dispatchId, m.usage.turns)
         providers.add(m.provider)
         models.add(m.model)
         provs.add(m.provenance)
@@ -1769,6 +2007,7 @@ export function projectSpecSteps(opts: {
       status: t.status,
       dispatches: ds,
       turns: usage.turns,
+      turnsByDispatch,
       reworkRegex,
       highTurnsThreshold: opts.settings.highTurnsThreshold
     })
@@ -1791,6 +2030,8 @@ export function projectSpecSteps(opts: {
       category: cls.category,
       isRework: cls.isRework,
       reworkReason: cls.reworkReason,
+      workload: cls.workload,
+      classificationBasis: cls.basis,
       role: cls.role,
       issueNumber: opts.issueNumber,
       deps: t.deps.filter((d) => activeSet.has(d)),

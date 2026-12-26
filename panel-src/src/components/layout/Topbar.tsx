@@ -207,7 +207,7 @@ export default function Topbar() {
           </span>
           <span
             className="metric-chip orange"
-            title={`返工与同步环节占比：${s.reworkSteps}/${s.totalSteps} 步 (${s.reworkStepsPct}%) · ${s.reworkTokensPct}% Token`}
+            title={`确认返工占比：${s.reworkSteps}/${s.totalSteps} 步 (${s.reworkStepsPct}%) · ${s.reworkTokensPct}% Token；不含首次开发、复审与同步（复审 ${fmtTok(s.reviewTokens ?? 0)} · 同步 ${fmtTok(s.syncTokens ?? 0)} · 待判定 ${fmtTok(s.unknownTokens ?? 0)}）`}
           >
             <Icon name="flame" size={11} />
             {s.reworkTokensPct}%
@@ -221,6 +221,17 @@ export default function Topbar() {
         >
           <span className={`sync-dot ${fr.githubStatus}`} />
           <span>{fmtTime(fr.githubSyncedAt || fr.localAt)}</span>
+        </button>
+        <button
+          id="btn-analysis"
+          className="icon-btn analysis-entry-btn"
+          type="button"
+          title="AI 分析：检测能力并安全发起独立原生对话"
+          aria-label="AI 分析"
+          onClick={() => dashboardActions.openAnalysis()}
+        >
+          <Icon name="bot" size={13} />
+          <span>AI 分析</span>
         </button>
         <button
           id="btn-refresh"

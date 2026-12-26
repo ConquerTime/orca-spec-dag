@@ -1,12 +1,16 @@
 // Pure display formatters and human-readable tooltip copy (migrated from app.js).
 
 import type {
+  DispatchSignalCode,
+  DispatchWorkload,
   RequirementTimeMetrics,
   StepCategory,
   TimeMetrics,
   TimelineDispatch,
   TimelineRange,
   TimelineTask,
+  TimelineTokenUsage,
+  TokenAttributionReason,
   TokenProvenance
 } from '../../../plugin/src/protocol'
 
@@ -67,7 +71,70 @@ export function fmtAbsIso(iso: string | null | undefined, withYear?: boolean): s
 }
 
 export function timelineRangeLabel(range: TimelineRange | string): string {
-  return ({ '7d': '7天', '30d': '30天', all: '全部' } as Record<string, string>)[range] || '全部'
+  return ({ '1h': '最近 1 小时', '7d': '7天', '30d': '30天', all: '全部' } as Record<string, string>)[range] || '全部'
+}
+
+export function coordinatorGapTip(reason: string): string {
+  return (
+    ({
+      missing_start: '缺少起点，不估算回看窗口',
+      missing_end: '缺少可确认的结束事件',
+      missing_source: '缺少会话记录或日志',
+      missing_event_time: '用量事件缺少时间戳',
+      overlapping_runs: '跨 Run 交叠，只计一次且无法归入单个 Run',
+      outside_window: '未命中任何 Run 时段'
+    } as Record<string, string>)[reason] || reason
+  )
+}
+
+export function pendingReasonTip(reason: TokenAttributionReason | string): string {
+  return (
+    ({
+      overlapping_dispatches: '命中多个派发窗口（重叠）',
+      no_matching_dispatch: '未命中任何派发窗口',
+      missing_event_time: '用量事件缺少时间戳',
+      missing_source: '缺少会话记录或日志',
+      summary_only: '仅有会话汇总，无法拆分'
+    } as Record<string, string>)[reason] || reason
+  )
+}
+
+export function tokenBreakdownText(b: {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+}): string {
+  return `新增输入 ${fmtTok(b.input)} · 输出 ${fmtTok(b.output)} · 缓存读 ${fmtTok(b.cacheRead)} · 缓存写 ${fmtTok(b.cacheWrite)}`
+}
+
+export function tokenUsageTip(u: TimelineTokenUsage | null | undefined): string {
+  if (!u) return ''
+  const lines: string[] = []
+  const windowText =
+    u.windowStart !== null || u.windowEnd !== null
+      ? `${fmtAbsTs(u.windowStart)} → ${fmtAbsTs(u.windowEnd)}（左闭右开）`
+      : '全部（截至当前，含无时间戳用量）'
+  lines.push(`用量窗口：${windowText}`)
+  lines.push(
+    `窗口 Token：${fmtTok(u.bucket.total)}（${tokenBreakdownText(u.bucket)} · 命中率 ${u.bucket.cacheHitRate}% · ${u.bucket.turns} 轮）`
+  )
+  lines.push(`待定：${fmtTok(u.pending.total)} · ${u.pendingEvents} 条（不计入任何派发）`)
+  if (u.pendingReasons.length > 0) {
+    lines.push(
+      `待定原因：${u.pendingReasons
+        .map((r) => `${pendingReasonTip(r.reason)} ${r.events} 条 / ${fmtTok(r.tokens)}`)
+        .join('；')}`
+    )
+  }
+  if (u.untimedEvents > 0) {
+    lines.push(`缺少时间戳：${u.untimedEvents} 条 / ${fmtTok(u.untimed.total)}（仅计入全量账单，未放入时段）`)
+  }
+  lines.push(
+    `覆盖：${u.coverage.dispatchWithEvents} 含明细 · ${u.coverage.dispatchSummaryOnly} 仅摘要 · ${u.coverage.dispatchMissing} 缺失 / 共 ${u.coverage.dispatchTotal} 派发 · 状态 ${u.status}`
+  )
+  for (const note of u.coverage.notes) lines.push(note)
+  return lines.join('\n')
 }
 
 export function statusTip(st: string): string {
@@ -93,8 +160,35 @@ export function categoryTip(cat: StepCategory | string): string {
       rework_review: '返工复审',
       sync_wave: '主干同步',
       isolated_wave: '隔离补验',
-      cross_check: '交叉核查'
+      cross_check: '交叉核查',
+      unclassified: '待判定（无法从标题或角色分类）'
     } as Record<string, string>)[cat] || cat
+  )
+}
+
+export function workloadTip(workload: DispatchWorkload | string): string {
+  return (
+    ({
+      normal: '首次开发 / 正常推进',
+      quality: '质量保障（审查 / 复审 / 验收）',
+      rework: '确认返工修复',
+      sync: '协作同步（主干同步 / 隔离补验）',
+      unknown: '待判定（不计入正常投入）'
+    } as Record<string, string>)[workload] || workload
+  )
+}
+
+export function signalTip(code: DispatchSignalCode | string): string {
+  return (
+    ({
+      retry: '失败重试关系',
+      follow_up: '后续派发',
+      failed: '失败终态',
+      cancelled: '已取消',
+      high_turns: '超高轮次',
+      wordlist: '命中词表',
+      repeated_dispatch: '多次派发'
+    } as Record<string, string>)[code] || code
   )
 }
 
@@ -141,12 +235,18 @@ export function dispatchTip(t: TimelineTask, d: TimelineDispatch): string {
   if (d.ongoing) flags.push('进行中（结束取当前时间）')
   if (d.anomalous) flags.push('时间戳异常（已截断）')
   if (d.invalid) flags.push('时间戳不完整（不计入活跃时长）')
+  const tokenLine = d.tokens
+    ? `窗口 Token：${fmtTok(d.tokens.bucket.total)}（${tokenBreakdownText(d.tokens.bucket)}）· ${d.tokens.bucket.turns}轮${d.model ? ` · ${d.model}` : ''}${
+        d.tokens.status === 'unknown' ? ' · 覆盖未知' : d.tokens.status === 'partial' ? ' · 部分覆盖' : ''
+      }`
+    : `Token：${fmtTok(d.tokensTotal)} · ${d.turns}轮${d.model ? ` · ${d.model}` : ''}`
   return [
     t.title,
-    `${categoryTip(t.category)}${t.isRework ? ' · 返工/同步' : ''} · ${d.status}`,
+    `${workloadTip(d.workload)}${d.isRework ? ' · 确认返工' : ''} · ${categoryTip(t.category)} · ${d.status}`,
+    `分类依据：${d.classificationReason || '未提供'}${d.signals.length ? ` · 线索：${d.signals.map(signalTip).join('、')}` : ''}`,
     `起止：${range}`,
     `时长：${fmtDurLong(dur)}${flags.length ? ` · ${flags.join(' · ')}` : ''}`,
-    `Token：${fmtTok(d.tokensTotal)} · ${d.turns}轮${d.model ? ` · ${d.model}` : ''}`
+    tokenLine
   ].join('\n')
 }
 

@@ -2,6 +2,7 @@
 // daily completion buckets, and client-side metrics from task detail dispatches.
 
 import type {
+  TaskDetailDispatch,
   TaskDetailPayload,
   TimeMetrics,
   TimelineDispatch,
@@ -33,6 +34,10 @@ export function mergeClientSpans(list: Span[]): Span[] {
     }
   }
   return out
+}
+
+function unionClientSpans(spans: Span[]): number {
+  return mergeClientSpans(spans).reduce((sum, r) => sum + (r.e - r.s), 0)
 }
 
 export function gapsFromMerged(merged: Span[]): Span[] {
@@ -91,7 +96,13 @@ export function clientMetricsFromDispatches(
     list.push(d)
   }
   const intervals: Span[] = []
-  const reworkIntervals: Span[] = []
+  const classIntervals: Record<string, Span[]> = {
+    normal: [],
+    quality: [],
+    rework: [],
+    sync: [],
+    unknown: []
+  }
   let firstStart: number | null = null
   let lastEnd: number | null = null
   let ongoing = false
@@ -107,7 +118,9 @@ export function clientMetricsFromDispatches(
     const sp = clipSpanClient(d.start, end, pay)
     if (sp && sp.e > sp.s) {
       intervals.push(sp)
-      if (isRework) reworkIntervals.push(sp)
+      const w = d.workload || (d.isRework || isRework ? 'rework' : 'normal')
+      const bucket = classIntervals[w] ?? classIntervals.unknown
+      bucket.push(sp)
     }
   }
   const asOf = pay.endSec ?? Math.floor(Date.now() / 1000)
@@ -121,6 +134,10 @@ export function clientMetricsFromDispatches(
       avgParallelism: null,
       reworkSec: null,
       reworkPct: null,
+      normalSec: null,
+      reviewSec: null,
+      syncSec: null,
+      unknownSec: null,
       dispatchCount: list.length,
       firstStart: null,
       lastEnd: null,
@@ -133,7 +150,7 @@ export function clientMetricsFromDispatches(
   const active = merged.reduce((sum, r) => sum + (r.e - r.s), 0)
   const total = merged.length > 0 ? Math.max(0, merged[merged.length - 1].e - merged[0].s) : 0
   const cumulative = intervals.reduce((sum, r) => sum + Math.max(0, r.e - r.s), 0)
-  const rework = mergeClientSpans(reworkIntervals).reduce((sum, r) => sum + (r.e - r.s), 0)
+  const rework = unionClientSpans(classIntervals.rework)
   return {
     totalSec: total,
     activeSec: active,
@@ -143,6 +160,10 @@ export function clientMetricsFromDispatches(
     avgParallelism: total > 0 ? Math.round((cumulative / total) * 100) / 100 : null,
     reworkSec: rework,
     reworkPct: active > 0 ? Math.round((rework / active) * 1000) / 10 : null,
+    normalSec: unionClientSpans(classIntervals.normal),
+    reviewSec: unionClientSpans(classIntervals.quality),
+    syncSec: unionClientSpans(classIntervals.sync),
+    unknownSec: unionClientSpans(classIntervals.unknown),
     dispatchCount: list.length,
     firstStart,
     lastEnd,
@@ -281,6 +302,14 @@ export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined)
   if (!det || !Array.isArray(det.dispatches) || det.dispatches.length === 0) return null
   const asOf = det.asOf ?? Math.floor(Date.now() / 1000)
   const intervals: Span[] = []
+  const classSpans: Record<string, Span[]> = { normal: [], quality: [], rework: [], sync: [], unknown: [] }
+  const pushInterval = (d: TaskDetailDispatch, s: number, e: number) => {
+    const sp = { s, e }
+    intervals.push(sp)
+    const w = d.workload || (d.isRework ? 'rework' : 'unknown')
+    const bucket = classSpans[w] ?? classSpans.unknown
+    bucket.push(sp)
+  }
   let ongoing = false
   let firstStart: number | null = null
   let lastEnd: number | null = null
@@ -303,14 +332,14 @@ export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined)
       ongoing = true
       const ee = asOf >= s ? asOf : s
       lastEnd = lastEnd === null ? ee : Math.max(lastEnd, ee)
-      if (ee > s) intervals.push({ s, e: ee })
+      if (ee > s) pushInterval(d, s, ee)
       continue
     }
     if (hasEnd && Number.isFinite(parsedEndMs)) {
       let ee = parsedEndMs / 1000
       if (ee < s) ee = s
       lastEnd = lastEnd === null ? ee : Math.max(lastEnd, ee)
-      if (ee > s) intervals.push({ s, e: ee })
+      if (ee > s) pushInterval(d, s, ee)
     }
     // Terminal status with missing/illegal completion time: keep the known start only.
   }
@@ -324,6 +353,10 @@ export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined)
       avgParallelism: null,
       reworkSec: null,
       reworkPct: null,
+      normalSec: null,
+      reviewSec: null,
+      syncSec: null,
+      unknownSec: null,
       dispatchCount: unique.length,
       firstStart: null,
       lastEnd: null,
@@ -340,8 +373,12 @@ export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined)
       dispatchSumSec: null,
       dispatchPeak: 0,
       avgParallelism: null,
-      reworkSec: null,
+      reworkSec: 0,
       reworkPct: null,
+      normalSec: 0,
+      reviewSec: 0,
+      syncSec: 0,
+      unknownSec: 0,
       dispatchCount: unique.length,
       firstStart,
       lastEnd,
@@ -354,6 +391,7 @@ export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined)
   const active = merged.reduce((sum, r) => sum + (r.e - r.s), 0)
   const total = merged.length > 0 ? Math.max(0, merged[merged.length - 1].e - merged[0].s) : null
   const cumulative = intervals.reduce((sum, r) => sum + Math.max(0, r.e - r.s), 0)
+  const rework = unionClientSpans(classSpans.rework)
   return {
     totalSec: total,
     activeSec: active,
@@ -361,8 +399,12 @@ export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined)
     dispatchSumSec: cumulative,
     dispatchPeak: peakClientSpans(intervals),
     avgParallelism: total !== null && total > 0 ? Math.round((cumulative / total) * 100) / 100 : null,
-    reworkSec: null,
-    reworkPct: null,
+    reworkSec: rework,
+    reworkPct: active > 0 ? Math.round((rework / active) * 1000) / 10 : null,
+    normalSec: unionClientSpans(classSpans.normal),
+    reviewSec: unionClientSpans(classSpans.quality),
+    syncSec: unionClientSpans(classSpans.sync),
+    unknownSec: unionClientSpans(classSpans.unknown),
     dispatchCount: unique.length,
     firstStart,
     lastEnd,

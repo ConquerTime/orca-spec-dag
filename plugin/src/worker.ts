@@ -38,17 +38,18 @@ import {
   findRunIdsByDispatchIds,
   getDbFingerprint,
   listRunsSummary,
+  loadRelatedDispatchesBySessions,
   loadRunSpecSignals,
   loadRunsBundle,
   loadTaskDetailRaw,
   LocalFastTrackWatcher,
   lookupSessionLocations,
-  parseTsSec,
   queryHostSnapshot,
   readLocalHeadShas,
   resolveOrcaAppDir,
   type GitShaRunner,
   type HostSnapshot,
+  type LocalDispatchRecord,
   type LocalRunsBundle,
   type RunSpecSignals
 } from './localOrchestration.ts'
@@ -58,7 +59,9 @@ import {
   discoverProjectView,
   type IssueResolver
 } from './sessions.ts'
+import { createAnalysisChatService, type AnalysisCliRunner } from './analysisChat.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
+import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { projectTimeline } from './timeline.ts'
 import {
   classifyStep,
@@ -87,7 +90,13 @@ import {
   type TimelinePayload,
   type ViewMode
 } from './protocol.ts'
-import { emptyTokenBucket, TokenTailer, type TailerEnv, type TokenCollectionResult } from './tokenTailer.ts'
+import {
+  emptyTokenBucket,
+  TokenTailer,
+  type CoordinatorWindowInput,
+  type TailerEnv,
+  type TokenCollectionResult
+} from './tokenTailer.ts'
 
 const MAX_POST_BYTES = 200 * 1024
 const DEFAULT_WATCH_DEBOUNCE_MS = 1500
@@ -101,6 +110,13 @@ export type WorkerRuntimeDeps = {
   gitRunner?: GitShaRunner
   watchDebounceMs?: number
   idleTeardownMs?: number
+  analysisCli?: AnalysisCliRunner
+  analysisHomeDir?: string
+  analysisIndexDir?: string
+  analysisSkillPaths?: string[]
+  analysisShowAttempts?: number
+  analysisSleep?: (ms: number) => Promise<void>
+  analysisNow?: () => number
 }
 
 export type WorkerRuntimeController = {
@@ -189,21 +205,6 @@ async function readPluginSettings(orca: OrcaWorkerApi): Promise<PluginSettings> 
   }
 }
 
-function collectCoordinatorWindows(bundle: LocalRunsBundle): Array<{ runId: string; sessionId: string; startTs: number; endTs: number }> {
-  const out: Array<{ runId: string; sessionId: string; startTs: number; endTs: number }> = []
-  const nowSec = Date.now() / 1000
-  for (const run of bundle.runs.values()) {
-    if (!run.coordinatorSessionId) continue
-    const startTs = parseTsSec(run.createdAt) ?? nowSec - 86400
-    const tasks = bundle.tasksByRun.get(run.id) ?? []
-    const endCandidates = tasks
-      .map((t) => parseTsSec(t.completedAt))
-      .filter((x): x is number => x !== null)
-    const endTs = endCandidates.length > 0 ? Math.max(...endCandidates) : nowSec
-    out.push({ runId: run.id, sessionId: run.coordinatorSessionId, startTs, endTs })
-  }
-  return out
-}
 
 function extractOpenPrBranches(ghGraph: GhRepoGraph | null): Set<string> {
   const set = new Set<string>()
@@ -252,8 +253,47 @@ export function createWorkerRuntime(
     ...deps?.tailerEnv,
     orcaAppDir: deps?.tailerEnv?.orcaAppDir ?? orcaAppDir
   })
+  const analysisChat = createAnalysisChatService(orca, {
+    cli: deps?.analysisCli,
+    orcaAppDir,
+    homeDir: deps?.analysisHomeDir,
+    indexDir: deps?.analysisIndexDir,
+    skillPaths: deps?.analysisSkillPaths,
+    showAttempts: deps?.analysisShowAttempts,
+    sleep: deps?.analysisSleep,
+    now: deps?.analysisNow
+  })
   const idleTeardownMs = deps?.idleTeardownMs ?? DEFAULT_IDLE_TEARDOWN_MS
   const watchDebounceMs = deps?.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
+
+  async function collectWorkerTokens(opts: {
+    dispatches: LocalDispatchRecord[]
+    coordinatorWindows: CoordinatorWindowInput[]
+    allowRescan?: boolean
+  }): Promise<TokenCollectionResult> {
+    const seen = new Set<string>()
+    const merged: LocalDispatchRecord[] = []
+    for (const d of opts.dispatches) {
+      if (!d.dispatchId || seen.has(d.dispatchId)) continue
+      seen.add(d.dispatchId)
+      merged.push(d)
+    }
+    const related = loadRelatedDispatchesBySessions(
+      orchDbPath,
+      opts.dispatches.map((d) => d.assigneeSessionId)
+    )
+    for (const d of related) {
+      if (!d.dispatchId || seen.has(d.dispatchId)) continue
+      seen.add(d.dispatchId)
+      merged.push(d)
+    }
+    return tailer.collect({
+      dispatches: merged,
+      coordinatorWindows: opts.coordinatorWindows,
+      storage,
+      allowRescan: opts.allowRescan
+    })
+  }
 
   const disposables: Disposable[] = []
   const activePanels = new Map<string, { surface: 'panel' | 'editor'; lastSeenAt: number }>()
@@ -450,7 +490,7 @@ export function createWorkerRuntime(
     const reposById = new Map(cachedRepos.map((r) => [r.id, r]))
     const botNames = new Set(cachedBots.map((b) => b.name))
     const botFolderMap = buildBotFolderMap(cachedAgents, botNames)
-    const botItemChats = getBotItemChatsMap()
+    let botItemChats = getBotItemChatsMap()
     const resolver: IssueResolver = (repoSlug, numbers) => resolveIssuesCached(repoSlug, numbers)
 
     let specs: DiscoveredSpec[] = []
@@ -466,6 +506,14 @@ export function createWorkerRuntime(
     let projectKey: string | null = null
 
     if (entityKind === 'project') {
+      // Bot item chats have priority over project worktrees. Load every Bot's items first so a
+      // Bot coordinator session can never be claimed by both views.
+      for (const bot of cachedBots) {
+        if (!cachedItemsByBot.has(bot.name) || opts.forceRefresh) {
+          cachedItemsByBot.set(bot.name, await listBotItems(bot.name, cli))
+        }
+      }
+      botItemChats = getBotItemChatsMap()
       const repoId = opts.projectKey ?? ''
       const foundRepo = cachedRepos.find((r) => r.id === repoId)
       const projectName = foundRepo?.displayName || opts.botName || repoId || '项目'
@@ -512,6 +560,7 @@ export function createWorkerRuntime(
         items = await listBotItems(targetBot.name, cli)
         cachedItemsByBot.set(targetBot.name, items)
       }
+      botItemChats = getBotItemChatsMap()
 
       const discoveredBot = discoverBotSpecs(targetBot, items, runLookup, settings)
       specs = discoveredBot.specs
@@ -581,12 +630,12 @@ export function createWorkerRuntime(
       queryHostSnapshot(orca)
     ])
 
+    const asOf = Math.round(Date.now() / 1000)
     const bundle = loadRunsBundle(orchDbPath, targetRunIds)
-    const coordWindows = collectCoordinatorWindows(bundle)
-    const tokenResult = await tailer.collect({
+    const coordWindows = buildCoordinatorWindows(bundle, asOf)
+    const tokenResult = await collectWorkerTokens({
       dispatches: bundle.allDispatches,
       coordinatorWindows: coordWindows,
-      storage,
       allowRescan: opts.forceRefresh
     })
     const localHeadShas = await readLocalHeadShas(
@@ -623,7 +672,8 @@ export function createWorkerRuntime(
       localHeadShas,
       availableRuns: runs,
       settings,
-      freshness
+      freshness,
+      nowSec: asOf
     })
     const emptyForProject =
       entityKind === 'project'
@@ -675,12 +725,12 @@ export function createWorkerRuntime(
       ''
 
     const [host] = await Promise.all([queryHostSnapshot(orca)])
+    const asOf = Math.round(Date.now() / 1000)
     const bundle = loadRunsBundle(orchDbPath, selectedRunId ? [selectedRunId] : [])
-    const coordWindows = collectCoordinatorWindows(bundle)
-    const tokenResult = await tailer.collect({
+    const coordWindows = buildCoordinatorWindows(bundle, asOf)
+    const tokenResult = await collectWorkerTokens({
       dispatches: bundle.allDispatches,
       coordinatorWindows: coordWindows,
-      storage,
       allowRescan: opts.forceRefresh
     })
 
@@ -707,7 +757,8 @@ export function createWorkerRuntime(
       host,
       availableRuns: runs,
       settings,
-      freshness
+      freshness,
+      nowSec: asOf
     })
 
     const ctx: CachedContext = {
@@ -767,7 +818,8 @@ export function createWorkerRuntime(
       localHeadShas,
       availableRuns: prev.availableRuns,
       settings,
-      freshness
+      freshness,
+      nowSec: prev.dashboard.asOf ?? Math.round(Date.now() / 1000)
     })
     decorateSpecDashboard(
       nextDash,
@@ -820,12 +872,12 @@ export function createWorkerRuntime(
       const host = await queryHostSnapshot(orca)
       const runs = listRunsSummary(orchDbPath)
       const targetRunIds = prev.runId ? [prev.runId] : []
+      const asOf = Math.round(Date.now() / 1000)
       const bundle = loadRunsBundle(orchDbPath, targetRunIds)
-      const coordWindows = collectCoordinatorWindows(bundle)
-      const tokenResult = await tailer.collect({
+      const coordWindows = buildCoordinatorWindows(bundle, asOf)
+      const tokenResult = await collectWorkerTokens({
         dispatches: bundle.allDispatches,
         coordinatorWindows: coordWindows,
-        storage,
         allowRescan: false
       })
       const localHeadShas = new Map<string, string>()
@@ -853,7 +905,8 @@ export function createWorkerRuntime(
         host,
         availableRuns: runs,
         settings,
-        freshness
+        freshness,
+        nowSec: asOf
       })
 
       lastContext = {
@@ -981,7 +1034,8 @@ export function createWorkerRuntime(
   disposables.push(
     orca.panels.handle('timeline.load', async (input): Promise<TimelinePayload> => {
       const settings = await readPluginSettings(orca)
-      const range = input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
+      const range =
+        input?.range === '1h' || input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
       const runId = input?.runId ? String(input.runId) : null
       const entityKind: EntityKind =
         input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
@@ -1011,7 +1065,7 @@ export function createWorkerRuntime(
         settings,
         range,
         runId,
-        nowSec: Date.now() / 1000
+        nowSec: ctx.dashboard.asOf ?? Date.now() / 1000
       })
     })
   )
@@ -1120,10 +1174,9 @@ export function createWorkerRuntime(
       const tokenResult =
         lastContext && lastContext.bundle.tasksByRun.has(input.runId)
           ? lastContext.tokenResult
-          : await tailer.collect({
+          : await collectWorkerTokens({
               dispatches: raw.dispatches,
               coordinatorWindows: [],
-              storage,
               allowRescan: false
             })
 
@@ -1134,10 +1187,31 @@ export function createWorkerRuntime(
       let aggTurns = 0
       const provSet = new Set<string>()
       const modelCounts = new Map<string, number>()
+      const turnsByDispatch = new Map<string, number>()
+      let classTurns = 0
+      for (const d of raw.dispatches) {
+        const m = tokenResult.byDispatch.get(d.dispatchId)
+        const t = m?.usage.turns ?? 0
+        turnsByDispatch.set(d.dispatchId, t)
+        classTurns += t
+      }
+      const cls = classifyStep({
+        title: raw.title,
+        status: raw.status,
+        dispatches: raw.dispatches,
+        turns: classTurns,
+        turnsByDispatch,
+        reworkRegex: compileReworkRegex(settings.reworkPattern),
+        highTurnsThreshold: settings.highTurnsThreshold
+      })
+      const classByDispatch = new Map(
+        cls.dispatchClasses.filter((c) => c.dispatchId).map((c) => [c.dispatchId as string, c])
+      )
 
       const dispatches: TaskDetailDispatch[] = raw.dispatches.map((d) => {
         const m = tokenResult.byDispatch.get(d.dispatchId)
         const u = m?.usage ?? emptyTokenBucket()
+        const dc = classByDispatch.get(d.dispatchId)
         aggIn += u.input
         aggOut += u.output
         aggCr += u.cacheRead
@@ -1158,6 +1232,11 @@ export function createWorkerRuntime(
           durationSec: m?.durationSec ?? null,
           retryOf: d.retryOfDispatchId,
           followUpOf: d.followUpOfDispatchId,
+          workload: dc?.workload ?? 'unknown',
+          isRework: Boolean(dc?.isRework),
+          reasonCode: dc?.reasonCode ?? 'unclassified',
+          classificationReason: dc?.reason ?? '无法分类',
+          signals: dc?.signals ?? [],
           tokens: u,
           lastFailure: d.lastFailure
         }
@@ -1181,15 +1260,6 @@ export function createWorkerRuntime(
               ? 'exact_exclusive'
               : 'unknown_missing'
 
-      const cls = classifyStep({
-        title: raw.title,
-        status: raw.status,
-        dispatches: raw.dispatches,
-        turns: aggTurns,
-        reworkRegex: compileReworkRegex(settings.reworkPattern),
-        highTurnsThreshold: settings.highTurnsThreshold
-      })
-
       return {
         asOf: Math.floor(Date.now() / 1000),
         runId: raw.runId,
@@ -1199,6 +1269,8 @@ export function createWorkerRuntime(
         category: cls.category,
         isRework: cls.isRework,
         reworkReason: cls.reworkReason,
+        workload: cls.workload,
+        classificationBasis: cls.basis,
         specExcerpt: raw.spec,
         resultSubject: raw.resultSubject,
         resultBody: raw.resultBody,
@@ -1258,6 +1330,14 @@ export function createWorkerRuntime(
 
   disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
   disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
+
+  disposables.push(
+    orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
+  )
+  disposables.push(orca.panels.handle('analysis.chat.start', async (input) => analysisChat.start(input)))
+  disposables.push(orca.panels.handle('analysis.chat.wait', async (input) => analysisChat.wait(input)))
+  disposables.push(orca.panels.handle('analysis.chat.replay', async (input) => analysisChat.replay(input)))
+  disposables.push(orca.panels.handle('analysis.chat.list', async () => analysisChat.list()))
 
   disposables.push(orca.panels.handle('settings.get', async () => readPluginSettings(orca)))
   disposables.push(
