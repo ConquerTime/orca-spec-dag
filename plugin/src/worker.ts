@@ -63,6 +63,7 @@ import { createAnalysisChatService, type AnalysisCliRunner } from './analysisCha
 import { analyzeComponents } from './analysisComponents.mjs'
 import { buildAnalysisSummaryText, buildDefaultAnalysisPrompt } from './analysisPrepare.ts'
 import { buildSnapshotReport } from './analysisReportService.ts'
+import { selectionReportProjection } from './selection.mjs'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { buildOverview } from './overview.ts'
@@ -107,6 +108,7 @@ import {
   type SnapshotEvidenceTrustPort,
   type SnapshotEvidenceTrustRequest,
   type SnapshotQueryResponse,
+  type SnapshotSelectionData,
   type SnapshotSummaryData,
   type SnapshotTaskItem,
   type SnapshotTasksData,
@@ -472,12 +474,12 @@ export function createWorkerRuntime(
       }
       if (
         request.operation !== request.target.kind ||
-        (request.operation !== 'waterfall' && request.operation !== 'sequence')
+        (request.operation !== 'waterfall' && request.operation !== 'sequence' && request.operation !== 'selection')
       ) {
         return {
           verified: false,
           reason: 'panel_operation_not_allowed',
-          message: '创建面板绑定仅允许读取脱敏执行瀑布与通信时序，不开放追踪或证据正文'
+          message: '创建面板绑定仅允许读取脱敏执行瀑布、通信时序与选区标记，不开放追踪或证据正文'
         }
       }
       const binding = panelBindings.get(request.snapshot.snapshotId)
@@ -528,7 +530,7 @@ export function createWorkerRuntime(
           }
         }
       }
-      if (target.kind === 'sequence') {
+      if (target.kind === 'sequence' || target.kind === 'selection') {
         const filters = target.filters
         if (filters.dispatchId !== null && !scope.dispatchIds.includes(filters.dispatchId)) {
           return {
@@ -1694,6 +1696,53 @@ export function createWorkerRuntime(
 
   async function resolveSnapshotContext(input: SnapshotCreateInput) {
     const timezone = input.timezone ?? null
+    if (input.kind === 'selection') {
+      const start = typeof input.windowStart === 'number' && Number.isFinite(input.windowStart) ? input.windowStart : null
+      const end = typeof input.windowEnd === 'number' && Number.isFinite(input.windowEnd) ? input.windowEnd : null
+      if (start === null || end === null || start >= end) {
+        const err = new Error('时间选区需要有效的 windowStart 与 windowEnd，且起点必须早于终点') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const entityKind: EntityKind =
+        input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
+          ? 'project'
+          : input.entityKind === 'bot'
+            ? 'bot'
+            : lastContext?.mode === 'spec'
+              ? lastContext.entityKind
+              : 'bot'
+      const botName = input.botName ?? (entityKind === 'bot' ? lastContext?.botName ?? undefined : undefined)
+      const projectKey =
+        input.projectKey ??
+        (entityKind === 'project' && lastContext?.mode === 'spec' ? lastContext.projectKey ?? undefined : undefined)
+      const ctx = input.runId
+        ? await buildRunContext({ runId: input.runId, forceRefresh: false })
+        : await buildSpecContext({
+            entityKind,
+            botName,
+            projectKey,
+            forceRefresh: false,
+            allowBackgroundGh: false
+          })
+      const settings = await readPluginSettings(orca)
+      return buildSnapshotData({
+        scope: {
+          ...input,
+          entityKind,
+          botName: ctx.dashboard.botName ?? botName,
+          projectKey: ctx.dashboard.projectKey ?? projectKey,
+          timezone
+        },
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+        traceSources: collectTraceSources(ctx.tokenResult)
+      })
+    }
     if (input.kind === 'requirement' || input.kind === 'project') {
       const entityKind: EntityKind =
         input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
@@ -1863,10 +1912,21 @@ export function createWorkerRuntime(
         : '综合复盘'
       const rawQuestion = typeof input.question === 'string' && input.question.trim() ? input.question.trim().slice(0, 2000) : null
       const tasks: SnapshotTaskItem[] = tasksData.tasks
+      let selectionSummary = null
+      if (created.meta.scope.kind === 'selection') {
+        const selectionResp = (await querySnapshot(snapshotIndexDir, {
+          snapshotId,
+          revision,
+          kind: 'selection',
+          granularity: 'events'
+        })) as SnapshotQueryResponse<SnapshotSelectionData>
+        selectionSummary = selectionReportProjection(selectionResp.data)
+      }
       const summary = buildAnalysisSummaryText({
         meta: created.meta,
         summary: summaryData,
-        tasks
+        tasks,
+        selection: selectionSummary
       })
       const now = Date.now()
       return {

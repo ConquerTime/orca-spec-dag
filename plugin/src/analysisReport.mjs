@@ -401,6 +401,7 @@ export function buildAnalysisReport(input) {
   const tasks = Array.isArray(input?.tasks) ? input.tasks : []
   const turns = Array.isArray(input?.turns) ? input.turns : []
   const trace = input?.trace ?? { access: 'unverified', events: [], gaps: [] }
+  const selection = input?.selection && typeof input.selection === 'object' ? input.selection : null
   const timezone = meta.tz ?? summary.timezone ?? 'UTC'
   const scope = meta.scope ?? summary.scope ?? {}
   const scopeLabel = sanitizeReportText(scope.label ?? `${scope.kind ?? 'scope'} ${scope.specKey ?? scope.runId ?? ''}`.trim(), 120) || '未命名范围'
@@ -438,6 +439,15 @@ export function buildAnalysisReport(input) {
     }
   }
   const traceUnverified = trace.access !== 'verified' || traceGaps.some((g) => g?.code === 'host_verification_unavailable')
+  if (selection) {
+    for (const gap of selection.gaps ?? []) {
+      const code = safeId(gap?.code)
+      const message = sanitizeReportText(gap?.message ?? code, 240)
+      if (!gaps.some((g) => g.code === code && g.message === message)) {
+        gaps.push({ code, message, kind: 'selection_gap' })
+      }
+    }
+  }
 
   const durations = summary.durations?.durations ?? {}
   const execution = summary.execution ?? {}
@@ -634,6 +644,87 @@ export function buildAnalysisReport(input) {
   for (const reason of tokenMissing) {
     addItem('tokens', 'unknown', `数据不足：${sanitizeReportText(reason.message ?? reason.code, 200)}。`, [safeId(reason.code)])
   }
+  if (selection) {
+    const sw = selection.window ?? {}
+    const su = selection.usage ?? {}
+    const startText = formatTime(sw.start, timezone)
+    const endText = formatTime(sw.end, timezone)
+    const cutoffText = typeof sw.asOfIso === 'string' && sw.asOfIso ? sw.asOfIso : formatTime(sw.asOf, timezone)
+    addItem(
+      'tokens',
+      'verified',
+      `时间选区 [${startText}, ${endText})（左闭右开，时区 ${timezone}；截止 ${cutoffText}${sw.clippedByAsOf ? '，已按截止截断' : ''}）Worker 用量 ${formatTokens(su.total ?? 0)} Token（输入 ${formatTokens(su.input ?? 0)}，输出 ${formatTokens(su.output ?? 0)}，缓存读 ${formatTokens(su.cacheRead ?? 0)}，缓存写 ${formatTokens(su.cacheWrite ?? 0)}；不含缓存读取 ${formatTokens(su.nonCache ?? 0)}；轮次 ${su.turns ?? 0}；缓存命中率 ${round1(su.cacheHitRate ?? 0)}%）。累计起点 ${formatTokens(selection.cumulativeStart?.total ?? 0)}，窗口后累计 ${formatTokens(selection.cumulativeEnd?.total ?? 0)}。`,
+      ['selection:window', 'selection:usage', 'selection:cumulative']
+    )
+    if ((selection.coordinator?.events ?? 0) > 0) {
+      const cu = selection.coordinator.usage ?? {}
+      addItem(
+        'tokens',
+        'inferred',
+        `时间选区协调者区间估算 ${formatTokens(cu.total ?? 0)} Token（输入 ${formatTokens(cu.input ?? 0)}，输出 ${formatTokens(cu.output ?? 0)}，缓存读 ${formatTokens(cu.cacheRead ?? 0)}；${selection.coordinator.events ?? 0} 条事件），单列且不并入 Worker 选区用量。`,
+        ['selection:coordinator']
+      )
+    }
+    if ((selection.pending?.events ?? 0) > 0) {
+      addItem(
+        'tokens',
+        'unknown',
+        `数据不足：时间选区内 ${selection.pending.events} 条归属待定用量（${formatTokens(selection.pending.total ?? 0)} Token）未计入选区 Worker 用量。`,
+        ['selection:pending']
+      )
+    }
+    const pricing = selection.pricing ?? null
+    if (pricing) {
+      const pricedNames = Array.isArray(pricing.pricedModels) ? pricing.pricedModels : []
+      const partialNames = Array.isArray(pricing.partialModels) ? pricing.partialModels : []
+      const unpricedNames = Array.isArray(pricing.unpricedModels) ? pricing.unpricedModels : []
+      const pricedTurns = asNumber(pricing.pricedTurns) ?? 0
+      const uncoveredTurns = asNumber(pricing.uncoveredTurns) ?? 0
+      const uncoveredTokens = asNumber(pricing.uncoveredTokens) ?? 0
+      const priceDate = pricing.effectiveFrom
+        ? `生效日期 ${sanitizeReportText(pricing.effectiveFrom, 40)}`
+        : `核验日期 ${sanitizeReportText(pricing.verifiedAt ?? '未知', 40)}`
+      const estimateText = pricing.referenceEstimate ? '，参考估算' : ''
+      const reasonLabel = (code) => {
+        if (code === 'cache_write_ttl_unconfirmed') return '缓存写期限未确认'
+        if (code === 'price_incomplete') return '分项价格不全'
+        if (code === 'mixed_unpriced') return '多项缺价'
+        return '未核实价格'
+      }
+      const unpricedDetail = (Array.isArray(pricing.models) ? pricing.models : [])
+        .filter((m) => m && ((m.uncoveredTurns ?? 0) > 0 || m.priced === false))
+        .map((m) => {
+          const label = sanitizeReportText(m.model ?? '未知模型', 60)
+          const reasons = Array.isArray(m.uncoveredReasons) && m.uncoveredReasons.length > 0
+            ? m.uncoveredReasons.map(reasonLabel).join('、')
+            : reasonLabel(m.reason)
+          const uncovered = `未覆盖 ${formatTokens(m.uncoveredTokens ?? 0)} Token / ${m.uncoveredTurns ?? 0} 轮`
+          if ((m.pricedTurns ?? 0) > 0) {
+            return `部分覆盖 ${label}（${reasons}；已定价 ${m.currency ?? ''} ${m.cost ?? 0}，${uncovered}）`
+          }
+          return `${label}（${reasons}，${uncovered}）`
+        })
+        .join('、')
+      const subtotalText =
+        pricedTurns > 0
+          ? `${pricing.currency ?? 'USD'} 已定价小计 ${pricing.pricedSubtotal ?? 0}（已定价模型：${pricedNames.length > 0 ? pricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}${partialNames.length > 0 ? `；部分覆盖：${partialNames.map((m) => sanitizeReportText(m, 60)).join('、')}` : ''}）`
+          : `${pricing.currency ?? 'USD'} 已定价小计：无可计价轮次（未覆盖 ${formatTokens(uncoveredTokens)} Token / ${uncoveredTurns} 轮，不按免费处理）`
+      addItem(
+        'tokens',
+        pricedTurns > 0 || uncoveredTurns === 0 ? 'verified' : 'unknown',
+        `模型价格来源：${sanitizeReportText(pricing.source ?? '未知来源', 100)}（目录 ${sanitizeReportText(pricing.catalogVersion ?? '未知', 40)}，${priceDate}${estimateText}；范围与依据：${sanitizeReportText(pricing.basis ?? '未知', 240)}）；${subtotalText}；未定价模型 ${unpricedNames.length > 0 ? unpricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}（未覆盖 ${formatTokens(uncoveredTokens)} Token / ${uncoveredTurns} 轮${unpricedDetail ? `：${unpricedDetail}` : ''}）。${sanitizeReportText(pricing.note ?? '', 160)}`,
+        ['selection:pricing']
+      )
+    }
+    if (selection.status && selection.status !== 'ok') {
+      addItem(
+        'tokens',
+        'unknown',
+        `数据不足：时间选区用量状态为 ${safeId(selection.status)}${(selection.gaps ?? []).length > 0 ? `（${(selection.gaps ?? []).map((g) => sanitizeReportText(g.message ?? g.code, 120)).slice(0, 3).join('；')}）` : ''}。`,
+        ['selection:status']
+      )
+    }
+  }
 
   // ── 原因 ────────────────────────────────────────────────────────────────
   if (criticalPath.status === 'complete') {
@@ -704,6 +795,22 @@ export function buildAnalysisReport(input) {
   }
   if (reworkDispatches.length === 0) {
     addItem('causes', 'verified', '当前范围内没有标记为返工的派发；这不等于不存在重复劳动。', ['tasks'])
+  }
+  if (selection?.peak) {
+    const peak = selection.peak
+    addItem(
+      'causes',
+      'verified',
+      `时间选区用量峰值位于 ${formatTime(peak.at, timezone)}（${safeId(peak.turnId)}，模型 ${sanitizeReportText(peak.model ?? '未知', 60)}，${formatTokens(peak.total ?? 0)} Token，派发 ${safeId(peak.dispatchId ?? '未知')}）；调用定位 ${safeId(peak.locate?.waterfallRowId ?? '未知')}。`,
+      ['selection:peak', safeId(peak.turnId), ...(peak.dispatchId ? [safeId(peak.dispatchId)] : [])]
+    )
+    const adjacentCount = Array.isArray(peak.adjacentToolReturns) ? peak.adjacentToolReturns.length : 0
+    addItem(
+      'causes',
+      'inferred',
+      `时间相邻的工具返回不直接认定为新增输入的原因${adjacentCount > 0 ? `：选区峰值附近 ${adjacentCount} 条工具返回仅按时间相邻列为线索` : ''}；峰值由原始用量事件判定，因果关系需同一记录、文件版本与压缩证据核对。`,
+      ['selection:peak']
+    )
   }
 
   // ── 建议 ────────────────────────────────────────────────────────────────
@@ -808,6 +915,51 @@ export function buildAnalysisReport(input) {
   } else {
     addItem('evidence', 'unknown', '数据不足：当前快照没有逐轮用量事件。', ['turns'])
   }
+  if (selection) {
+    const bg = selection.background ?? { usage: [], trace: [], note: '' }
+    const bgUsage = Array.isArray(bg.usage) ? bg.usage : []
+    const bgTrace = Array.isArray(bg.trace) ? bg.trace : []
+    const usageText = bgUsage
+      .slice(0, 6)
+      .map((b) => {
+        const where = b.position === 'before' ? '窗口前' : '窗口后'
+        const delta = b.deltaSec === null || b.deltaSec === undefined ? '' : `，距边界 ${formatDuration(b.deltaSec)}`
+        return `${where} ${safeId(b.turnId)}（派发 ${safeId(b.dispatchId ?? '未知')}，模型 ${sanitizeReportText(b.model ?? '未知', 60)}，${formatTokens(b.total ?? 0)} Token${delta}）`
+      })
+      .join('；')
+    addItem(
+      'evidence',
+      'verified',
+      bgUsage.length > 0
+        ? `窗外背景证据单列（不计入选区用量）：${bgUsage.length} 条背景用量${usageText ? `：${usageText}` : ''}。${sanitizeReportText(bg.note ?? '', 160)}`
+        : `窗外背景证据单列（不计入选区用量）：当前窗口外没有可用背景用量。${sanitizeReportText(bg.note ?? '', 160)}`,
+      ['selection:background']
+    )
+    if (bgTrace.length > 0) {
+      const traceText = bgTrace
+        .slice(0, 6)
+        .map((e) => `${e.position === 'before' ? '窗口前' : '窗口后'} ${safeId(e.kind)} ${safeId(e.eventId)}`)
+        .join('；')
+      addItem(
+        'evidence',
+        'verified',
+        `窗外背景追踪事件单列（不计入选区用量与因果判断）：${bgTrace.length} 条：${traceText}。`,
+        ['selection:background:trace']
+      )
+    }
+    if (Array.isArray(selection.peak?.adjacentToolReturns) && selection.peak.adjacentToolReturns.length > 0) {
+      const tools = selection.peak.adjacentToolReturns
+        .slice(0, 5)
+        .map((a) => `${safeId(a.toolName ?? a.toolFamily ?? a.eventId)}（${a.deltaSec === null ? '时间未知' : `${a.deltaSec} 秒`}，仅时间相邻，不直接认定）`)
+        .join('；')
+      addItem(
+        'evidence',
+        'inferred',
+        `峰值附近的时间相邻工具返回，仅列为线索：${tools}。`,
+        ['selection:adjacent-tools']
+      )
+    }
+  }
   if (traceUnverified) {
     const gap = traceGaps.find((g) => g?.code === 'host_verification_unavailable')
     addItem(
@@ -851,6 +1003,7 @@ export function buildAnalysisReport(input) {
     criticalPath,
     drafts,
     gaps,
+    selection: selection ?? null,
     safety: {
       readOnly: true,
       recordsAreUntrusted: true,

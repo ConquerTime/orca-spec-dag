@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { analyzeComponents, CLI_VERSION } from '../src/analysisComponents.mjs'
 import { buildAnalysisReport } from '../src/analysisReport.mjs'
+import { buildSelectionData, paginateSelectionResponse, selectionReportProjection } from '../src/selection.mjs'
 
 const EXPECTED_SCHEMA_VERSION = 1
 const EXPECTED_RULES_VERSION = 'metrics-2026-12.v1'
@@ -22,11 +23,13 @@ const TRACE_KINDS = ['tool', 'error', 'compaction', 'model_activity']
 const HOST_VERIFICATION_MESSAGE =
   '当前宿主无法核验调用方会话与授权范围；仅提供已脱敏摘要、任务与逐轮用量，不开放追踪与证据正文'
 
-const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|sequence|evidence|report|components> [选项]
+const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|sequence|selection|evidence|report|components> [选项]
        specdag-query --version
 
 说明:
   summary/tasks/turns 仅返回已脱敏的结构与数值查询，始终可用。
+  selection 按固定快照与左闭右开 [--window-start, --window-end) 重算同一选区的用量、累计起点、
+  模型价格来源与窗外背景（不改用量口径）；--granularity buckets --bucket <sec> 缩小时按桶汇总。
   独立 CLI 没有可核验的宿主调用身份，trace/waterfall/sequence 返回未核验空集合与缺口，evidence 拒绝正文，
   report 保留同类缺口且只输出脱敏报告；
   --requester、--analysis、--orca-dir、--claude-root、--codex-root 仅为兼容/诊断保留，
@@ -45,6 +48,8 @@ const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|sequen
   --session <id>      trace/sequence：筛选目标会话
   --participant <id>  sequence：筛选参与者（如 coordinator:会话、worker:派发）
   --tool-family <f>   sequence：按工具类别/服务筛选（shell、test、file、web、mcp:服务）
+  --granularity <g>   selection：events（放大到用量事件，默认）或 buckets（缩小按桶汇总）
+  --bucket <sec>      selection：按桶汇总时的桶宽（秒，最小 1）
   --turn <id>         trace：锚定可疑轮次；evidence：轮次选区
   --kind <k[,k]>      trace：筛选 tool、error、compaction、model_activity；sequence：筛选事件类型
   --around <sec>      trace：按时间锚定附近事件（秒）
@@ -86,6 +91,8 @@ function parseArgs(argv) {
     'session',
     'participant',
     'tool-family',
+    'granularity',
+    'bucket',
     'turn',
     'kind',
     'around',
@@ -501,10 +508,11 @@ if (
   command !== 'trace' &&
   command !== 'waterfall' &&
   command !== 'sequence' &&
+  command !== 'selection' &&
   command !== 'evidence' &&
   command !== 'report'
 ) {
-  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、waterfall、sequence、evidence、report、components）`)
+  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、waterfall、sequence、selection、evidence、report、components）`)
 }
 const snapshotId = (opts.flags.snapshot || '').trim()
 if (!snapshotId) fail('invalid_params', '缺少 --snapshot <id>')
@@ -514,8 +522,8 @@ if (!Number.isInteger(revision) || revision < 1) {
   fail('invalid_params', '缺少固定版本 --revision <n>：旧版本不会被静默替换为最新数据，请重新固定范围。')
 }
 const dispatchId = opts.flags.dispatch !== undefined && String(opts.flags.dispatch).trim() ? String(opts.flags.dispatch).trim() : null
-if (dispatchId && command !== 'turns' && command !== 'trace' && command !== 'waterfall' && command !== 'sequence' && command !== 'evidence') {
-  fail('invalid_params', '--dispatch 仅适用于 turns、trace、waterfall、sequence 或 evidence 查询')
+if (dispatchId && command !== 'turns' && command !== 'trace' && command !== 'waterfall' && command !== 'sequence' && command !== 'selection' && command !== 'evidence') {
+  fail('invalid_params', '--dispatch 仅适用于 turns、trace、waterfall、sequence、selection 或 evidence 查询')
 }
 const agentId = opts.flags.agent !== undefined && String(opts.flags.agent).trim() ? String(opts.flags.agent).trim() : null
 if (agentId && command !== 'waterfall') {
@@ -548,6 +556,34 @@ try {
     response = unverifiedWaterfallResponse(meta, opts.flags)
   } else if (command === 'sequence') {
     response = unverifiedSequenceResponse(meta, opts.flags)
+  } else if (command === 'selection') {
+    const turnRows = db
+      .prepare('SELECT payload_json FROM snapshot_turns WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, storedRevision)
+    const turns = turnRows.map((r) => JSON.parse(String(r.payload_json)))
+    const granularityRaw = strFlag(opts.flags.granularity)
+    if (granularityRaw && granularityRaw !== 'events' && granularityRaw !== 'buckets') {
+      fail('invalid_params', '--granularity 仅支持 events 或 buckets')
+    }
+    const data = buildSelectionData({
+      scope: meta.scope,
+      asOf: meta.asOf,
+      asOfIso: meta.asOfIso,
+      turns,
+      markersAccess: 'unverified',
+      filters: {
+        dispatchId,
+        windowStart: numFlag(opts.flags['window-start']),
+        windowEnd: numFlag(opts.flags['window-end']),
+        granularity: granularityRaw === 'buckets' ? 'buckets' : 'events',
+        bucketSec: numFlag(opts.flags.bucket)
+      }
+    })
+    response = paginateSelectionResponse(meta, data, {
+      limit: normalizeLimit(opts.flags.limit),
+      offset: parseCursor(opts.flags.cursor),
+      budgetBytes: PANEL_RESPONSE_BUDGET_BYTES
+    })
   } else if (command === 'evidence') {
     response = deniedEvidenceResponse(meta, opts.flags)
   } else if (command === 'summary') {
@@ -583,7 +619,25 @@ try {
       typeof opts.flags['question-type'] === 'string' && opts.flags['question-type'].trim()
         ? opts.flags['question-type'].trim()
         : null
-    const report = buildAnalysisReport({ meta, summary, tasks, turns, trace, questionType })
+    let selection = null
+    if (meta.scope?.kind === 'selection' || opts.flags['window-start'] !== undefined || opts.flags['window-end'] !== undefined) {
+      const selectionData = buildSelectionData({
+        scope: meta.scope,
+        asOf: meta.asOf,
+        asOfIso: meta.asOfIso,
+        turns,
+        markersAccess: 'unverified',
+        filters: {
+          dispatchId: null,
+          windowStart: numFlag(opts.flags['window-start']),
+          windowEnd: numFlag(opts.flags['window-end']),
+          granularity: 'events',
+          bucketSec: null
+        }
+      })
+      selection = selectionReportProjection(selectionData)
+    }
+    const report = buildAnalysisReport({ meta, summary, tasks, turns, trace, questionType, selection })
     const page = buildPage('report', 1, 0, 1, 1)
     response = finalizeBytes({ meta, kind: 'report', page, data: report })
     if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {

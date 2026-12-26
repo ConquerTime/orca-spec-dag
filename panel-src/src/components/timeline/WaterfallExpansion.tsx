@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import type {
   SnapshotTraceGap,
   SnapshotWaterfallAgent,
@@ -6,7 +7,11 @@ import type {
   TimelineDispatch
 } from '../../../../plugin/src/protocol'
 import { fmtAbsTs, fmtDurLong, fmtTok, tokenBreakdownText } from '../../lib/format'
-import { dashboardActions, type TimelineWaterfallEntry } from '../../store/useDashboardStore'
+import {
+  dashboardActions,
+  type TimelineSelectionFocusRow,
+  type TimelineWaterfallEntry
+} from '../../store/useDashboardStore'
 import { Icon } from '../icons/Icon'
 
 const KIND_LABEL: Record<SnapshotWaterfallRowKind, string> = {
@@ -103,14 +108,32 @@ export default function WaterfallExpansion({
   dispatch,
   entry,
   x,
-  trackW
+  trackW,
+  selectionWindow,
+  focusRow
 }: {
   dispatchId: string
   dispatch: TimelineDispatch
   entry: TimelineWaterfallEntry | undefined
   x: (ts: number) => number
   trackW: number
+  selectionWindow?: { start: number; end: number } | null
+  focusRow?: TimelineSelectionFocusRow | null
 }) {
+  const rootRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!focusRow) return
+    const root = rootRef.current
+    if (!root) return
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(focusRow.rowId)
+        : focusRow.rowId.replace(/"/g, '\\"')
+    const el = root.querySelector(`[data-wf-row="${escaped}"]`)
+    if (el && typeof (el as HTMLElement).scrollIntoView === 'function') {
+      ;(el as HTMLElement).scrollIntoView({ block: 'center', inline: 'center' })
+    }
+  }, [focusRow?.nonce, focusRow?.rowId, entry?.data?.rows.length])
   if (!entry || (entry.loading && !entry.data)) {
     return (
       <div className="tl-row tl-wf-row tl-wf-note-row" data-wf-dispatch={dispatchId} data-wf-loading="1">
@@ -156,7 +179,7 @@ export default function WaterfallExpansion({
   const depthByAgent = new Map(data.agents.map((a) => [a.agentId, a.depth]))
   const s = data.summary
   return (
-    <>
+    <div className="tl-wf-group" ref={rootRef}>
       <div className="tl-row tl-wf-row tl-wf-head-row" data-wf-dispatch={dispatchId} data-wf-access="verified">
         <div className="tl-label tl-wf-label tl-wf-head">
           <span className="tl-wf-title">执行瀑布</span>
@@ -194,16 +217,30 @@ export default function WaterfallExpansion({
           row.state === 'interval' && row.start !== null && row.end !== null
             ? Math.max(0, x(row.end) - x(row.start))
             : null
+        const anchor = row.state === 'interval' ? row.start : (row.at ?? row.start ?? row.end)
+        let selState: 'in' | 'out' | null = null
+        if (selectionWindow && row.state !== 'header' && row.state !== 'unknown') {
+          if (row.state === 'interval' && row.start !== null && row.end !== null) {
+            selState = row.end > selectionWindow.start && row.start < selectionWindow.end ? 'in' : 'out'
+          } else if (anchor !== null) {
+            selState = anchor >= selectionWindow.start && anchor < selectionWindow.end ? 'in' : 'out'
+          }
+        }
+        const focused = Boolean(focusRow && focusRow.rowId === row.rowId)
         return (
           <div
             key={`${dispatchId}-${row.rowId}`}
-            className={`tl-row tl-wf-row tl-wf-kind-${row.kind} tl-wf-state-${row.state}`}
+            className={`tl-row tl-wf-row tl-wf-kind-${row.kind} tl-wf-state-${row.state}${
+              selState ? ` tl-wf-sel-${selState}` : ''
+            }${focused ? ' tl-wf-focus-row' : ''}`}
             data-wf-row={row.rowId}
             data-wf-kind={row.kind}
             data-wf-state={row.state}
             data-wf-agent={row.agentId ?? ''}
             data-wf-lane={row.lane}
             data-wf-confidence={row.confidence}
+            data-wf-sel={selState ?? undefined}
+            data-wf-focused={focused ? '1' : undefined}
             title={rowTitle(row)}
           >
             <div
@@ -267,6 +304,6 @@ export default function WaterfallExpansion({
         </div>
       ) : null}
       <GapList gaps={data.gaps} />
-    </>
+    </div>
   )
 }

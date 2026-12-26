@@ -16,6 +16,7 @@ import type {
   SnapshotCreateResponse,
   SnapshotQueryResponse,
   SnapshotScopeRequest,
+  SnapshotSelectionData,
   SnapshotSequenceData,
   SnapshotSummaryData,
   SnapshotTasksData,
@@ -100,6 +101,12 @@ export type PreviewData = {
   }
   /** Offline preview material for execution waterfall expansion, keyed by dispatch id (or `dispatchId|agentId`). */
   waterfall?: Record<string, SnapshotQueryResponse<SnapshotWaterfallData>>
+  /** Offline preview material for box-selection usage; a single envelope or a map keyed by granularity (`events` / `buckets`). */
+  selection?:
+    | SnapshotQueryResponse<SnapshotSelectionData>
+    | Record<string, SnapshotQueryResponse<SnapshotSelectionData>>
+  /** Optional offline-preview helper to open a selection window directly. */
+  timelineSelectionWindow?: { start: number; end: number } | null
   /** Optional offline-preview helper to open the collaboration sequence view directly. */
   sequenceOpen?: boolean
   /** Offline preview material for fixed-scope snapshot review (summary / tasks / turns / sequence). */
@@ -298,17 +305,50 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
   }
   if (name === 'snapshot.create') {
     if (preview.snapshot?.create) return preview.snapshot.create
+    if (preview.selection) {
+      const sel = preview.selection as Record<string, SnapshotQueryResponse<SnapshotSelectionData>>
+      const hit = sel.events || sel.buckets || (Object.values(sel)[0] as SnapshotQueryResponse<SnapshotSelectionData> | undefined)
+      if (hit?.meta) {
+        return {
+          meta: hit.meta,
+          index: {
+            available: true,
+            compatible: true,
+            location: 'plugins-data/<pluginKey>/specdag-index.sqlite',
+            schemaVersion: hit.meta.versions.schemaVersion,
+            expectedSchemaVersion: hit.meta.versions.schemaVersion,
+            rulesVersion: hit.meta.versions.rulesVersion,
+            hint: null
+          }
+        }
+      }
+    }
     if (preview.snapshot?.incompatibleHint) throw new Error(preview.snapshot.incompatibleHint)
     throw new Error('预览模式未提供固定快照')
   }
   if (name === 'snapshot.query') {
-    const inp = (input || {}) as { kind?: string; dispatchId?: string | null; agentId?: string | null }
+    const inp = (input || {}) as {
+      kind?: string
+      dispatchId?: string | null
+      agentId?: string | null
+      granularity?: string | null
+    }
     if (inp.kind === 'waterfall') {
       const dispatchId = inp.dispatchId || 'default'
       const focusKey = inp.agentId ? `${dispatchId}|${inp.agentId}` : dispatchId
       const hit = preview.waterfall?.[focusKey] || preview.waterfall?.[dispatchId] || preview.waterfall?.default
       if (hit) return hit
       throw new Error('预览模式无该派发瀑布数据')
+    }
+    if (inp.kind === 'selection') {
+      const sel = preview.selection
+      if (!sel) throw new Error('预览模式无选区用量数据')
+      if ('data' in sel) return sel
+      const granularity = inp.granularity === 'buckets' ? 'buckets' : 'events'
+      const hit = (sel as Record<string, SnapshotQueryResponse<SnapshotSelectionData>>)[granularity] ||
+        Object.values(sel)[0]
+      if (hit) return hit
+      throw new Error('预览模式无该粒度选区用量数据')
     }
     if (inp.kind === 'summary' && preview.snapshot?.summary) return preview.snapshot.summary
     if (inp.kind === 'tasks' && preview.snapshot?.tasks) return preview.snapshot.tasks

@@ -394,6 +394,56 @@ function resolveScopeEntities(opts: {
     }
   }
 
+  if (request.kind === 'selection') {
+    const start = typeof request.windowStart === 'number' && Number.isFinite(request.windowStart) ? request.windowStart : null
+    const end = typeof request.windowEnd === 'number' && Number.isFinite(request.windowEnd) ? request.windowEnd : null
+    if (start === null || end === null || start >= end) {
+      const err = new Error('时间选区需要有效的 windowStart 与 windowEnd，且起点必须早于终点') as Error & { code: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    let runIds: string[] = []
+    if (request.runId && request.runId.trim()) {
+      runIds = [request.runId.trim()]
+    } else if (request.specKey && request.specKey.trim()) {
+      const spec = dashboard.specs.find((s) => s.specKey === request.specKey)
+      if (!spec) {
+        const err = new Error(`未找到需求 Spec：${safeId(request.specKey)}`) as Error & { code: string }
+        err.code = 'scope_not_found'
+        throw err
+      }
+      runIds = [spec.currentRunId ?? '', ...spec.historicalRunIds]
+    } else {
+      for (const spec of dashboard.specs) {
+        if (spec.currentRunId) runIds.push(spec.currentRunId)
+        runIds.push(...spec.historicalRunIds)
+      }
+      if (runIds.length === 0) runIds = [...bundle.runs.keys()]
+    }
+    runIds = sortedUnique(runIds)
+    const tasks = sortTasks(runIds.flatMap((rid) => bundle.tasksByRun.get(rid) ?? []))
+    const dispatches = dedupeDispatches(runIds.flatMap((rid) => bundle.dispatchesByRun.get(rid) ?? []))
+      .sort((a, b) => a.dispatchId.localeCompare(b.dispatchId))
+    const liteIso = (sec: number): string => new Date(sec * 1000).toISOString().slice(0, 19).replace('T', ' ')
+    return {
+      scope: {
+        ...base,
+        kind: 'selection',
+        label: safeId(`时间选区 ${liteIso(start)}–${liteIso(end)}Z`, 80),
+        specKey: request.specKey ? safeId(request.specKey) : null,
+        runId: request.runId ? safeId(request.runId) : null,
+        taskId: null,
+        dispatchId: null,
+        runIds,
+        taskIds: sortedUnique(tasks.map((t) => t.id)),
+        dispatchIds: sortedUnique(dispatches.map((d) => d.dispatchId)),
+        selection: { start, end }
+      },
+      tasks,
+      dispatches
+    }
+  }
+
   const dispatchId = request.dispatchId || null
   if (!dispatchId) {
     const err = new Error('选定派发范围需要 dispatchId') as Error & { code: string }
@@ -608,7 +658,7 @@ export function buildSnapshotData(opts: BuildContext): {
       windowStart,
       windowEnd
     })
-  } else if (scope.kind === 'project') {
+  } else if (scope.kind === 'selection' || scope.kind === 'project') {
     const base = computeRequirementDurations({
       scope: 'run',
       runCreatedAts: runIds.map((rid) => opts.bundle.runs.get(rid)?.createdAt ?? null),
@@ -620,7 +670,9 @@ export function buildSnapshotData(opts: BuildContext): {
     })
     durations = overrideNonExecutionDurations(
       base,
-      '项目范围不包含单一需求的提出、验收与处理起点记录'
+      scope.kind === 'selection'
+        ? '时间选区范围不包含需求提出、验收与编排起点记录'
+        : '项目范围不包含单一需求的提出、验收与处理起点记录'
     )
   } else {
     const base = computeRequirementDurations({
