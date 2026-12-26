@@ -129,6 +129,15 @@ export default function NarrowSidebarView() {
           <Icon name="maximize" size={13} />
           <span>在主标签页展开</span>
         </button>
+        <button
+          id="narrow-analysis"
+          className="narrow-cta"
+          type="button"
+          onClick={() => dashboardActions.openAnalysis()}
+        >
+          <Icon name="bot" size={13} />
+          <span>AI 分析（安全发起）</span>
+        </button>
       </div>
 
       {commSessions.length > 0 ? (

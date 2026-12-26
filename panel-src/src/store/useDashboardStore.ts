@@ -70,6 +70,7 @@ export type DashboardState = {
   rightCollapsed: boolean
   isEditorSurface: boolean
   settingsOpen: boolean
+  analysisOpen: boolean
 
   filter: FilterId
   search: string
@@ -127,6 +128,7 @@ const initialState: DashboardState = {
   rightCollapsed: false,
   isEditorSurface: false,
   settingsOpen: false,
+  analysisOpen: false,
 
   filter: 'all',
   search: '',
@@ -620,7 +622,8 @@ async function boot(): Promise<void> {
       dashboard,
       entityKind: dashboard?.entityKind || 'bot',
       botName: dashboard?.botName || null,
-      projectKey: dashboard?.projectKey || null
+      projectKey: dashboard?.projectKey || null,
+      analysisOpen: previewData.analysisOpen === true
     }
     if (previewData.steps) {
       patch.stepsPayload = previewData.steps
@@ -990,6 +993,14 @@ export const dashboardActions = {
 
   closeSettings() {
     setState({ settingsOpen: false })
+  },
+
+  openAnalysis() {
+    setState({ analysisOpen: true })
+  },
+
+  closeAnalysis() {
+    setState({ analysisOpen: false })
   },
 
   async saveSettings(input: SettingsUpdateInput) {

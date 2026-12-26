@@ -3,6 +3,9 @@
 
 import type { JsonValue, PluginRequestInput, PluginRequestOutput } from 'orca'
 import type {
+  AnalysisChatCapabilities,
+  AnalysisChatInput,
+  AnalysisChatRecord,
   DashboardPayload,
   PendingFocus,
   PluginSettings,
@@ -37,6 +40,19 @@ export type PreviewData = {
   focusNodeId?: string
   /** Optional offline-preview helper so screenshots can open the flow graph directly. */
   centerView?: 'swimlane' | 'flow'
+  /** Optional offline-preview helper so screenshots can open the safe native-Chat dialog directly. */
+  analysisOpen?: boolean
+  /** Offline preview material for the safe native-Chat dialog. */
+  analysisCapabilities?: AnalysisChatCapabilities | null
+  analysisRecords?: AnalysisChatRecord[]
+  analysisFormDefaults?: {
+    agent?: string
+    workspaceId?: string
+    prompt?: string
+    summary?: string
+    scopeLabel?: string
+    questionType?: string
+  }
 }
 
 export function getOrca() {
@@ -126,6 +142,26 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
     return preview.taskDetails?.[`${inp.runId}::${inp.taskId}`] || null
   }
   if (name === 'settings.get') return preview.settings || {}
+  if (name === 'analysis.chat.capabilities') return preview.analysisCapabilities || null
+  if (name === 'analysis.chat.list') return { records: preview.analysisRecords || [] }
+  if (name === 'analysis.chat.start') {
+    const inp = (input || {}) as Partial<AnalysisChatInput>
+    const rec =
+      (preview.analysisRecords || []).find((r) => r.analysisId === inp.analysisId) ||
+      preview.analysisRecords?.[0] ||
+      null
+    if (!rec) throw new Error('预览模式无分析会话记录')
+    return rec
+  }
+  if (name === 'analysis.chat.wait' || name === 'analysis.chat.replay') {
+    const inp = (input || {}) as { analysisId?: string }
+    const rec =
+      (preview.analysisRecords || []).find((r) => r.analysisId === inp.analysisId) ||
+      preview.analysisRecords?.[0] ||
+      null
+    if (!rec) throw new Error('预览模式无分析会话记录')
+    return rec
+  }
   throw new Error('RPC unavailable: ' + name)
 }
 

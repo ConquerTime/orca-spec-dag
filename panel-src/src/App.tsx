@@ -3,6 +3,7 @@ import { useIsNarrow } from './hooks/useIsNarrow'
 import { dashboardActions, useDashboardStore } from './store/useDashboardStore'
 import WideShell from './components/layout/WideShell'
 import NarrowSidebarView from './components/narrow/NarrowSidebarView'
+import AnalysisChatDialog from './components/analysis/AnalysisChatDialog'
 
 export default function App() {
   const state = useDashboardStore()
@@ -30,6 +31,7 @@ export default function App() {
       ) : (
         <WideShell />
       )}
+      {state.analysisOpen ? <AnalysisChatDialog /> : null}
       {state.toast ? (
         <div id="toast" className="toast" role="status" aria-live="polite">
           {state.toast}

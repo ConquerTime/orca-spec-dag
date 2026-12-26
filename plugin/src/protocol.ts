@@ -851,6 +851,161 @@ export type TimelineLoadInput = {
   range: TimelineRange
 }
 
+// ── AI 分析对话：能力检测、单次提交、回执区分与复制回退 ─────────────────
+
+export type AnalysisWorkspaceOption = {
+  id: string
+  name: string
+  kind: 'worktree' | 'folder'
+  branch: string | null
+  /** 显式传给 `--worktree` 的本地工作区选择器，禁止依赖当前目录推断。 */
+  selector: string
+  hostId: string
+}
+
+export type AnalysisChatCapabilities = {
+  checkedAt: string
+  host: {
+    apiMajor: number
+    apiMinor: number
+    /** 宿主 CLI 版本；未取得时为 null。 */
+    version: string | null
+    versionSource: string
+  }
+  cli: {
+    available: boolean
+    discovery: string
+    version: string | null
+    supportsChatSurface: boolean | null
+    hint: string | null
+  }
+  skill: {
+    available: boolean
+    name: string
+    checked: string[]
+    hint: string | null
+  }
+  privateIndex: {
+    available: boolean
+    location: string
+    storageKey: string
+    hint: string | null
+  }
+  workspaces: AnalysisWorkspaceOption[]
+  identityVerification: {
+    method: string
+    available: boolean | null
+    note: string
+  }
+  focus: {
+    requested: boolean
+    tested: boolean
+    supported: boolean | null
+    note: string
+  }
+  review: {
+    tested: boolean
+    supported: boolean | null
+    note: string
+  }
+  controlled: {
+    state: 'not_run' | 'simulated' | 'verified'
+    hostVersion: string | null
+    workspace: string | null
+    identityVerifiable: boolean | null
+    note: string
+  }
+  initializationHints: string[]
+}
+
+export type AnalysisChatStatus =
+  | 'blocked'
+  | 'launching'
+  | 'launch_rejected'
+  | 'launch_unexpected_terminal'
+  | 'launch_unconfirmed'
+  | 'sending'
+  | 'send_rejected'
+  | 'send_unconfirmed'
+  | 'accepted'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'unconfirmed'
+
+export type AnalysisChatStep = {
+  at: string
+  phase: 'capability' | 'launch' | 'identify' | 'send' | 'wait' | 'replay'
+  result: string
+  detail: string
+}
+
+export type AnalysisChatInput = {
+  /** 同一分析对象重复点击必须复用；为空时由 Worker 生成。 */
+  analysisId?: string | null
+  agent: string
+  workspaceId?: string | null
+  prompt: string
+  summary: string
+  questionType?: string | null
+  scopeLabel?: string | null
+  focus?: boolean
+}
+
+export type AnalysisChatRecord = {
+  analysisId: string
+  createdAt: string
+  updatedAt: string
+  status: AnalysisChatStatus
+  statusLabel: string
+  /** CLI 回执已受理发送请求（不等于 agent 实际完成）。 */
+  accepted: boolean
+  /** 已取得完成或失败证据。 */
+  outcomeConfirmed: boolean
+  /** 仅当 wait 返回 done + success 时为 true。 */
+  succeeded: boolean
+  target: {
+    agent: string
+    workspaceId: string | null
+    workspaceName: string | null
+    worktreeSelector: string | null
+    scopeLabel: string | null
+    questionType: string | null
+    focusRequested: boolean
+  }
+  sessionId: string | null
+  sessionAddress: string | null
+  requestId: string | null
+  operationId: string | null
+  retrySafe: boolean
+  retryKind: 'launch' | 'send' | 'none'
+  identity: { verified: boolean; method: string; detail: string } | null
+  usage: { note: string }
+  error: { code: string; message: string } | null
+  result: {
+    outcome: string
+    turn: 'own' | 'shared' | null
+    stage?: string | null
+    reason?: string | null
+  } | null
+  steps: AnalysisChatStep[]
+  copyText: string
+  fallback: {
+    available: true
+    reason: string
+    hint: string
+    copyText: string
+    sessionAddress: string | null
+    requestId: string | null
+    operationId: string | null
+  }
+  limitations: string[]
+}
+
+export type AnalysisChatListOutput = {
+  records: AnalysisChatRecord[]
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'panel.hello': { input: PanelHelloInput; output: PanelHelloOutput }
@@ -865,6 +1020,23 @@ declare module 'orca' {
     'nav.openTarget': { input: NavTargetInput; output: NavResult }
     'settings.get': { input: Record<string, never> | undefined; output: PluginSettings }
     'settings.update': { input: SettingsUpdateInput; output: PluginSettings }
+    'analysis.chat.capabilities': {
+      input: { workspaceId?: string | null } | undefined
+      output: AnalysisChatCapabilities
+    }
+    'analysis.chat.start': { input: AnalysisChatInput; output: AnalysisChatRecord }
+    'analysis.chat.wait': {
+      input: { analysisId: string; timeoutSec?: number }
+      output: AnalysisChatRecord
+    }
+    'analysis.chat.replay': {
+      input: { analysisId: string }
+      output: AnalysisChatRecord
+    }
+    'analysis.chat.list': {
+      input: Record<string, never> | undefined
+      output: AnalysisChatListOutput
+    }
   }
   interface PluginPanelEvents {
     'sync.patch': SyncPatchEvent
