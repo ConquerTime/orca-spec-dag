@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { resolveOrcaBinary } from './discovery.ts'
+import { buildCopyText } from './analysisMessage.ts'
 import { sanitizeText } from './localOrchestration.ts'
 import { analyzeComponents, ANALYSIS_SKILL_NAME, type AnalyzeComponentsOptions } from './analysisComponents.mjs'
 import {
@@ -266,27 +267,6 @@ function normalizeAnalysisId(raw: unknown): string {
   const s = asString(raw)
   if (s && /^[A-Za-z0-9._:-]{1,128}$/.test(s)) return s
   return `analysis-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-}
-
-function buildCopyText(input: AnalysisChatInput): string {
-  const prompt = sanitizeText(String(input.prompt ?? '').trim(), 8000)
-  const summary = sanitizeText(String(input.summary ?? '').trim(), 16000)
-  const scope = asString(input.scopeLabel) ? sanitizeText(asString(input.scopeLabel)!, 200) : null
-  const questionType = asString(input.questionType) ? sanitizeText(asString(input.questionType)!, 80) : null
-  const question = asString(input.question) ? sanitizeText(asString(input.question)!, 2000) : null
-  const parts: string[] = []
-  const header: string[] = []
-  if (scope) header.push(`【分析范围】${scope}`)
-  if (questionType) header.push(`【问题类型】${questionType}`)
-  if (question) header.push(`【问题】${question}`)
-  const versions = asString(input.snapshotId)
-    ? `【固定版本】${sanitizeText(input.snapshotId!, 160)} rev ${Number(input.revision) || 1}`
-    : null
-  if (versions) header.push(versions)
-  if (header.length > 0) parts.push(header.join('\n'))
-  if (prompt) parts.push(prompt)
-  if (summary) parts.push(`【脱敏摘要】\n${summary}`)
-  return parts.join('\n\n')
 }
 
 function normalizeAgent(raw: unknown): string | null {

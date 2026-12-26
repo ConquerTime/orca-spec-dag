@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mockHost, mountWorker, test, type MockHost, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { buildCopyText } from '../src/analysisMessage.ts'
 import { createWorkerRuntime, type WorkerRuntimeController } from '../src/worker.ts'
 import type { AnalysisCliResult, AnalysisCliRunner } from '../src/analysisChat.ts'
 
@@ -200,6 +201,10 @@ test('analysis entry passes the selected agent, model ID and workspace to the ne
     assert.equal(record.target.workspaceId, 'wt-safe')
     assert.equal(record.target.worktreeSelector, 'id:wt-safe')
     assert.equal(record.target.questionType, '耗时')
+    const preview = buildCopyText(input)
+    assert.equal(record.fallback.copyText, preview)
+    const send = mounted.cli.calls.find(c => c.args[0] === 'agent' && c.args[1] === 'send')
+    assert.ok(send?.args.includes(preview))
 
     const launch = mounted.cli.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'launch' && !c.args.includes('--help'))
     assert.equal(launch.length, 1)
@@ -287,4 +292,20 @@ test('capabilities list selectable model IDs for the chosen agent from the CLI w
     await mounted.worker.deactivate()
     rmSync(mounted.env.root, { recursive: true, force: true })
   }
+})
+
+test('分析材料预览在复制前脱敏，保留固定版本并限制正文长度', () => {
+  const message = buildCopyText({
+    agent: 'omp', scopeLabel: '需求 #3', questionType: '自定义问题',
+    question: '检查 /Users/example/private/app.ts', snapshotId: 'snap-01', revision: 2,
+    prompt: 'Authorization: Bearer test-placeholder-123456789',
+    summary: '任务摘要 ' + '测'.repeat(17000)
+  })
+  assert.ok(message.includes('【分析范围】需求 #3'))
+  assert.ok(message.includes('【固定版本】snap-01 rev 2'))
+  assert.ok(message.includes('[LOCAL_PATH]') && !message.includes('private/app.ts'))
+  assert.ok(message.includes('[REDACTED]') && !message.includes('test-placeholder-123456789'))
+  const summary = message.split('【脱敏摘要】\n')[1]
+  assert.equal(summary.length, 16001)
+  assert.ok(summary.endsWith('…'))
 })

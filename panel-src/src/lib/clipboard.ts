@@ -1,4 +1,4 @@
-export async function copyToClipboard(text: string): Promise<boolean> {
+export async function copyToClipboard(text: string, container?: HTMLElement): Promise<boolean> {
   if (!text) return false
   try {
     if (navigator.clipboard?.writeText) {
@@ -13,11 +13,17 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     area.value = text
     area.style.position = 'fixed'
     area.style.opacity = '0'
-    document.body.appendChild(area)
-    area.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(area)
-    return ok
+    // 原生 dialog 打开时，外部节点不能获得选区。
+    const focused = document.activeElement
+    const parent = container ?? document.body
+    parent.appendChild(area)
+    try {
+      area.select()
+      return document.execCommand('copy')
+    } finally {
+      area.remove()
+      if (focused instanceof HTMLElement) focused.focus({ preventScroll: true })
+    }
   } catch {
     return false
   }
