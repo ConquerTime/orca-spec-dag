@@ -319,6 +319,30 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
     const tabRes = await worker.request('nav.openTab', { specKey: dash.specs[0].specKey, issueNumber: 101 })
     assert.equal(tabRes.ok, true)
     assert.equal(openedEditors[0].path, '需求交付图.specdag')
+    // Legacy entry with only requirement identity still opens; the new tab consumes it once.
+    const legacyHello = await worker.request('panel.hello', { surface: 'editor' }, { panel: 'spec-dag-tab' })
+    assert.equal(legacyHello.pendingFocus?.specKey, dash.specs[0].specKey)
+    assert.equal(legacyHello.pendingFocus?.issueNumber, 101)
+    const consumedHello = await worker.request('panel.hello', { surface: 'editor' }, { panel: 'spec-dag-tab' })
+    assert.equal(consumedHello.pendingFocus, null)
+
+    // Highlighting a concrete task from the narrow alert keeps the full target across the tab roundtrip.
+    const narrowTarget = {
+      mode: 'spec' as const,
+      appMode: 'spec' as const,
+      entityKind: 'bot' as const,
+      botName: 'alpha-bot',
+      specKey: dash.specs[0].specKey,
+      nodeId: 'gh-101',
+      taskId: 'task_1',
+      runId: 'run_active',
+      targetFrom: 'narrow-alert' as const
+    }
+    const narrowTabRes = await worker.request('nav.openTab', narrowTarget)
+    assert.equal(narrowTabRes.ok, true)
+    const narrowHello = await worker.request('panel.hello', { surface: 'editor' }, { panel: 'spec-dag-tab' })
+    assert.deepEqual(narrowHello.pendingFocus, narrowTarget)
+    assert.equal((await worker.request('panel.hello', { surface: 'editor' }, { panel: 'spec-dag-tab' })).pendingFocus, null)
 
     const termRes = await worker.request('nav.openTarget', { kind: 'terminal', terminalId: 'term-101', workspaceId: 'wt-101' })
     assert.equal(termRes.ok, true)

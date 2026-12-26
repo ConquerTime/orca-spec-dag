@@ -277,7 +277,10 @@ function resolveScopeEntities(opts: {
   }
 
   if (request.kind === 'requirement') {
-    const specKey = request.specKey || (dashboard.specs.length === 1 ? dashboard.specs[0].specKey : null)
+    // Never substitute another requirement when the caller has no valid specKey:
+    // an explicit stale specKey below fails with scope_not_found, and an absent
+    // specKey must fail instead of silently selecting the only spec on the board.
+    const specKey = request.specKey || null
     if (!specKey) {
       const err = new Error('选定需求范围需要 specKey') as Error & { code: string }
       err.code = 'invalid_params'

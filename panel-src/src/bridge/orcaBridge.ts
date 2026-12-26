@@ -37,6 +37,32 @@ export type UiPrefs = {
   entityKind?: 'bot' | 'project'
   botName?: string
   projectKey?: string
+  mode?: 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+  runId?: string
+  timelineRunId?: string
+  selectedKind?: 'spec' | 'node' | 'step'
+  selectedSpecKey?: string
+  selectedNodeId?: string
+  selectedStepId?: string
+  filter?: 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
+  search?: string
+  specFilter?: string
+  onlyAnom?: boolean
+  centerView?: 'swimlane' | 'flow'
+  timelineRange?: '1h' | '7d' | '30d' | 'all'
+  timelineZoom?: number
+  timelineScrollLeft?: number
+  timelineScrollTop?: number
+  dagScrollTop?: number
+  flowViewport?: { x: number; y: number; zoom: number }
+  collapsedSpecs?: Record<string, boolean>
+  unfoldedSpecs?: Record<string, boolean>
+  allUnfolded?: boolean
+  timelineExpandedNodes?: Record<string, boolean>
+  timelineExpandedTasks?: Record<string, boolean>
+  timelineCollapsedSpecs?: Record<string, boolean>
+  timelineExpandedDispatches?: Record<string, boolean>
+  stepPaneOpen?: boolean
 }
 
 export type PreviewData = {
@@ -296,6 +322,19 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
   throw new Error('RPC unavailable: ' + name)
 }
 
+function readBoolRecord(raw: JsonValue | undefined): Record<string, boolean> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, boolean> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'boolean') out[key] = value
+  }
+  return out
+}
+
+const APP_MODES = ['overview', 'spec', 'run', 'timeline', 'sequence'] as const
+const FILTER_IDS = ['all', 'in_progress', 'ready', 'bad', 'completed', 'pending'] as const
+const TIMELINE_RANGES = ['1h', '7d', '30d', 'all'] as const
+
 export async function loadPrefs(): Promise<UiPrefs> {
   const orca = getOrca()
   if (!orca?.storage) return {}
@@ -303,13 +342,63 @@ export async function loadPrefs(): Promise<UiPrefs> {
     const raw = await orca.storage.get(PREFS_KEY)
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const obj = raw as Record<string, JsonValue>
+      const str = (key: string) => (typeof obj[key] === 'string' && (obj[key] as string).trim() ? (obj[key] as string) : undefined)
+      const num = (key: string) => (typeof obj[key] === 'number' && Number.isFinite(obj[key] as number) ? (obj[key] as number) : undefined)
+      const viewport =
+        obj.flowViewport && typeof obj.flowViewport === 'object' && !Array.isArray(obj.flowViewport)
+          ? (() => {
+              const v = obj.flowViewport as Record<string, JsonValue>
+              const x = typeof v.x === 'number' && Number.isFinite(v.x) ? v.x : null
+              const y = typeof v.y === 'number' && Number.isFinite(v.y) ? v.y : null
+              const zoom = typeof v.zoom === 'number' && Number.isFinite(v.zoom) ? v.zoom : null
+              return x !== null && y !== null && zoom !== null ? { x, y, zoom } : undefined
+            })()
+          : undefined
+      const mode = APP_MODES.includes(obj.mode as (typeof APP_MODES)[number])
+        ? (obj.mode as UiPrefs['mode'])
+        : undefined
+      const filter = FILTER_IDS.includes(obj.filter as (typeof FILTER_IDS)[number])
+        ? (obj.filter as UiPrefs['filter'])
+        : undefined
+      const timelineRange = TIMELINE_RANGES.includes(obj.timelineRange as (typeof TIMELINE_RANGES)[number])
+        ? (obj.timelineRange as UiPrefs['timelineRange'])
+        : undefined
       return {
         theme: obj.theme === 'light' ? 'light' : obj.theme === 'dark' ? 'dark' : undefined,
         leftCollapsed: typeof obj.leftCollapsed === 'boolean' ? obj.leftCollapsed : undefined,
         rightCollapsed: typeof obj.rightCollapsed === 'boolean' ? obj.rightCollapsed : undefined,
         entityKind: obj.entityKind === 'project' ? 'project' : obj.entityKind === 'bot' ? 'bot' : undefined,
-        botName: typeof obj.botName === 'string' && obj.botName.trim() ? obj.botName : undefined,
-        projectKey: typeof obj.projectKey === 'string' && obj.projectKey.trim() ? obj.projectKey : undefined
+        botName: str('botName'),
+        projectKey: str('projectKey'),
+        mode,
+        runId: str('runId'),
+        timelineRunId: str('timelineRunId'),
+        selectedKind:
+          obj.selectedKind === 'spec' || obj.selectedKind === 'node' || obj.selectedKind === 'step'
+            ? obj.selectedKind
+            : undefined,
+        selectedSpecKey: str('selectedSpecKey'),
+        selectedNodeId: str('selectedNodeId'),
+        selectedStepId: str('selectedStepId'),
+        filter,
+        search: typeof obj.search === 'string' ? obj.search : undefined,
+        specFilter: str('specFilter'),
+        onlyAnom: typeof obj.onlyAnom === 'boolean' ? obj.onlyAnom : undefined,
+        centerView: obj.centerView === 'flow' || obj.centerView === 'swimlane' ? obj.centerView : undefined,
+        timelineRange,
+        timelineZoom: num('timelineZoom'),
+        timelineScrollLeft: num('timelineScrollLeft'),
+        timelineScrollTop: num('timelineScrollTop'),
+        dagScrollTop: num('dagScrollTop'),
+        flowViewport: viewport,
+        collapsedSpecs: readBoolRecord(obj.collapsedSpecs),
+        unfoldedSpecs: readBoolRecord(obj.unfoldedSpecs),
+        allUnfolded: typeof obj.allUnfolded === 'boolean' ? obj.allUnfolded : undefined,
+        timelineExpandedNodes: readBoolRecord(obj.timelineExpandedNodes),
+        timelineExpandedTasks: readBoolRecord(obj.timelineExpandedTasks),
+        timelineCollapsedSpecs: readBoolRecord(obj.timelineCollapsedSpecs),
+        timelineExpandedDispatches: readBoolRecord(obj.timelineExpandedDispatches),
+        stepPaneOpen: typeof obj.stepPaneOpen === 'boolean' ? obj.stepPaneOpen : undefined
       }
     }
   } catch {

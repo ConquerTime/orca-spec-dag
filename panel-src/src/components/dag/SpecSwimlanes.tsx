@@ -565,6 +565,30 @@ export default function SpecSwimlanes() {
   const state = useDashboardStore()
   const dash = state.dashboard
   const [hoverCrossNode, setHoverCrossNode] = useState<string | null>(null)
+  const paneRef = useRef<HTMLDivElement>(null)
+  const scrollRaf = useRef<number | null>(null)
+
+  useLayoutEffect(() => {
+    const pane = paneRef.current
+    if (pane) pane.scrollTop = state.dagScrollTop
+    // Restore only on mount; later scroll changes update the stored offset.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (scrollRaf.current !== null) cancelAnimationFrame(scrollRaf.current)
+    }
+  }, [])
+
+  const onPaneScroll = () => {
+    if (scrollRaf.current !== null) return
+    scrollRaf.current = requestAnimationFrame(() => {
+      scrollRaf.current = null
+      const pane = paneRef.current
+      if (pane) dashboardActions.setDagScrollTop(pane.scrollTop)
+    })
+  }
 
   const specs = useMemo(() => {
     if (!dash) return []
@@ -630,7 +654,7 @@ export default function SpecSwimlanes() {
   }
 
   return (
-    <div className={paneCls}>
+    <div className={paneCls} ref={paneRef} onScroll={onPaneScroll}>
       {models.map((m) => (
         <SpecLane
           key={m.sp.specKey}
