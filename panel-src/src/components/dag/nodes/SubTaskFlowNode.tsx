@@ -2,7 +2,8 @@ import type { Node, NodeProps } from '@xyflow/react'
 import { Handle, Position } from '@xyflow/react'
 import type { SpecSwimlane, SubTaskNode } from '../../../../../plugin/src/protocol'
 import { dashboardActions } from '../../../store/useDashboardStore'
-import { fmtTok, nodeTimeTip, provCls, provTip, statusTip } from '../../../lib/format'
+import { criticalEntry, criticalNodeTip, criticalRole } from '../../../lib/criticalPathUi'
+import { fmtDurLong, fmtTok, nodeTimeTip, provCls, provTip, statusTip } from '../../../lib/format'
 import { Icon, provenanceIcon, statusIcon } from '../../icons/Icon'
 import { MiniBadges } from '../../MiniBadges'
 import { useFlash } from '../../../hooks/useFlash'
@@ -66,10 +67,13 @@ export default function SubTaskFlowNode({ data }: NodeProps<SubTaskFlowNodeType>
 
   const n = data.node
   if (!n) return null
+  const cpRole = criticalRole(spec.criticalPath, n.id)
+  const cpEntry = criticalEntry(spec.criticalPath, n.id)
   const cls = [
     'st-card',
     'flow-subtask-node',
     `st-${n.status}`,
+    cpRole === 'critical' ? 'cp-critical' : cpRole === 'slack' ? 'cp-slack' : cpRole === 'excluded' ? 'cp-excluded' : '',
     data.selected ? 'selected' : '',
     data.expanded ? 'expanded' : '',
     data.dimmed ? 'dimmed' : '',
@@ -82,13 +86,14 @@ export default function SubTaskFlowNode({ data }: NodeProps<SubTaskFlowNodeType>
   const curTok = n.tokens.currentRun.total
   const prov = n.tokens.provenance
   const shortTitle = n.title.replace(/^\[子票\s*\d+\/\d+\]\s*/, '')
-  const tip = `${label} ${n.title}\n状态：${statusTip(n.status)}${n.githubState ? ` (GH:${n.githubState})` : ''}${n.localState ? ` (Local:${n.localState})` : ''}\nToken：当前 ${fmtTok(curTok)} / 历史 ${fmtTok(totTok)} · ${provTip(prov)}${nodeTimeTip(n.time)}`
+  const tip = `${label} ${n.title}\n状态：${statusTip(n.status)}${n.githubState ? ` (GH:${n.githubState})` : ''}${n.localState ? ` (Local:${n.localState})` : ''}\nToken：当前 ${fmtTok(curTok)} / 历史 ${fmtTok(totTok)} · ${provTip(prov)}${nodeTimeTip(n.time)}${criticalNodeTip(spec.criticalPath, n.id)}`
 
   return (
     <div
       className={cls}
       data-spec={spec.specKey}
       data-node={n.id}
+      data-path-role={cpRole || undefined}
       title={tip}
       onClick={(e) => {
         e.stopPropagation()
@@ -104,6 +109,21 @@ export default function SubTaskFlowNode({ data }: NodeProps<SubTaskFlowNodeType>
           <span>{label}</span>
         </span>
         <span className="sc-icons">
+          {cpRole === 'critical' ? (
+            <span
+              className="micro-badge cp-critical"
+              title={`关键路径：零余量 · 归零影响 ${fmtDurLong(cpEntry?.impactSec)}`}
+            >
+              <Icon name="zap" size={9} />
+            </span>
+          ) : cpRole === 'slack' ? (
+            <span
+              className="micro-badge cp-slack"
+              title={`可延迟 ${fmtDurLong(cpEntry?.slackSec)} · 有余量的并行分支`}
+            >
+              <Icon name="clock" size={9} />
+            </span>
+          ) : null}
           <MiniBadges node={n} />
         </span>
       </div>

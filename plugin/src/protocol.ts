@@ -137,6 +137,8 @@ export type TimeMetrics = {
   asOf: number
   ongoing: boolean
   unknown: boolean
+  /** 存在缺失或逆序时间戳；逆序时长记 0 且不参与关键路径。 */
+  anomalous?: boolean
 }
 
 export type DurationKey = 'delivery' | 'processing' | 'orchestration' | 'execution'
@@ -196,6 +198,63 @@ export type RequirementTimeMetrics = {
     lastEnd: number | null
     ongoing: boolean
   }
+}
+
+export type CriticalPathStatus = 'complete' | 'partial' | 'unavailable'
+
+export type CriticalPathGapKind =
+  | 'cycle'
+  | 'missing_dependency'
+  | 'missing_duration'
+  | 'anomalous_time'
+  | 'time_conflict'
+  | 'external_dependency'
+
+export type CriticalPathGap = {
+  kind: CriticalPathGapKind
+  nodeIds: string[]
+  message: string
+}
+
+export type CriticalPathNodeEntry = {
+  nodeId: string
+  label: string
+  title: string
+  critical: boolean
+  durationSec: number
+  earliestStartSec: number
+  earliestFinishSec: number
+  latestStartSec: number
+  latestFinishSec: number
+  slackSec: number
+  /** 当前路径长度减去把本任务权重归零后重算的路径长度。 */
+  impactSec: number
+}
+
+export type CriticalPathParallelCandidate = {
+  beforeNodeId: string
+  afterNodeId: string
+  beforeLabel: string
+  afterLabel: string
+  gapSec: number
+  reason: string
+}
+
+export type CriticalPathAnalysis = {
+  status: CriticalPathStatus
+  provisional: boolean
+  pathLengthSec: number | null
+  measuredElapsedSec: number | null
+  /** 实测历时 − 路径长度；负值表示数据与依赖关系冲突。 */
+  unexplainedGapSec: number | null
+  criticalNodeIds: string[]
+  criticalPaths: string[][]
+  nodes: CriticalPathNodeEntry[]
+  slackByNode: Record<string, number | null>
+  excludedNodeIds: string[]
+  parallelCandidates: CriticalPathParallelCandidate[]
+  gaps: CriticalPathGap[]
+  asOf: number
 }
 
 export type SubTaskFlags = {
@@ -288,6 +347,7 @@ export type SpecSwimlane = {
   time?: TimeMetrics
   timeEvidence?: SpecTimeEvidence
   durationMetrics?: RequirementTimeMetrics
+  criticalPath?: CriticalPathAnalysis
 }
 
 export type CrossSpecEdge = {
