@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { collectResponse } from './responseHarness.ts'
 import { createWorkerRuntime, type WorkerRuntimeController } from '../src/worker.ts'
 import type {
   SnapshotCreateInput,
@@ -507,6 +508,40 @@ test('unverified client and read-only CLI refuse sequence details', async () => 
   } finally {
     await mounted.worker.deactivate()
     mounted.runtimeHolder.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+test('大量并行窗口不能挤占首条时序事件的响应预算', async () => {
+  const env = sequenceFixture()
+  if (!env) return
+  const db = new (getSqlite()!.DatabaseSync)(join(env.orcaDir, 'orchestration.db'))
+  const dispatch = db.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+  for (let i = 0; i < 48; i++) {
+    dispatch.run('dispatch_' + i, 'run_r1', 'task_a', 'sid-' + i, 'sess-coord', 'completed', env.iso(env.at(9, 15)), env.iso(env.at(9, 35)), null, null, null)
+  }
+  db.close()
+  const { worker } = await mountSequenceWorker(env)
+  const caller = { panel: 'spec-dag' }
+  try {
+    const { meta } = await worker.request('snapshot.create', { kind: 'run', runId: 'run_r1' }, caller)
+    const page = await worker.request('snapshot.query', {
+      snapshotId: meta.snapshotId, revision: meta.versions.revision, kind: 'sequence', limit: 1
+    }, caller)
+    const result = await collectResponse(worker, page) as SnapshotQueryResponse<SnapshotSequenceData>
+    assert.equal(result.data.access, 'verified')
+    assert.equal(result.page.nextCursor, 'o:1')
+    assert.equal(result.data.events.length, 1)
+    assert.equal(result.data.parallelWindows.length, 1225)
+    const pending = await worker.request('snapshot.query', {
+      snapshotId: meta.snapshotId, revision: meta.versions.revision, kind: 'sequence', cursor: 'o:1'
+    }, caller) as unknown as import('../src/panelResponse.ts').ResponsePart
+    await worker.request('panel.bye', undefined, caller)
+    await assert.rejects(worker.request('panel.response.next', {
+      responseId: pending.responseId, offset: pending.text.length
+    }, caller), /失效/)
+  } finally {
+    await worker.deactivate()
     rmSync(env.root, { recursive: true, force: true })
   }
 })

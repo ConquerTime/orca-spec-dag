@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { collectResponse } from './responseHarness.ts'
 import { createWorkerRuntime, type WorkerRuntimeController } from '../src/worker.ts'
 
 type SqliteDb = {
@@ -393,6 +394,54 @@ test('worker overview.load exposes project facts for bot and local-only project 
     }
   } finally {
     runtimeHolder.current?.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('大项目的总览按响应预算传输，保留所有排行和样本', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'specdag-large-overview-'))
+  const env = seedOverviewEnv(root)
+  if (!env) {
+    rmSync(root, { recursive: true, force: true })
+    return
+  }
+  const db = new (getSqlite()!.DatabaseSync)(join(env.orcaDir, 'orchestration.db'))
+  db.exec('BEGIN')
+  const task = db.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+  const dispatch = db.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+  for (let i = 0; i < 540; i++) {
+    const start = env.iso(env.at(9, 15) + i)
+    const end = env.iso(env.at(9, 15) + i + 1)
+    task.run('task_large_' + i, 'run_r1', null, '多字节标题 🚀 ' + i, null, 'Spec #100', 'completed', '[]', 'ok', start, end)
+    dispatch.run('dispatch_large_' + i, 'run_r1', 'task_large_' + i, 'session_' + i, null, 'completed', start, end, null, null, null)
+  }
+  db.exec('COMMIT')
+  db.close()
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write', 'agent:read'],
+    results: { 'workspace.list': { workspaces: [], truncated: false }, 'agents.list': { agents: [] } }
+  })
+  const worker = await mountWorker({
+    default(orca: OrcaWorkerApi) {
+      return createWorkerRuntime(orca, {
+        orcaAppDir: env.orcaDir, cli: env.cli, gh: env.gh, gitRunner: async () => 'abc1234',
+        tailerEnv: { orcaAppDir: env.orcaDir, claudeRoot: join(root, 'claude'), codexBase: join(root, 'codex'), agyCliRoot: join(root, 'agy'), ompBase: join(root, 'omp') }
+      })
+    }
+  }, { host })
+  try {
+    const value = await worker.request('overview.load', { entityKind: 'bot', botName: 'alpha-bot', range: 'all' }, { panel: 'spec-dag' })
+    const overview = await collectResponse(worker, value)
+    assert.ok(Buffer.byteLength(JSON.stringify(overview)) > 1024 * 1024)
+    assert.equal(overview.summary.workerTokens, 170000)
+    const peers = overview.peerBenchmarks
+    assert.equal(peers.groups.flatMap(g => g.samples).length, 544)
+    for (const ranking of [peers.absolute, peers.deviation]) {
+      assert.equal(new Set(ranking.items.map(row => row.taskId)).size, 544)
+      assert.equal(ranking.items.find(row => row.taskId === 'task_large_539')?.title, '多字节标题 🚀 539')
+    }
+  } finally {
+    await worker.deactivate()
     rmSync(root, { recursive: true, force: true })
   }
 })

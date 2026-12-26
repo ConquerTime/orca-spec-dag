@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
-  SnapshotCreateResponse,
   SnapshotQueryResponse,
   SnapshotScopeRequest,
   SnapshotSequenceData,
@@ -88,7 +87,8 @@ export default function SequenceView() {
   const runId =
     state.timelineRunId || (state.mode === 'run' ? state.runId || dash?.selectedRunId || null : null)
 
-  async function loadSequence() {
+  async function loadSequence(append = false) {
+    const previous = append && resp?.page?.nextCursor ? resp : null
     const seq = ++reqSeqRef.current
     setError(null)
     if (preview?.snapshot?.sequence) {
@@ -121,13 +121,21 @@ export default function SequenceView() {
     }
     setLoading(true)
     try {
-      const created = (await rpc('snapshot.create', scope)) as SnapshotCreateResponse
+      const meta = previous?.meta ?? (await rpc('snapshot.create', scope)).meta
       const page = (await rpc('snapshot.query', {
-        snapshotId: created.meta.snapshotId,
-        revision: created.meta.versions.revision,
-        kind: 'sequence'
+        snapshotId: meta.snapshotId,
+        revision: meta.versions.revision,
+        kind: 'sequence',
+        cursor: previous?.page.nextCursor
       })) as SnapshotQueryResponse<SnapshotSequenceData>
       if (seq !== reqSeqRef.current) return
+      if (previous && page.data.access === 'verified') {
+        if (page.page.offset !== previous.data.events.length || page.meta.versions.dataVersion !== meta.versions.dataVersion) {
+          throw new Error('时序数据已变化，请刷新后重新读取。')
+        }
+        // 参与者、工具分组与并行区间已覆盖整个快照，只有事件按游标追加。
+        page.data.events = previous.data.events.concat(page.data.events)
+      }
       setResp(page)
     } catch (err) {
       if (seq !== reqSeqRef.current) return
@@ -384,8 +392,13 @@ export default function SequenceView() {
         </div>
         <div className="seq-toolbar-right">
           <span className="seq-counts">
-            {visibleEvents.length}/{events.length} 事件 · {visibleGroups.length} 组工具 · {visibleParallel.length} 并行区间
+            {visibleEvents.length}/{resp?.page?.total ?? events.length} 事件 · {visibleGroups.length} 组工具 · {visibleParallel.length} 并行区间
           </span>
+          {resp?.page?.nextCursor && !preview?.snapshot?.sequence ? (
+            <button type="button" className="seq-clear-btn" disabled={loading} onClick={() => void loadSequence(true)}>
+              {loading ? '读取中…' : `加载更多（已读 ${events.length} 条）`}
+            </button>
+          ) : null}
           <button
             className="icon-btn"
             data-seq-refresh="1"

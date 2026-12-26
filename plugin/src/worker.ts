@@ -66,6 +66,7 @@ import { buildSnapshotReport } from './analysisReportService.ts'
 import { selectionReportProjection } from './selection.mjs'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
+import { createPanelTransport } from './panelTransport.ts'
 import { buildOverview } from './overview.ts'
 import { buildComparison } from './comparison.mjs'
 import { buildComparisonTaskInputs } from './comparisonInput.ts'
@@ -113,9 +114,6 @@ import {
   type SnapshotEvidenceTrustRequest,
   type SnapshotQueryResponse,
   type SnapshotSelectionData,
-  type SnapshotSummaryData,
-  type SnapshotTaskItem,
-  type SnapshotTasksData,
   type SpecStepsPayload,
   type SyncFreshness,
   type SyncPatchEvent,
@@ -1185,6 +1183,8 @@ export function createWorkerRuntime(
   disposables.push(orca.events.on('workspace.changed', onHostEvent))
 
   // RPC handlers
+  const transport = createPanelTransport(orca)
+  disposables.push(orca.panels.handle('panel.response.next', transport.next))
   disposables.push(
     orca.panels.handle('panel.hello', (input, ctx) => {
       const surface = input?.surface === 'editor' ? 'editor' : ctx?.panel?.surface === 'editor' ? 'editor' : 'panel'
@@ -1210,6 +1210,7 @@ export function createWorkerRuntime(
         panelEpochs.clear()
         allPanelsEpoch += 1
       }
+      transport.clear(panelId)
       forgetPanelBindings(panelId)
       if (activePanels.size === 0) scheduleIdleTeardown()
       return { ok: true as const }
@@ -1270,7 +1271,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('dashboard.load', async (input): Promise<DashboardPayload> => {
+    transport.handle('dashboard.load', async (input): Promise<DashboardPayload> => {
       if (input?.mode === 'run') {
         const ctx = await buildRunContext({
           runId: input.runId,
@@ -1290,7 +1291,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('timeline.load', async (input): Promise<TimelinePayload> => {
+    transport.handle('timeline.load', async (input): Promise<TimelinePayload> => {
       const settings = await readPluginSettings(orca)
       const range =
         input?.range === '1h' || input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
@@ -1329,7 +1330,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('overview.load', async (input): Promise<OverviewPayload> => {
+    transport.handle('overview.load', async (input): Promise<OverviewPayload> => {
       const settings = await readPluginSettings(orca)
       const range: TimelineRange =
         input?.range === '1h' || input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
@@ -1368,7 +1369,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('comparison.load', async (input): Promise<ComparisonPayload> => {
+    transport.handle('comparison.load', async (input): Promise<ComparisonPayload> => {
       const settings = await readPluginSettings(orca)
       const entityKind: EntityKind =
         input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
@@ -1417,7 +1418,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('requirement.detail', async (input): Promise<RequirementDetailPayload> => {
+    transport.handle('requirement.detail', async (input): Promise<RequirementDetailPayload> => {
       const specKey = typeof input?.specKey === 'string' ? input.specKey.trim() : ''
       if (!specKey) {
         const err = new Error('缺少需求标识 specKey') as Error & { code: string }
@@ -1462,7 +1463,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('spec.steps', async (input): Promise<SpecStepsPayload> => {
+    transport.handle('spec.steps', async (input): Promise<SpecStepsPayload> => {
       const settings = await readPluginSettings(orca)
       if (input.mode === 'run' || input.specKey.startsWith('run:')) {
         const rid = input.runId ?? input.specKey.replace(/^run:/, '')
@@ -1553,7 +1554,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('task.detail', async (input): Promise<TaskDetailPayload> => {
+    transport.handle('task.detail', async (input): Promise<TaskDetailPayload> => {
       const settings = await readPluginSettings(orca)
       const raw = loadTaskDetailRaw(orchDbPath, input.runId, input.taskId)
       if (!raw) {
@@ -1858,7 +1859,7 @@ export function createWorkerRuntime(
   }
 
   disposables.push(
-    orca.panels.handle('snapshot.create', async (input, context) => {
+    transport.handle('snapshot.create', async (input, context) => {
       if (disposed) throw staleSnapshotCreateError()
       const guard = captureSnapshotCreateGuard(context)
       const built = await resolveSnapshotContext(input)
@@ -1876,17 +1877,20 @@ export function createWorkerRuntime(
   // default creator-panel binding. Without one, the in-memory creator binding is the only port.
   const queryTrust = evidenceTrust ?? creatorPanelTrust
   disposables.push(
-    orca.panels.handle('snapshot.query', async (input, context) => {
+    transport.handle('snapshot.query', async (input, context) => {
+      const guard = captureSnapshotCreateGuard(context)
       const caller: SnapshotAccessCaller = {
         panelId: context?.panel?.id ?? null,
         surface: context?.panel?.surface ?? null,
         contributionId: context?.panel?.contributionId ?? null
       }
-      return querySnapshot(snapshotIndexDir, input, {
+      const result = await querySnapshot(snapshotIndexDir, input, {
         readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds),
         caller,
         verifyEvidenceAccess: (request) => queryTrust.verify(request)
       })
+      ensureSnapshotCreateFresh(guard)
+      return result
     })
   )
   disposables.push(
@@ -1907,6 +1911,7 @@ export function createWorkerRuntime(
   disposables.push(
     orca.panels.handle('snapshot.initialize', async () => {
       snapshotEpoch += 1
+      transport.clear()
       forgetPanelBindings()
       return initializeSnapshotIndex(snapshotIndexDir)
     })
@@ -1914,6 +1919,7 @@ export function createWorkerRuntime(
   disposables.push(
     orca.panels.handle('snapshot.rebuild', async () => {
       snapshotEpoch += 1
+      transport.clear()
       forgetPanelBindings()
       return rebuildSnapshotIndex(snapshotIndexDir)
     })
@@ -1923,7 +1929,7 @@ export function createWorkerRuntime(
     orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
   )
   disposables.push(
-    orca.panels.handle('analysis.prepare', async (input, context): Promise<AnalysisPrepareResult> => {
+    transport.handle('analysis.prepare', async (input, context): Promise<AnalysisPrepareResult> => {
       const scopeInput = input?.scope
       if (!scopeInput || typeof scopeInput !== 'object') {
         const err = new Error('缺少分析范围 scope') as Error & { code: string }
@@ -1937,20 +1943,14 @@ export function createWorkerRuntime(
       const created = persistSnapshot(snapshotIndexDir, built)
       const snapshotId = created.meta.snapshotId
       const revision = created.meta.versions.revision
-      const [summaryResp, tasksResp] = await Promise.all([
-        querySnapshot(snapshotIndexDir, { snapshotId, revision, kind: 'summary' }),
-        querySnapshot(snapshotIndexDir, { snapshotId, revision, kind: 'tasks' })
-      ])
-      const summaryTyped = summaryResp as SnapshotQueryResponse<SnapshotSummaryData>
-      const tasksTyped = tasksResp as SnapshotQueryResponse<SnapshotTasksData>
-      const summaryData = summaryTyped.data
-      const tasksData = tasksTyped.data
+      // 已固定的全量数据，不能用面板任务第一页代替整个分析范围。
+      const summaryData = { ...built.summary, versions: created.meta.versions }
       const rawQuestionType = typeof input.questionType === 'string' ? input.questionType.trim() : ''
       const questionType = (ANALYSIS_QUESTION_TYPES as readonly string[]).includes(rawQuestionType)
         ? (rawQuestionType as AnalysisPrepareResult['questionType'])
         : '综合复盘'
       const rawQuestion = typeof input.question === 'string' && input.question.trim() ? input.question.trim().slice(0, 2000) : null
-      const tasks: SnapshotTaskItem[] = tasksData.tasks
+      const tasks = built.tasks
       let selectionSummary = null
       if (created.meta.scope.kind === 'selection') {
         const selectionResp = (await querySnapshot(snapshotIndexDir, {
@@ -2053,6 +2053,7 @@ export function createWorkerRuntime(
       watcher.stop()
       activePanels.clear()
       panelEpochs.clear()
+      transport.clear()
       forgetPanelBindings()
       for (const d of disposables) {
         try {

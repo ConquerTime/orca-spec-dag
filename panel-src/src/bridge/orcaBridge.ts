@@ -1,6 +1,7 @@
 // Orca isolated HTML frame bridge: typed RPC, preview fallback, storage prefs,
 // sync.patch subscription and external link handling.
 
+import { readPanelResponse } from '../../../plugin/src/panelResponse'
 import type { JsonValue, PluginRequestInput, PluginRequestOutput } from 'orca'
 import type {
   AnalysisChatCapabilities,
@@ -145,12 +146,14 @@ export async function rpc<K extends RpcName>(
 ): Promise<PluginRequestOutput<K>> {
   const orca = getOrca()
   if (orca?.plugin) {
-    const request = orca.plugin.request as (n: string, i?: JsonValue) => Promise<unknown>
-    if (input === undefined) {
-      return request(name) as Promise<PluginRequestOutput<K>>
-    }
-    const clean = JSON.parse(JSON.stringify(input)) as JsonValue
-    return request(name, clean) as Promise<PluginRequestOutput<K>>
+    const plugin = orca.plugin
+    const request = plugin.request as (n: string, i?: JsonValue) => Promise<unknown>
+    const result = input === undefined
+      ? await request(name)
+      : await request(name, JSON.parse(JSON.stringify(input)) as JsonValue)
+    return readPanelResponse(result as PluginRequestOutput<K>, (cursor) =>
+      plugin.request('panel.response.next', cursor)
+    )
   }
   const preview = getPreviewData()
   if (preview) {

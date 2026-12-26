@@ -992,6 +992,10 @@ export * from './protocol_report.ts'
 
 declare module 'orca' {
   interface PluginRequests {
+    'panel.response.next': {
+      input: { responseId: string; offset: number }
+      output: import('./panelResponse.ts').ResponsePart
+    }
     'panel.hello': { input: PanelHelloInput; output: PanelHelloOutput }
     'panel.bye': { input: Record<string, never> | undefined; output: { ok: true } }
     'projects.list': { input: Record<string, never> | undefined; output: ProjectsListResponse }

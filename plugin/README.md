@@ -33,7 +33,7 @@
 - 面板只用 `snapshot.query` 读取已固定的快照；同一范围、`snapshotId` 与 `revision` 下，只读 CLI 返回与面板完全相同的 JSON 结构（时区、数据时间、版本、去重用量、缺失原因、分页信息）。
 - 复盘期间源数据更新或再次固定新版本，不会改变旧快照的结果。查询携带过期版本会明确失败（`snapshot_version_mismatch`），旧快照被重建清除后返回 `snapshot_not_found`，都不会静默改用新数据。索引版本不兼容时 `snapshot.status` 给出初始化提示，需先调用 `snapshot.initialize`。
 - 业务库连接保持 `{ readOnly: true }`；私有索引仅存结构 ID、时间、数值用量与固定缺失原因，不存任务正文、绝对路径或密钥。
-- 单次面板响应不超过 500 KiB，推送保持 ≤ 200 KiB；超出阈值时 `snapshot.query` 返回 `nextCursor` 与分页提示。只读 CLI 通过 `--limit` / `--cursor` 使用同一分页逻辑。
+- 单次面板响应不超过 500 KiB，推送不超过 200 KiB。快照按记录分页，`nextCursor` 仍指向下一条未读记录。总览、时序公共数据或单个任务过大时，Worker 将同一份结果分段传输，面板按顺序读取 `panel.response.next` 后还原。分段仅限发起请求的面板，读完、关闭、索引重建或 30 秒超时后释放。只读 CLI 仍使用 `--limit` / `--cursor` 按记录分页，不支持面板分段，单条超限时会提示缩小范围。
 
 ### 脱敏工具与压缩证据（trace / evidence）
 

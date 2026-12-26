@@ -670,6 +670,19 @@ function finalizeBytes<T extends SnapshotQueryResponse>(response: T): T {
   return final
 }
 
+// 业务页优先整行分页。公共元数据或首行本身放不下时，交给面板传输层
+// 分段发送同一页，仍按记录预算限制其余行，避免空页或游标停滞。
+function pageRows<T>(rows: T[], baseBytes: number): T[] {
+  let used = baseBytes + PAGE_BYTES_RESERVE
+  for (let i = 0; i < rows.length; i++) {
+    const bytes = jsonBytes(rows[i]) + (i ? 1 : 0)
+    if (i === 0 && used + bytes > PANEL_RESPONSE_BUDGET_BYTES) used = 0
+    if (i > 0 && used + bytes > PANEL_RESPONSE_BUDGET_BYTES) return rows.slice(0, i)
+    used += bytes
+  }
+  return rows
+}
+
 function paginateTrace(opts: {
   meta: SnapshotMeta
   events: SnapshotTraceEvent[]
@@ -687,32 +700,14 @@ function paginateTrace(opts: {
   const emptyData: SnapshotTraceData = { events: [], gaps: opts.gaps, filters: opts.filters, access: opts.access, coverage }
   const basePage = buildPage('trace', limit, offset, 0, total)
   const baseBytes = jsonBytes({ meta: opts.meta, kind: 'trace', page: basePage, data: emptyData })
-  const chosen: SnapshotTraceEvent[] = []
-  let extra = 0
-  for (const event of capped) {
-    const itemBytes = jsonBytes(event)
-    const nextExtra = extra + (chosen.length > 0 ? 1 : 0) + itemBytes
-    if (chosen.length > 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) break
-    if (chosen.length === 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) {
-      throw snapshotError(
-        'response_too_large',
-        '单条记录超过 500 KiB 响应预算，无法分页返回；请缩小范围或升级索引格式。'
-      )
-    }
-    chosen.push(event)
-    extra = nextExtra
-  }
+  const chosen = pageRows(capped, baseBytes)
   const page = buildPage('trace', limit, offset, chosen.length, total)
-  const response = finalizeBytes({
+  return finalizeBytes({
     meta: opts.meta,
     kind: 'trace',
     page,
     data: { events: chosen, gaps: opts.gaps, filters: opts.filters, access: opts.access, coverage } satisfies SnapshotTraceData
   } as SnapshotQueryResponse)
-  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
-    throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
-  }
-  return response
 }
 
 function paginateSequence(opts: {
@@ -746,32 +741,14 @@ function paginateSequence(opts: {
   }
   const basePage = buildPage('sequence', limit, offset, 0, total)
   const baseBytes = jsonBytes({ meta: opts.meta, kind: 'sequence', page: basePage, data: baseData })
-  const chosen: SnapshotSequenceEvent[] = []
-  let extra = 0
-  for (const event of capped) {
-    const itemBytes = jsonBytes(event)
-    const nextExtra = extra + (chosen.length > 0 ? 1 : 0) + itemBytes
-    if (chosen.length > 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) break
-    if (chosen.length === 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) {
-      throw snapshotError(
-        'response_too_large',
-        '单条记录超过 500 KiB 响应预算，无法分页返回；请缩小范围或升级索引格式。'
-      )
-    }
-    chosen.push(event)
-    extra = nextExtra
-  }
+  const chosen = pageRows(capped, baseBytes)
   const page = buildPage('sequence', limit, offset, chosen.length, total)
-  const response = finalizeBytes({
+  return finalizeBytes({
     meta: opts.meta,
     kind: 'sequence',
     page,
     data: { ...baseData, events: chosen } satisfies SnapshotSequenceData
   } as SnapshotQueryResponse)
-  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
-    throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
-  }
-  return response
 }
 
 function paginateItems<T>(opts: {
@@ -787,33 +764,15 @@ function paginateItems<T>(opts: {
   const emptyData = opts.kind === 'tasks' ? { tasks: [] } : { turns: [] }
   const basePage = buildPage(opts.kind, limit, offset, 0, total)
   const baseBytes = jsonBytes({ meta: opts.meta, kind: opts.kind, page: basePage, data: emptyData })
-  const chosen: T[] = []
-  let extra = 0
-  for (const item of capped) {
-    const itemBytes = jsonBytes(item)
-    const nextExtra = extra + (chosen.length > 0 ? 1 : 0) + itemBytes
-    if (chosen.length > 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) break
-    if (chosen.length === 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) {
-      throw snapshotError(
-        'response_too_large',
-        '单条记录超过 500 KiB 响应预算，无法分页返回；请缩小范围或升级索引格式。'
-      )
-    }
-    chosen.push(item)
-    extra = nextExtra
-  }
+  const chosen = pageRows(capped, baseBytes)
   const page = buildPage(opts.kind, limit, offset, chosen.length, total)
   const data = opts.kind === 'tasks' ? { tasks: chosen } : { turns: chosen }
-  const response = finalizeBytes({
+  return finalizeBytes({
     meta: opts.meta,
     kind: opts.kind,
     page,
     data
   } as SnapshotQueryResponse)
-  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
-    throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
-  }
-  return response
 }
 
 export const HOST_VERIFICATION_MESSAGE =
@@ -1069,23 +1028,9 @@ function paginateWaterfall(opts: {
   }
   const basePage = buildPage('waterfall', limit, offset, 0, total)
   const baseBytes = jsonBytes({ meta: opts.meta, kind: 'waterfall', page: basePage, data: emptyData })
-  const chosen: SnapshotWaterfallRow[] = []
-  let extra = 0
-  for (const row of capped) {
-    const itemBytes = jsonBytes(row)
-    const nextExtra = extra + (chosen.length > 0 ? 1 : 0) + itemBytes
-    if (chosen.length > 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) break
-    if (chosen.length === 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) {
-      throw snapshotError(
-        'response_too_large',
-        '单条记录超过 500 KiB 响应预算，无法分页返回；请缩小范围或升级索引格式。'
-      )
-    }
-    chosen.push(row)
-    extra = nextExtra
-  }
+  const chosen = pageRows(capped, baseBytes)
   const page = buildPage('waterfall', limit, offset, chosen.length, total)
-  const response = finalizeBytes({
+  return finalizeBytes({
     meta: opts.meta,
     kind: 'waterfall',
     page,
@@ -1100,10 +1045,6 @@ function paginateWaterfall(opts: {
       coverage: opts.coverage ?? []
     } satisfies SnapshotWaterfallData
   } as SnapshotQueryResponse)
-  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
-    throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
-  }
-  return response
 }
 
 function singleEvidenceResponse(meta: SnapshotMeta, data: SnapshotEvidenceData): SnapshotQueryResponse {
@@ -1159,11 +1100,7 @@ export async function querySnapshot(
     if (kind === 'summary') {
       const data = JSON.parse(String(row.summary_json)) as SnapshotSummaryData
       const page = buildPage('summary', 1, 0, 1, 1)
-      const response = finalizeBytes({ meta, kind: 'summary', page, data } as SnapshotQueryResponse)
-      if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
-        throw snapshotError('response_too_large', '摘要响应超过 500 KiB 预算，无法返回。')
-      }
-      return response
+      return finalizeBytes({ meta, kind: 'summary', page, data } as SnapshotQueryResponse)
     }
     if (kind === 'tasks') {
       const rows = db

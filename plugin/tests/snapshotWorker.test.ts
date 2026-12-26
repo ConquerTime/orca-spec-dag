@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { collectResponse } from './responseHarness.ts'
 import { createWorkerRuntime, type WorkerRuntimeController } from '../src/worker.ts'
 import type { SnapshotQueryResponse, SnapshotSummaryData, SnapshotTasksData, SnapshotTurnsData } from '../src/protocol.ts'
 
@@ -682,6 +683,32 @@ test('panel RPC and read-only CLI return the same fixed-scope data, stay read-on
       mounted.runtimeHolder.current?.dispose()
     }
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('单任务超过 500 KiB 时仍可复查用量并准备完整分析', async () => {
+  if (!getSqlite()) return
+  const root = mkdtempSync(join(tmpdir(), 'specdag-large-task-'))
+  const env = seedSamples(root)!
+  const rows = Array.from({ length: 5600 }, (_, i) => JSON.stringify({
+    type: 'assistant', requestId: 'large-' + i, timestamp: env.iso(env.at(9, 20) + i / 10),
+    message: { id: 'msg-' + i, model: 'claude-m', usage: { input_tokens: 1, output_tokens: 0 } }
+  }))
+  appendFileSync(join(env.claudeDir, 'csid-sid-worker-a.jsonl'), rows.join('\n') + '\n')
+  const { worker } = await mountSnapshotWorker(env)
+  try {
+    const scope = { kind: 'requirement', specKey: 'acme/alpha#100' } as const
+    const caller = { panel: 'spec-dag' }
+    const { meta } = await worker.request('snapshot.create', scope, caller)
+    const page = await worker.request('snapshot.query', { snapshotId: meta.snapshotId, revision: meta.versions.revision, kind: 'tasks' }, caller)
+    const result = await collectResponse(worker, page) as SnapshotQueryResponse<SnapshotTasksData>
+    assert.equal(result.data.tasks[0].dispatches[0].tokenEvents?.length, 5601)
+    assert.equal(result.page.nextCursor, 'o:1')
+    const prepared = await worker.request('analysis.prepare', { scope, questionType: '综合复盘' }, caller)
+    assert.match(prepared.summary, /共 4 个/)
+  } finally {
+    await worker.deactivate()
     rmSync(root, { recursive: true, force: true })
   }
 })
