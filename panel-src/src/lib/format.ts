@@ -1,6 +1,8 @@
 // Pure display formatters and human-readable tooltip copy (migrated from app.js).
 
 import type {
+  DispatchSignalCode,
+  DispatchWorkload,
   StepCategory,
   TimeMetrics,
   TimelineDispatch,
@@ -92,8 +94,35 @@ export function categoryTip(cat: StepCategory | string): string {
       rework_review: '返工复审',
       sync_wave: '主干同步',
       isolated_wave: '隔离补验',
-      cross_check: '交叉核查'
+      cross_check: '交叉核查',
+      unclassified: '待判定（无法从标题或角色分类）'
     } as Record<string, string>)[cat] || cat
+  )
+}
+
+export function workloadTip(workload: DispatchWorkload | string): string {
+  return (
+    ({
+      normal: '首次开发 / 正常推进',
+      quality: '质量保障（审查 / 复审 / 验收）',
+      rework: '确认返工修复',
+      sync: '协作同步（主干同步 / 隔离补验）',
+      unknown: '待判定（不计入正常投入）'
+    } as Record<string, string>)[workload] || workload
+  )
+}
+
+export function signalTip(code: DispatchSignalCode | string): string {
+  return (
+    ({
+      retry: '失败重试关系',
+      follow_up: '后续派发',
+      failed: '失败终态',
+      cancelled: '已取消',
+      high_turns: '超高轮次',
+      wordlist: '命中词表',
+      repeated_dispatch: '多次派发'
+    } as Record<string, string>)[code] || code
   )
 }
 
@@ -138,7 +167,8 @@ export function dispatchTip(t: TimelineTask, d: TimelineDispatch): string {
   if (d.invalid) flags.push('时间戳不完整（不计入活跃时长）')
   return [
     t.title,
-    `${categoryTip(t.category)}${t.isRework ? ' · 返工/同步' : ''} · ${d.status}`,
+    `${workloadTip(d.workload)}${d.isRework ? ' · 确认返工' : ''} · ${categoryTip(t.category)} · ${d.status}`,
+    `分类依据：${d.classificationReason || '未提供'}${d.signals.length ? ` · 线索：${d.signals.map(signalTip).join('、')}` : ''}`,
     `起止：${range}`,
     `时长：${fmtDurLong(dur)}${flags.length ? ` · ${flags.join(' · ')}` : ''}`,
     `Token：${fmtTok(d.tokensTotal)} · ${d.turns}轮${d.model ? ` · ${d.model}` : ''}`

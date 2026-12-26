@@ -376,6 +376,10 @@ test('projectTimeline builds Spec groups, clips to range, and aggregates project
   assert.equal(all.summary.peakConcurrency, 2)
   assert.equal(all.summary.reworkSec, 1200)
   assert.equal(all.summary.reworkPct, 28.6)
+  assert.equal(all.summary.reviewSec, 600)
+  assert.equal(all.summary.syncSec, 0)
+  assert.equal(all.summary.unknownSec, 300)
+  assert.equal(all.summary.normalSec, 2400)
   assert.equal(all.summary.completedCount, 2)
   assert.equal(all.summary.dispatchCount, 5)
   assert.equal(all.summary.nodeCount, 4)
@@ -396,9 +400,19 @@ test('projectTimeline builds Spec groups, clips to range, and aggregates project
   assert.ok(curTask)
   assert.equal(curTask.category, 'rework_fix')
   assert.equal(curTask.isRework, true)
+  assert.equal(curTask.workload, 'rework')
+  assert.ok(curTask.classificationBasis.includes('明确修复'))
   assert.equal(curTask.isCurrentRun, true)
   assert.equal(curTask.dispatches[0].tokensTotal, 500)
   assert.equal(curTask.dispatches[0].turns, 3)
+  assert.equal(curTask.dispatches[0].workload, 'rework')
+  assert.equal(curTask.dispatches[0].isRework, true)
+  assert.ok(curTask.dispatches[0].classificationReason.includes('明确修复'))
+  const acceptTask = all.tasks['run_cur::t_102b']
+  assert.ok(acceptTask)
+  assert.equal(acceptTask.isRework, false)
+  assert.equal(acceptTask.dispatches[0].workload, 'quality')
+  assert.equal(acceptTask.dispatches[0].isRework, false)
 
   // Node 102: in_progress, two tasks, wait gap 1200s, ongoing dispatch ends at now.
   const n102 = lane.nodes.find((n) => n.id === 'gh-102')!
@@ -501,4 +515,111 @@ test('projectTimeline supports single-Run scope via Run dashboard', () => {
   // Completed task nodes: t_cur (1200s), t_102 (1800s), t_slot (300s) => mean 1100s.
   assert.equal(tl.summary.completedCount, 3)
   assert.equal(tl.summary.avgCycleSec, 1100)
+})
+
+test('projectTimeline unions overlapping rework, separates review/sync/unknown and keeps per-dispatch classes', () => {
+  const base = NOW - 10000
+  const tDev = makeTask({ id: 't_dev', runId: 'r1', title: '#101@dev Build API', status: 'completed' })
+  const tFix = makeTask({ id: 't_fix', runId: 'r1', title: '#101@fix Repair API', status: 'completed' })
+  const tReview = makeTask({ id: 't_review', runId: 'r1', title: '#102@review Review API', status: 'completed' })
+  const tSync = makeTask({ id: 't_sync', runId: 'r1', title: '#103@sync Sync main', status: 'completed' })
+  const tUnknown = makeTask({ id: 't_unknown', runId: 'r1', title: 'Misc checks', status: 'completed' })
+  const dDev = makeDisp({ dispatchId: 'd_dev', taskId: 't_dev', runId: 'r1', startTs: base, endTs: base + 3000 })
+  const dFix = makeDisp({ dispatchId: 'd_fix', taskId: 't_fix', runId: 'r1', startTs: base + 3000, endTs: base + 3300 })
+  const dRetry = makeDisp({
+    dispatchId: 'd_retry',
+    taskId: 't_fix',
+    runId: 'r1',
+    retryOfDispatchId: 'd_fix',
+    startTs: base + 3200,
+    endTs: base + 3600
+  })
+  const dReview = makeDisp({ dispatchId: 'd_review', taskId: 't_review', runId: 'r1', startTs: base + 3600, endTs: base + 3900 })
+  const dSync = makeDisp({ dispatchId: 'd_sync', taskId: 't_sync', runId: 'r1', startTs: base + 3900, endTs: base + 4200 })
+  const dUnknown = makeDisp({ dispatchId: 'd_unknown', taskId: 't_unknown', runId: 'r1', startTs: base + 4200, endTs: base + 4500 })
+  const all = [dDev, dFix, dRetry, dReview, dSync, dUnknown]
+  const bundle: LocalRunsBundle = {
+    available: true,
+    note: 'ok',
+    runs: new Map([['r1', { id: 'r1', objective: 'Run', coordinatorSessionId: null, createdAt: 'recent', updatedAt: 'recent' }]]),
+    tasksByRun: new Map([['r1', [tDev, tFix, tReview, tSync, tUnknown]]]),
+    dispatchesByRun: new Map([['r1', all]]),
+    dispatchesByTask: new Map([
+      ['t_dev', [dDev]],
+      ['t_fix', [dFix, dRetry]],
+      ['t_review', [dReview]],
+      ['t_sync', [dSync]],
+      ['t_unknown', [dUnknown]]
+    ]),
+    allDispatches: [...all, dFix],
+    boundTerminalByDispatch: new Map()
+  }
+  const bucket = (id: string, total: number) => ({
+    dispatchId: id,
+    sessionId: `s-${id}`,
+    provider: 'codex',
+    model: 'm1',
+    provenance: 'exact_exclusive' as const,
+    usage: { ...emptyTokenBucket(), total, turns: 1, primaryModel: 'm1' },
+    durationSec: 300
+  })
+  const tokenResult = emptyTokenResult(
+    new Map([
+      ['d_dev', bucket('d_dev', 90000)],
+      ['d_fix', bucket('d_fix', 10000)],
+      ['d_retry', bucket('d_retry', 2000)],
+      ['d_review', bucket('d_review', 5000)],
+      ['d_sync', bucket('d_sync', 4000)],
+      ['d_unknown', bucket('d_unknown', 3000)]
+    ])
+  )
+  const host: HostSnapshot = { workspaces: [], agents: [], workspaceAvailable: true, agentAvailable: true, note: '' }
+  const dashboard = projectRunDashboard({
+    runId: 'r1',
+    bundle,
+    tokenResult,
+    host,
+    availableRuns: [],
+    settings: DEFAULT_SETTINGS,
+    freshness: makeFreshness()
+  })
+  const tl = projectTimeline({
+    dashboard,
+    bundle,
+    tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    range: 'all',
+    runId: 'r1',
+    nowSec: NOW
+  })
+  assert.equal(tl.summary.reworkSec, 600)
+  assert.equal(tl.summary.reviewSec, 300)
+  assert.equal(tl.summary.syncSec, 300)
+  assert.equal(tl.summary.unknownSec, 300)
+  assert.equal(tl.summary.normalSec, 3000)
+  assert.equal(tl.summary.activeSec, 4500)
+  assert.equal(tl.summary.reworkPct, 13.3)
+  const devTask = tl.tasks['r1::t_dev']
+  assert.ok(devTask)
+  assert.equal(devTask.isRework, false)
+  assert.equal(devTask.dispatches[0].workload, 'normal')
+  assert.equal(devTask.dispatches[0].isRework, false)
+  const fixTask = tl.tasks['r1::t_fix']
+  assert.ok(fixTask)
+  assert.equal(fixTask.isRework, true)
+  assert.equal(fixTask.dispatches[0].isRework, true)
+  assert.ok(fixTask.dispatches[0].classificationReason.includes('明确修复'))
+  assert.equal(fixTask.dispatches[1].isRework, true)
+  assert.ok(fixTask.dispatches[1].classificationReason.includes('retry_of=d_fix'))
+  const reviewTask = tl.tasks['r1::t_review']
+  assert.ok(reviewTask)
+  assert.equal(reviewTask.isRework, false)
+  assert.equal(reviewTask.dispatches[0].workload, 'quality')
+  assert.equal(tl.tasks['r1::t_sync'].dispatches[0].workload, 'sync')
+  assert.equal(tl.tasks['r1::t_unknown'].dispatches[0].workload, 'unknown')
+  // Rework node union: d_fix 300 + d_retry 400 overlapping 100 => 600.
+  const fixNode = tl.lanes[0].nodes.find((n) => n.id === 't_fix')!
+  assert.equal(fixNode.metrics.reworkSec, 600)
+  assert.equal(fixNode.metrics.reviewSec, 0)
 })

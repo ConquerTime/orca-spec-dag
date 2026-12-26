@@ -2,7 +2,7 @@
 // and timeline (window-clipped). No estimates: missing/illegal timestamps stay unknown.
 
 import type { LocalDispatchRecord } from './localOrchestration.ts'
-import type { TimeMetrics } from './protocol.ts'
+import type { DispatchWorkload, TimeMetrics } from './protocol.ts'
 
 export type TimedDispatchInput = {
   dispatchId?: string
@@ -11,6 +11,7 @@ export type TimedDispatchInput = {
   dispatchedAt?: string | null
   completedAt?: string | null
   rework?: boolean
+  workload?: DispatchWorkload
 }
 
 export type TimeWindow = {
@@ -31,18 +32,24 @@ export type NormalizedDispatchTime = {
   anomalous: boolean
   invalid: boolean
   rework: boolean
+  workload: DispatchWorkload
 }
 
 const round1 = (v: number): number => Math.round(v * 10) / 10
 
-export function toTimedDispatchInput(d: LocalDispatchRecord, rework: boolean): TimedDispatchInput {
+export function toTimedDispatchInput(
+  d: LocalDispatchRecord,
+  rework: boolean,
+  workload?: DispatchWorkload
+): TimedDispatchInput {
   return {
     dispatchId: d.dispatchId,
     startTs: d.startTs,
     endTs: d.endTs,
     dispatchedAt: d.dispatchedAt,
     completedAt: d.completedAt,
-    rework
+    rework,
+    workload: workload ?? (rework ? 'rework' : 'normal')
   }
 }
 
@@ -51,7 +58,8 @@ export function normalizeDispatchTime(d: TimedDispatchInput, nowSec: number): No
   const hasRawStart = d.dispatchedAt === undefined ? startValid : Boolean(d.dispatchedAt && d.dispatchedAt.trim())
   const hasRawEnd = d.completedAt === undefined ? d.endTs !== null : Boolean(d.completedAt && d.completedAt.trim())
   const endValid = typeof d.endTs === 'number' && Number.isFinite(d.endTs)
-  const rework = Boolean(d.rework)
+  const workload: DispatchWorkload = d.workload ?? (d.rework ? 'rework' : 'normal')
+  const rework = workload === 'rework'
 
   if (!startValid) {
     // Missing/illegal start cannot be placed on the axis; keep a known end for display only.
@@ -64,7 +72,8 @@ export function normalizeDispatchTime(d: TimedDispatchInput, nowSec: number): No
       ongoing: false,
       anomalous: hasRawStart || hasRawEnd,
       invalid: true,
-      rework
+      rework,
+      workload
     }
   }
 
@@ -80,7 +89,8 @@ export function normalizeDispatchTime(d: TimedDispatchInput, nowSec: number): No
       ongoing: true,
       anomalous: false,
       invalid: false,
-      rework
+      rework,
+      workload
     }
   }
 
@@ -96,7 +106,8 @@ export function normalizeDispatchTime(d: TimedDispatchInput, nowSec: number): No
       ongoing: false,
       anomalous: true,
       invalid: true,
-      rework
+      rework,
+      workload
     }
   }
 
@@ -115,7 +126,8 @@ export function normalizeDispatchTime(d: TimedDispatchInput, nowSec: number): No
     ongoing: false,
     anomalous,
     invalid: false,
-    rework
+    rework,
+    workload
   }
 }
 
@@ -204,6 +216,17 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
       !n.invalid && n.start !== null && n.end !== null
   )
 
+  const workloadSec = (workload: DispatchWorkload): number => {
+    const ranges = clipRanges(
+      valid
+        .filter((n) => n.workload === workload)
+        .map((n) => ({ start: n.start, end: n.end })),
+      windowStart,
+      windowEnd
+    )
+    return unionSeconds(ranges)
+  }
+
   if (valid.length === 0) {
     if (firstStart === null && lastEnd === null) {
       return {
@@ -212,6 +235,10 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
         waitSec: null,
         reworkSec: null,
         reworkPct: null,
+        normalSec: null,
+        reviewSec: null,
+        syncSec: null,
+        unknownSec: null,
         dispatchCount: uniq.length,
         firstStart: null,
         lastEnd: null,
@@ -225,6 +252,10 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
       waitSec: null,
       reworkSec: 0,
       reworkPct: null,
+      normalSec: 0,
+      reviewSec: 0,
+      syncSec: 0,
+      unknownSec: 0,
       dispatchCount: uniq.length,
       firstStart,
       lastEnd,
@@ -245,6 +276,10 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
       waitSec: 0,
       reworkSec: 0,
       reworkPct: null,
+      normalSec: 0,
+      reviewSec: 0,
+      syncSec: 0,
+      unknownSec: 0,
       dispatchCount: uniq.length,
       firstStart,
       lastEnd,
@@ -259,14 +294,7 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
   const activeSec = unionSeconds(clipped)
   const waitSec = Math.max(0, totalSec - activeSec)
 
-  const reworkRanges = clipRanges(
-    valid
-      .filter((n) => n.rework)
-      .map((n) => ({ start: n.start, end: n.end })),
-    windowStart,
-    windowEnd
-  )
-  const reworkSec = unionSeconds(reworkRanges)
+  const reworkSec = workloadSec('rework')
   const reworkPct = activeSec > 0 ? round1((reworkSec / activeSec) * 100) : null
 
   return {
@@ -275,6 +303,10 @@ export function computeTimeMetrics(records: TimedDispatchInput[], opts: TimeWind
     waitSec: round1(waitSec),
     reworkSec: round1(reworkSec),
     reworkPct,
+    normalSec: round1(workloadSec('normal')),
+    reviewSec: round1(workloadSec('quality')),
+    syncSec: round1(workloadSec('sync')),
+    unknownSec: round1(workloadSec('unknown')),
     dispatchCount: uniq.length,
     firstStart,
     lastEnd,

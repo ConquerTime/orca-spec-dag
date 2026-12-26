@@ -1343,6 +1343,7 @@ html, body {
 .cat-rework_review { --cat: #A855F7; }
 .cat-sync_wave,
 .cat-isolated_wave { --cat: #FB923C; }
+.cat-unclassified { --cat: #64748B; }
 .tl-swatch.cat-core_dev,
 .tl-swatch.cat-core_review,
 .tl-swatch.cat-core_accept,
@@ -1350,7 +1351,8 @@ html, body {
 .tl-swatch.cat-rework_fix,
 .tl-swatch.cat-rework_review,
 .tl-swatch.cat-sync_wave,
-.tl-swatch.cat-isolated_wave { background: var(--cat); }
+.tl-swatch.cat-isolated_wave,
+.tl-swatch.cat-unclassified { background: var(--cat); }
 .tl-swatch.tl-dash {
   background: repeating-linear-gradient(90deg, var(--cat) 0 3px, transparent 3px 5px);
 }

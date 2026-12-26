@@ -65,7 +65,13 @@ export function clientMetricsFromDispatches(
   isRework: boolean
 ): TimeMetrics {
   const intervals: Span[] = []
-  const reworkIntervals: Span[] = []
+  const classIntervals: Record<string, Span[]> = {
+    normal: [],
+    quality: [],
+    rework: [],
+    sync: [],
+    unknown: []
+  }
   let firstStart: number | null = null
   let lastEnd: number | null = null
   let ongoing = false
@@ -80,7 +86,9 @@ export function clientMetricsFromDispatches(
     const sp = clipSpanClient(d.start, end, pay)
     if (sp && sp.e > sp.s) {
       intervals.push(sp)
-      if (isRework) reworkIntervals.push(sp)
+      const w = d.workload || (d.isRework || isRework ? 'rework' : 'normal')
+      const bucket = classIntervals[w] ?? classIntervals.unknown
+      bucket.push(sp)
     }
   }
   if (!timed) {
@@ -90,6 +98,10 @@ export function clientMetricsFromDispatches(
       waitSec: null,
       reworkSec: null,
       reworkPct: null,
+      normalSec: null,
+      reviewSec: null,
+      syncSec: null,
+      unknownSec: null,
       dispatchCount: (dispatches || []).length,
       firstStart: null,
       lastEnd: null,
@@ -100,13 +112,18 @@ export function clientMetricsFromDispatches(
   const merged = mergeClientSpans(intervals)
   const active = merged.reduce((sum, r) => sum + (r.e - r.s), 0)
   const total = merged.length > 0 ? Math.max(0, merged[merged.length - 1].e - merged[0].s) : 0
-  const rework = mergeClientSpans(reworkIntervals).reduce((sum, r) => sum + (r.e - r.s), 0)
+  const unionOf = (spans: Span[]) => mergeClientSpans(spans).reduce((sum, r) => sum + (r.e - r.s), 0)
+  const rework = unionOf(classIntervals.rework)
   return {
     totalSec: total,
     activeSec: active,
     waitSec: Math.max(0, total - active),
     reworkSec: rework,
     reworkPct: active > 0 ? Math.round((rework / active) * 1000) / 10 : null,
+    normalSec: unionOf(classIntervals.normal),
+    reviewSec: unionOf(classIntervals.quality),
+    syncSec: unionOf(classIntervals.sync),
+    unknownSec: unionOf(classIntervals.unknown),
     dispatchCount: (dispatches || []).length,
     firstStart,
     lastEnd,
@@ -253,12 +270,35 @@ export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined)
   const merged = mergeClientSpans(intervals)
   const active = merged.reduce((sum, r) => sum + (r.e - r.s), 0)
   const total = lastEnd !== null ? Math.max(0, lastEnd - firstStart) : null
+  const classSeconds: Record<string, number> = { normal: 0, quality: 0, rework: 0, sync: 0, unknown: 0 }
+  const classSpans: Record<string, Span[]> = { normal: [], quality: [], rework: [], sync: [], unknown: [] }
+  for (const d of det.dispatches) {
+    const sMs = d.dispatchedAt ? Date.parse(d.dispatchedAt) : NaN
+    if (!Number.isFinite(sMs)) continue
+    const hasEnd = Boolean(d.completedAt)
+    const parsedEnd = hasEnd && d.completedAt ? Date.parse(d.completedAt) : nowMs
+    const s = sMs / 1000
+    let ee = (Number.isFinite(parsedEnd) ? parsedEnd : nowMs) / 1000
+    if (ee < s) ee = s
+    if (ee <= s) continue
+    const w = d.workload || (d.isRework ? 'rework' : 'unknown')
+    const bucket = classSpans[w] ?? classSpans.unknown
+    bucket.push({ s, e: ee })
+  }
+  for (const k of Object.keys(classSpans)) {
+    classSeconds[k] = mergeClientSpans(classSpans[k]).reduce((sum, r) => sum + (r.e - r.s), 0)
+  }
+  const rework = classSeconds.rework
   return {
     totalSec: total,
     activeSec: active,
     waitSec: total !== null ? Math.max(0, total - active) : null,
-    reworkSec: null,
-    reworkPct: null,
+    reworkSec: rework,
+    reworkPct: active > 0 ? Math.round((rework / active) * 1000) / 10 : null,
+    normalSec: classSeconds.normal,
+    reviewSec: classSeconds.quality,
+    syncSec: classSeconds.sync,
+    unknownSec: classSeconds.unknown,
     dispatchCount: det.dispatches.length,
     firstStart,
     lastEnd,
