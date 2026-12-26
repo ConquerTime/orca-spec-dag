@@ -20,8 +20,7 @@ import type {
 } from './protocol.ts'
 import { normalizeDispatchTime, toTimedDispatchInput, unionSeconds } from './timeStats.ts'
 import type { TokenCollectionResult } from './tokenTailer.ts'
-
-const round1 = (v: number): number => Math.round(v * 10) / 10
+import { isFailedStatus, round1 } from './stats.mjs'
 const QUALITY_NOTE = '仅首轮验收结果可确认的业务单元进入一次通过率分母；未验收与历史缺失单列，后续关闭或修复不改写首次结果。'
 
 export type QualityBuildInput = {
@@ -51,10 +50,6 @@ function isPassedStatus(status: string): boolean {
   return s === 'completed' || s === 'complete' || s === 'done' || s === 'success' || s === 'succeeded'
 }
 
-function isFailedStatus(status: string): boolean {
-  const s = status.trim().toLowerCase()
-  return s === 'failed' || s === 'error' || s === 'cancelled' || s === 'canceled'
-}
 
 function isAcceptTask(task: LocalTaskRecord): boolean {
   const role = (extractRoleFromTitle(task.title) ?? '').toLowerCase()

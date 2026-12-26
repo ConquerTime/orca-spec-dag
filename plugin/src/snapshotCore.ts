@@ -4,8 +4,11 @@
 // back from the private SQLite index.
 
 import { createHash } from 'node:crypto'
+import { round1 } from './stats.mjs'
+import { hashId } from './traceUtils.mjs'
 import type { GhRepoGraph } from './githubSync.ts'
-import { parseTsSec, sanitizeText, type LocalDispatchRecord, type LocalRunsBundle, type LocalTaskRecord } from './localOrchestration.ts'
+import { parseTsSec, type LocalDispatchRecord, type LocalRunsBundle, type LocalTaskRecord } from './localOrchestration.ts'
+import { sanitizeSingleLine } from './textSanitize.mjs'
 import { classifyStep, compileReworkRegex, type StepClassification } from './projection.ts'
 import {
   SNAPSHOT_RULES_VERSION,
@@ -47,6 +50,7 @@ import {
   computeTimeMetrics,
   normalizeDispatchTime,
   toTimedDispatchInput,
+  windowForRange,
   type TimedDispatchInput
 } from './timeStats.ts'
 import {
@@ -61,24 +65,9 @@ import { buildWaterfallView, type WaterfallBuildResult } from './waterfall.ts'
 import { buildCommunicationSequence } from './communicationSequence.ts'
 import { projectTaskQuality, type TaskQualityProjection } from './quality.ts'
 
-const round1 = (v: number): number => Math.round(v * 10) / 10
-
-const ABSOLUTE_PATH_PATTERNS: RegExp[] = [
-  /file:\/\/[^\s"'`,;)\]]+/gi,
-  /(?<![A-Za-z0-9._-])(?:~|\.{1,2})?\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g,
-  /(?<![A-Za-z0-9._-])\/(?:Users|home|tmp|var|private|opt|etc|root|mnt|Volumes)\/[^\s"'`,;)\]]*/g,
-  /[A-Za-z]:\\[^\s"'`,;)\]]+/g
-]
-
 /** Redact secrets and local absolute paths from any string that could reach the private index. */
 export function sanitizeSnapshotText(raw: unknown, maxLen = 120): string {
-  let text = sanitizeText(raw ?? '', Math.max(maxLen * 4, 600))
-  for (const pattern of ABSOLUTE_PATH_PATTERNS) {
-    text = text.replace(pattern, '[LOCAL_PATH]')
-  }
-  text = text.replace(/\s+/g, ' ').trim()
-  if (text.length > maxLen) return `${text.slice(0, maxLen)}…`
-  return text
+  return sanitizeSingleLine(raw, maxLen)
 }
 
 function safeId(raw: unknown, maxLen = 160): string {
@@ -108,12 +97,6 @@ export function resolveSnapshotTimezone(input?: string | null): string {
   }
 }
 
-function windowForRange(range: TimelineRange, nowSec: number): { start: number | null; end: number | null } {
-  if (range === '1h') return { start: nowSec - 3600, end: nowSec }
-  if (range === '7d') return { start: nowSec - 7 * 86400, end: nowSec }
-  if (range === '30d') return { start: nowSec - 30 * 86400, end: nowSec }
-  return { start: null, end: null }
-}
 
 function nodeStatusOf(raw: string): NodeStatus {
   if (raw === 'completed') return 'completed'
@@ -173,9 +156,6 @@ function overrideNonExecutionDurations(
   }
 }
 
-function hashId(input: string): string {
-  return createHash('sha256').update(input).digest('hex').slice(0, 24)
-}
 
 function turnEventTotal(ev: TokenEvent): number {
   return ev.input + ev.output + ev.cacheRead + ev.cacheWrite

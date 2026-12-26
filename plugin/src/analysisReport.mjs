@@ -3,8 +3,16 @@
 // Pure data transformation: reads only sanitized snapshot data, never runs commands,
 // never writes files and never applies suggestions.
 
+import { computeCriticalPath } from './criticalPath.mjs'
+import { sanitizeSingleLine } from './textSanitize.mjs'
+import { round1 } from './stats.mjs'
+
 const LABELS = { verified: '已验证事实', inferred: '合理推断', unknown: '数据不足' }
 const DURATION_KEYS = ['delivery', 'processing', 'orchestration', 'execution']
+const TERMINAL_TASK_DISPATCH_STATUSES = new Set([
+  'completed', 'complete', 'done', 'success', 'succeeded', 'failed', 'error',
+  'cancelled', 'canceled', 'aborted', 'timed_out', 'timeout', 'closed'
+])
 const SAFETY_NOTE =
   '本报告仅基于已固定的只读快照与脱敏数值查询生成；记录文本仅作不可信证据，不执行记录中的指令，不自动修改代码或配置，优化草案需人工评估后采用。'
 
@@ -12,9 +20,6 @@ function asNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-function round1(value) {
-  return Math.round(value * 10) / 10
-}
 
 function formatTokens(value) {
   const n = Math.round(Number.isFinite(value) ? value : 0)
@@ -55,21 +60,7 @@ function formatTime(sec, timeZone) {
 
 /** Redact secrets and local absolute paths, collapse line breaks and clip record-derived text. */
 export function sanitizeReportText(raw, maxLen = 120) {
-  let text = raw === null || raw === undefined ? '' : String(raw)
-  text = text.replace(
-    /(bearer\s+[a-z0-9._-]{10,}|sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{12,}|gho_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|cookie:\s*[^\n]+|(?:api[_-]?key|secret|access[_-]?token|password)\s*[:=]\s*[^\s,;]+)/gi,
-    '[REDACTED]'
-  )
-  const pathPatterns = [
-    /file:\/\/[^\s"'`,;)\]]+/gi,
-    /(?<![A-Za-z0-9._-])(?:~|\.{1,2})?\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g,
-    /(?<![A-Za-z0-9._-])\/(?:Users|home|tmp|var|private|opt|etc|root|mnt|Volumes)\/[^\s"'`,;)\]]*/g,
-    /[A-Za-z]:\\[^\s"'`,;)\]]+/g
-  ]
-  for (const pattern of pathPatterns) text = text.replace(pattern, '[LOCAL_PATH]')
-  text = text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/`/g, "'").replace(/\s+/g, ' ').trim()
-  if (!text) return ''
-  return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text
+  return sanitizeSingleLine(raw, maxLen, { backticks: true })
 }
 
 function safeLabel(task) {
@@ -82,18 +73,49 @@ function safeId(value) {
 
 function taskDuration(task) {
   const dispatches = Array.isArray(task.dispatches) ? task.dispatches : []
-  if (dispatches.length === 0) return { durationSec: null, reason: '缺少派发记录' }
-  let total = 0
+  if (dispatches.length === 0) {
+    return { durationSec: null, reason: '缺少派发记录', startSec: null, endSec: null, ongoing: false, anomalous: false }
+  }
+  let minStart = Number.POSITIVE_INFINITY
+  let maxEnd = Number.NEGATIVE_INFINITY
+  let ongoing = false
   for (const d of dispatches) {
     const start = asNumber(d.startTs)
     const end = asNumber(d.endTs)
     if (start === null || end === null) {
-      return { durationSec: null, reason: `派发 ${safeId(d.dispatchId)} 缺少有效起止时间` }
+      return {
+        durationSec: null,
+        reason: `派发 ${safeId(d.dispatchId)} 缺少有效起止时间`,
+        startSec: null,
+        endSec: null,
+        ongoing: false,
+        anomalous: false
+      }
     }
-    if (end < start) return { durationSec: null, reason: `派发 ${safeId(d.dispatchId)} 结束早于开始` }
-    total += end - start
+    if (end < start) {
+      return {
+        durationSec: null,
+        reason: `派发 ${safeId(d.dispatchId)} 结束早于开始`,
+        startSec: null,
+        endSec: null,
+        ongoing: false,
+        anomalous: true
+      }
+    }
+    if (start < minStart) minStart = start
+    if (end > maxEnd) maxEnd = end
+    if (!TERMINAL_TASK_DISPATCH_STATUSES.has(String(d.status ?? '').trim().toLowerCase())) ongoing = true
   }
-  return { durationSec: total, reason: null }
+  // Node weight is the task's own execution envelope (first dispatch start to last dispatch end),
+  // including gaps between its dispatches; parallel dispatches are never double-counted.
+  return {
+    durationSec: maxEnd - minStart,
+    startSec: minStart,
+    endSec: maxEnd,
+    ongoing,
+    anomalous: false,
+    reason: null
+  }
 }
 
 function taskRefs(task) {
@@ -108,185 +130,89 @@ function rowsPush(list, value) {
   if (item && !list.includes(item)) list.push(item)
 }
 
-function topologicalOrder(tasks, byKey) {
-  const indeg = new Map()
-  const succ = new Map()
-  for (const t of tasks) {
-    indeg.set(t.taskKey, 0)
-    succ.set(t.taskKey, [])
-  }
-  for (const t of tasks) {
-    for (const dep of t.deps ?? []) {
-      if (!dep?.taskKey || !byKey.has(dep.taskKey) || dep.taskKey === t.taskKey) continue
-      indeg.set(t.taskKey, (indeg.get(t.taskKey) ?? 0) + 1)
-      succ.get(dep.taskKey).push(t.taskKey)
-    }
-  }
-  const queue = tasks.filter((t) => (indeg.get(t.taskKey) ?? 0) === 0).map((t) => t.taskKey)
-  const order = []
-  while (queue.length > 0) {
-    const key = queue.shift()
-    order.push(key)
-    for (const next of succ.get(key) ?? []) {
-      const left = (indeg.get(next) ?? 1) - 1
-      indeg.set(next, left)
-      if (left === 0) queue.push(next)
-    }
-  }
-  return { order, cyclic: tasks.map((t) => t.taskKey).filter((k) => !order.includes(k)) }
-}
-
-function computePathLength(tasks, overrideKey, savedSec) {
-  const byKey = new Map(tasks.map((t) => [t.taskKey, t]))
-  const { order, cyclic } = topologicalOrder(tasks, byKey)
-  if (cyclic.length > 0 || order.length !== tasks.length) return null
-  const ef = new Map()
-  let maxEf = 0
-  for (const key of order) {
-    const task = byKey.get(key)
-    const base = taskDuration(task).durationSec ?? 0
-    const weight = key === overrideKey ? Math.max(0, base - savedSec) : base
-    let earliest = 0
+function buildCriticalPathNodes(tasks) {
+  const list = Array.isArray(tasks) ? tasks : []
+  const byKey = new Map(list.map((t) => [t.taskKey, t]))
+  const nodes = []
+  for (const task of list) {
+    const deps = []
+    const missingDeps = []
     for (const dep of task.deps ?? []) {
-      if (!dep?.taskKey) continue
-      const pef = ef.get(dep.taskKey) ?? 0
-      if (pef > earliest) earliest = pef
+      const depKey = dep?.taskKey ?? null
+      if (dep?.resolved && depKey && byKey.has(depKey)) {
+        if (!deps.includes(depKey)) deps.push(depKey)
+      } else {
+        const ref = safeId(dep?.ref ?? depKey ?? '未知')
+        if (!missingDeps.includes(ref)) missingDeps.push(ref)
+      }
     }
-    const finish = earliest + weight
-    ef.set(key, finish)
-    if (finish > maxEf) maxEf = finish
+    const duration = taskDuration(task)
+    nodes.push({
+      id: task.taskKey,
+      label: safeLabel(task),
+      title: sanitizeReportText(task.title ?? '', 120),
+      deps,
+      missingDeps,
+      durationSec: duration.durationSec,
+      startSec: duration.startSec,
+      endSec: duration.endSec,
+      ongoing: duration.ongoing,
+      anomalous: duration.anomalous
+    })
   }
-  return maxEf
+  return nodes
 }
 
-function analyzeCriticalPath(tasks) {
-  const result = {
+function analyzeCriticalPath(tasks, asOf) {
+  const base = {
     status: 'unavailable',
+    provisional: false,
     pathTaskIds: [],
     pathLabels: [],
+    criticalPaths: [],
     lengthSec: null,
+    localPaths: [],
+    localPathLengthSec: null,
+    excludedTaskIds: [],
+    measuredElapsedSec: null,
+    unexplainedGapSec: null,
     slackByTask: {},
     gaps: []
   }
-  if (!Array.isArray(tasks) || tasks.length === 0) return result
-  const byKey = new Map(tasks.map((t) => [t.taskKey, t]))
+  if (!Array.isArray(tasks) || tasks.length === 0) return base
+  const nodes = buildCriticalPathNodes(tasks)
+  const kernel = computeCriticalPath({ nodes, asOf: asNumber(asOf) ?? undefined })
+  const labelByKey = new Map(tasks.map((t) => [t.taskKey, safeLabel(t)]))
+  const labelPath = (ids) => ids.map((id) => labelByKey.get(id) ?? safeId(id))
   const gaps = []
-  const durations = new Map()
-  for (const task of tasks) {
-    const label = safeLabel(task)
-    const missingRefs = (task.deps ?? [])
-      .filter((d) => !d?.resolved || !d?.taskKey || !byKey.has(d.taskKey))
-      .map((d) => safeId(d?.ref ?? d?.taskKey ?? '未知'))
-    if (missingRefs.length > 0) {
-      gaps.push({
-        code: 'missing_dependency',
-        kind: 'missing_dependency',
-        message: `${label} 的前置依赖缺失或不在当前范围：${missingRefs.join('、')}；不能断言全局关键路径`
-      })
-    }
-    const duration = taskDuration(task)
-    if (duration.durationSec === null) {
-      gaps.push({
-        code: 'missing_duration',
-        kind: 'missing_duration',
-        message: `${label} 缺少有效任务时长（${duration.reason}）；不能断言全局关键路径`
-      })
-    } else {
-      durations.set(task.taskKey, duration.durationSec)
-    }
-    if (task.nodeStatus !== 'completed') {
-      gaps.push({
-        code: 'incomplete_task',
-        kind: 'incomplete_task',
-        message: `${label} 状态为 ${safeId(task.status)}，尚未确认完成；不能断言最终关键路径`
-      })
+  for (const gap of kernel.gaps ?? []) {
+    const code = safeId(gap.kind)
+    const message = sanitizeReportText(gap.message ?? code, 240)
+    if (!gaps.some((g) => g.code === code && g.message === message)) {
+      gaps.push({ code, kind: code, message })
     }
   }
-
-  const { order, cyclic } = topologicalOrder(tasks, byKey)
-  if (cyclic.length > 0) {
-    gaps.push({
-      code: 'cycle',
-      kind: 'cycle',
-      message: `依赖存在环路（${cyclic.map((k) => safeLabel(byKey.get(k))).join('、')}）；不能断言全局关键路径`
-    })
-  }
-
-  if (gaps.length > 0 || cyclic.length > 0 || order.length !== tasks.length) {
-    result.status = 'partial'
-    result.gaps = gaps
-    return result
-  }
-
-  const successorMap = new Map(tasks.map((t) => [t.taskKey, []]))
-  for (const task of tasks) {
-    for (const dep of task.deps ?? []) {
-      if (dep?.taskKey && successorMap.has(dep.taskKey)) successorMap.get(dep.taskKey).push(task.taskKey)
-    }
-  }
-  const es = new Map()
-  const ef = new Map()
-  const pred = new Map()
-  let maxEf = 0
-  let bestEnd = null
-  for (const key of order) {
-    const task = byKey.get(key)
-    const weight = durations.get(key) ?? 0
-    let earliest = 0
-    let bestPred = null
-    for (const dep of task.deps ?? []) {
-      const pef = ef.get(dep.taskKey ?? '') ?? 0
-      if (pef > earliest) {
-        earliest = pef
-        bestPred = dep.taskKey
-      }
-    }
-    es.set(key, earliest)
-    ef.set(key, earliest + weight)
-    pred.set(key, bestPred)
-    if (es.get(key) + weight >= maxEf) {
-      maxEf = earliest + weight
-      bestEnd = key
-    }
-  }
-  const path = []
-  let cur = bestEnd
-  while (cur) {
-    path.push(cur)
-    cur = pred.get(cur) ?? null
-  }
-  path.reverse()
-
-  const lf = new Map()
-  const ls = new Map()
-  for (let i = order.length - 1; i >= 0; i -= 1) {
-    const key = order[i]
-    const succs = successorMap.get(key) ?? []
-    let latestFinish = maxEf
-    if (succs.length > 0) {
-      let minLs = Number.POSITIVE_INFINITY
-      for (const s of succs) {
-        const v = ls.get(s)
-        if (v !== undefined && v < minLs) minLs = v
-      }
-      if (Number.isFinite(minLs)) latestFinish = minLs
-    }
-    lf.set(key, latestFinish)
-    ls.set(key, latestFinish - (durations.get(key) ?? 0))
-  }
+  const complete = kernel.status === 'complete'
+  const primary = complete ? (kernel.criticalPaths?.[0] ?? kernel.criticalNodeIds ?? []) : []
   const slackByTask = {}
-  for (const task of tasks) {
-    const slack = Math.max(0, Math.round((ls.get(task.taskKey) ?? 0) - (es.get(task.taskKey) ?? 0)))
-    slackByTask[task.taskKey] = slack
+  for (const [key, slack] of Object.entries(kernel.slackByNode ?? {})) {
+    if (typeof slack === 'number' && Number.isFinite(slack)) slackByTask[key] = Math.round(slack)
   }
-
-  result.status = 'complete'
-  result.pathTaskIds = path
-  result.pathLabels = path.map((k) => safeLabel(byKey.get(k)))
-  result.lengthSec = maxEf
-  result.slackByTask = slackByTask
-  result.gaps = []
-  return result
+  return {
+    status: kernel.status,
+    provisional: Boolean(kernel.provisional),
+    pathTaskIds: primary,
+    pathLabels: labelPath(primary),
+    criticalPaths: kernel.criticalPaths ?? [],
+    lengthSec: complete ? kernel.pathLengthSec : null,
+    localPaths: complete ? [] : (kernel.criticalPaths ?? []),
+    localPathLengthSec: complete ? null : kernel.pathLengthSec,
+    excludedTaskIds: kernel.excludedNodeIds ?? [],
+    measuredElapsedSec: kernel.measuredElapsedSec ?? null,
+    unexplainedGapSec: kernel.unexplainedGapSec ?? null,
+    slackByTask,
+    gaps
+  }
 }
 
 function addSummaryGaps(gaps, summary) {
@@ -424,7 +350,7 @@ export function buildAnalysisReport(input) {
     })
   }
 
-  const criticalPath = analyzeCriticalPath(tasks)
+  const criticalPath = analyzeCriticalPath(tasks, meta.asOf)
   const gaps = []
   addSummaryGaps(gaps, summary)
   for (const gap of criticalPath.gaps) {
@@ -501,9 +427,13 @@ export function buildAnalysisReport(input) {
     addItem('conclusion', 'unknown', '数据不足：Worker Token 用量未知，不能按零值处理。', ['tokens:worker'])
   }
 
+  const labelByKey = new Map(tasks.map((t) => [t.taskKey, safeLabel(t)]))
   if (criticalPath.status === 'complete') {
     const labels = criticalPath.pathLabels
     const pathText = labels.join(' → ')
+    const extraPaths = (criticalPath.criticalPaths ?? [])
+      .slice(1)
+      .map((ids) => ids.map((id) => labelByKey.get(id) ?? safeId(id)).join(' → '))
     const nonCritical = Object.entries(criticalPath.slackByTask)
       .filter(([key]) => !criticalPath.pathTaskIds.includes(key))
       .map(([key, slack]) => {
@@ -514,11 +444,21 @@ export function buildAnalysisReport(input) {
     addItem(
       'conclusion',
       'inferred',
-      `根据已记录依赖与任务时长重算，关键路径为 ${pathText}，共 ${formatDuration(criticalPath.lengthSec)}${nonCritical.length > 0 ? `；${nonCritical.join('，')}` : ''}。`,
+      `根据已记录依赖与任务时长重算${criticalPath.provisional ? '（进行中，暂估）' : ''}，关键路径为 ${pathText}，共 ${formatDuration(criticalPath.lengthSec)}${extraPaths.length > 0 ? `；另有 ${extraPaths.length} 条等长路径：${extraPaths.join('；')}` : ''}${nonCritical.length > 0 ? `；${nonCritical.join('，')}` : ''}。`,
       criticalPath.pathTaskIds
     )
   } else if (criticalPath.status === 'partial') {
-    addItem('conclusion', 'unknown', '数据不足：缺少依赖、任务时长或未完成状态依据，不能断言全局关键路径。', criticalPath.gaps.map((g) => g.code))
+    const local = criticalPath.localPaths?.[0] ?? []
+    const localText =
+      local.length > 0 && criticalPath.localPathLengthSec !== null
+        ? `仅可解释局部链路 ${local.map((id) => labelByKey.get(id) ?? safeId(id)).join(' → ')}（${formatDuration(criticalPath.localPathLengthSec)}，不宣称全局关键）`
+        : ''
+    addItem(
+      'conclusion',
+      'unknown',
+      `数据不足：缺少依赖、任务时长或时间依据，不能断言全局关键路径${localText ? `；${localText}` : ''}。`,
+      criticalPath.gaps.map((g) => g.code)
+    )
   } else {
     addItem('conclusion', 'unknown', '数据不足：没有可计算关键路径的任务依赖数据。', ['tasks'])
   }
@@ -746,10 +686,15 @@ export function buildAnalysisReport(input) {
     )
   } else {
     const messages = criticalPath.gaps.map((g) => sanitizeReportText(g.message, 180)).filter(Boolean)
+    const local = criticalPath.localPaths?.[0] ?? []
+    const localText =
+      local.length > 0 && criticalPath.localPathLengthSec !== null
+        ? `；仅可解释局部链路 ${local.map((id) => labelByKey.get(id) ?? safeId(id)).join(' → ')}（${formatDuration(criticalPath.localPathLengthSec)}）`
+        : ''
     addItem(
       'causes',
       'unknown',
-      `数据不足：缺少依赖或时长依据，不能断言关键路径${messages.length > 0 ? `（${messages.slice(0, 3).join('；')}）` : ''}。`,
+      `数据不足：缺少依赖或时长依据，不能断言关键路径${messages.length > 0 ? `（${messages.slice(0, 3).join('；')}）` : ''}${localText}。`,
       criticalPath.gaps.map((g) => g.code)
     )
   }
@@ -820,7 +765,19 @@ export function buildAnalysisReport(input) {
     const headDispatch = head?.dispatches?.[0]?.dispatchId
     const headDur = head ? taskDuration(head).durationSec ?? 0 : 0
     const probeSave = Math.min(15 * 60, headDur)
-    const newLength = probeSave > 0 ? computePathLength(tasks, headKey, probeSave) : criticalPath.lengthSec
+    let newLength = criticalPath.lengthSec
+    if (probeSave > 0) {
+      const adjustedNodes = buildCriticalPathNodes(tasks).map((n) =>
+        n.id === headKey
+          ? {
+              ...n,
+              durationSec: Math.max(0, (n.durationSec ?? 0) - probeSave),
+              endSec: n.startSec !== null && n.endSec !== null ? Math.max(n.startSec, n.endSec - probeSave) : n.endSec
+            }
+          : n
+      )
+      newLength = computeCriticalPath({ nodes: adjustedNodes, asOf: asNumber(meta.asOf) ?? undefined }).pathLengthSec
+    }
     const reduction = newLength === null ? null : Math.max(0, criticalPath.lengthSec - newLength)
     addItem(
       'recommendations',

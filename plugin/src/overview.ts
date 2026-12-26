@@ -34,7 +34,16 @@ import type {
   TimelineTokenUsage
 } from './protocol.ts'
 import { projectTimeline } from './timeline.ts'
-import { mergeRanges, normalizeDispatchTime, toTimedDispatchInput, unionSeconds } from './timeStats.ts'
+import {
+  dispatchOverlapsWindow,
+  inWindow,
+  mergeRanges,
+  normalizeDispatchTime,
+  toTimedDispatchInput,
+  unionSeconds,
+  windowForRange
+} from './timeStats.ts'
+import { round1 } from './stats.mjs'
 import type { TokenCollectionResult } from './tokenTailer.ts'
 import { computeTimelineTokenUsage } from './tokenUsage.ts'
 import { buildPeerBenchmarks, type PeerBenchmarkTaskInput } from './peerBenchmark.ts'
@@ -50,8 +59,6 @@ export type OverviewBuildInput = {
   entityKind: EntityKind
   nowSec: number
 }
-
-const round1 = (v: number): number => Math.round(v * 10) / 10
 
 const PENDING_HUMAN_KINDS: Record<string, true> = {
   item_waiting: true,
@@ -150,16 +157,6 @@ function dayKeysBetweenKeys(startKey: string, endKey: string): string[] {
   return iterateDayKeys(startKey, endKey)
 }
 
-function windowForRange(range: TimelineRange, nowSec: number): { start: number | null; end: number | null } {
-  if (range === '1h') return { start: nowSec - 3600, end: nowSec }
-  if (range === '7d') return { start: nowSec - 7 * 86400, end: nowSec }
-  if (range === '30d') return { start: nowSec - 30 * 86400, end: nowSec }
-  return { start: null, end: null }
-}
-
-function inWindow(t: number, ws: number | null, we: number | null): boolean {
-  return (ws === null || t >= ws) && (we === null || t < we)
-}
 
 function normalizeCoverageState(usage: TimelineTokenUsage | undefined): OverviewCoverageState {
   if (!usage) return 'none'
@@ -226,18 +223,6 @@ function anomalyFromAlert(a: DashboardPayload['alerts'][number]): OverviewAnomal
   }
 }
 
-function dispatchOverlapsWindow(
-  d: { start: number | null; end: number | null; ongoing?: boolean },
-  ws: number | null,
-  we: number | null,
-  nowSec: number
-): boolean {
-  if (ws === null && we === null) return true
-  if (d.start === null) return false
-  const end = d.end !== null ? d.end : nowSec
-  if (end <= d.start) return false
-  return (ws === null || end > ws) && (we === null || d.start < we)
-}
 
 type RankMetricFact = {
   value: number | null
@@ -462,6 +447,7 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
 
   // Per-requirement rows derived from the same window-scoped timeline as the detail pages.
   const rawRequirements: Array<{ req: OverviewRequirement; order: number }> = []
+  const completedDeliveryDurations: number[] = []
   let deliveredInWindow = 0
   let requirementsCompleted = 0
   let subtasksTotal = 0
@@ -500,6 +486,14 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     const delivery = lane?.durations?.durations.delivery
     const deliveryState: DurationState = delivery?.state ?? 'missing'
     const deliverySec = delivery?.durationSec ?? null
+    if (
+      deliveryState === 'complete' &&
+      delivery?.end != null &&
+      deliverySec !== null &&
+      inWindow(delivery.end, windowStart, windowEnd)
+    ) {
+      completedDeliveryDurations.push(deliverySec)
+    }
 
     const nodeCompletions = laneNodes
       .filter((n) => n.status === 'completed' && n.metrics.lastEnd !== null)
@@ -748,13 +742,9 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
   const reworkTokensPct = workerTokens > 0 ? round1((reworkTokens / workerTokens) * 100) : null
 
   const coverage = buildCoverage(projectUsage, freshness.tokenCoveragePct)
-  const completedDelivery = requirements
-    .filter((r) => r.deliveryState === 'complete')
-    .map((r) => r.deliverySec)
-    .filter((v): v is number => v !== null)
   const avgDeliverySec =
-    completedDelivery.length > 0
-      ? round1(completedDelivery.reduce((a, b) => a + b, 0) / completedDelivery.length)
+    completedDeliveryDurations.length > 0
+      ? round1(completedDeliveryDurations.reduce((a, b) => a + b, 0) / completedDeliveryDurations.length)
       : null
 
   const windowDispatchIds = new Set<string>()

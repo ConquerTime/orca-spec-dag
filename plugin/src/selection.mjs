@@ -12,6 +12,7 @@ import {
   MODEL_PRICING_VERIFIED_AT,
   lookupModelPrice
 } from './modelPricing.mjs'
+import { round1, round3 } from './stats.mjs'
 
 const HOST_VERIFICATION_MESSAGE =
   '当前宿主无法核验调用方会话与授权范围；仅提供已脱敏摘要、任务与逐轮用量，不开放追踪与证据正文'
@@ -32,13 +33,6 @@ const CROSS_DISPATCH_GAP = {
 }
 const HOST_GAP = { code: 'host_verification_unavailable', message: HOST_VERIFICATION_MESSAGE }
 
-function round1(v) {
-  return Math.round(v * 10) / 10
-}
-
-function round3(v) {
-  return Math.round(v * 1000) / 1000
-}
 
 function round6(v) {
   return Math.round(v * 1e6) / 1e6

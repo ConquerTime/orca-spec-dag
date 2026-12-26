@@ -4,6 +4,9 @@
 // quality business-unit definition for first-pass/reopen, keeps confirmed failures even when
 // usage is missing, and never turns correlation into causation.
 
+import { sanitizeText } from './textSanitize.mjs'
+import { isFailedStatus, median, normalizeCompletionCondition, p90 } from './stats.mjs'
+
 const PEER_TASK_TYPE_LABELS = {
   core_dev: '核心开发',
   core_review: '核心审查',
@@ -16,53 +19,7 @@ const PEER_TASK_TYPE_LABELS = {
   unclassified: '未分类'
 }
 
-function sanitizeText(raw, maxLen = 1600) {
-  if (!raw) return ''
-  let text = String(raw)
-  text = text.replace(
-    /(bearer\s+[a-z0-9._-]{10,}|sk-[a-z0-9_-]{12,}|ghp_[a-z0-9]{12,}|gho_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|cookie:\s*[^\n]+|(?:api[_-]?key|secret|access[_-]?token|password)\s*[:=]\s*[^\s,;]+)/gi,
-    '[REDACTED]'
-  )
-  text = text.replace(/\/Users\/[^/\s"'`]+(?:\/[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  text = text.replace(/\/home\/[^/\s"'`]+(?:\/[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  text = text.replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+(?:\\[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  if (text.length > maxLen) return text.slice(0, maxLen) + '…'
-  return text
-}
 
-function median(values) {
-  if (values.length === 0) return null
-  const s = [...values].sort((a, b) => a - b)
-  const mid = Math.floor(s.length / 2)
-  const raw = s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid]
-  return Math.round(raw * 10) / 10
-}
-
-function p90(values) {
-  if (values.length === 0) return null
-  const s = [...values].sort((a, b) => a - b)
-  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(0.9 * s.length) - 1))
-  return s[idx]
-}
-
-function normalizeCompletionCondition(status) {
-  const s = (status || '').trim().toLowerCase()
-  if (!s) return 'unknown'
-  if (s === 'completed' || s === 'complete' || s === 'done' || s === 'success' || s === 'succeeded') return 'completed'
-  if (
-    s === 'failed' ||
-    s === 'error' ||
-    s === 'cancelled' ||
-    s === 'canceled' ||
-    s === 'aborted' ||
-    s === 'timed_out' ||
-    s === 'timeout'
-  ) {
-    return 'failed'
-  }
-  if (s === 'in_progress' || s === 'running' || s === 'dispatched' || s === 'working') return 'in_progress'
-  return s
-}
 
 const TERMINAL_DISPATCH_STATUSES = {
   completed: true,
@@ -118,11 +75,6 @@ export const COMPARISON_STRATEGIES = [
   'unknown'
 ]
 
-const FAILED_STATUSES = { failed: true, error: true, cancelled: true, canceled: true, aborted: true, timed_out: true, timeout: true }
-
-function isFailedStatus(status) {
-  return Boolean(FAILED_STATUSES[(status || '').trim().toLowerCase()])
-}
 
 function normalizeFilter(raw) {
   const f = raw ?? {}
@@ -295,7 +247,6 @@ function evaluateTask(task, filter, opts) {
   if ((ws !== null || we !== null) && selectedNorm.length === 0) return null
 
   const selectedRaw = selectedNorm.map((n) => n.raw)
-  const allRaw = normAll.map((n) => n.raw)
   const models = [...new Set(selectedRaw.map((d) => d.model).filter((m) => Boolean(m)))].sort()
   const agents = [...new Set(selectedRaw.map((d) => d.agent).filter((a) => Boolean(a)))].sort()
   if (filter.models.length > 0 && !models.some((m) => filter.models.includes(m))) return null
@@ -312,7 +263,7 @@ function evaluateTask(task, filter, opts) {
 
   const reworkDispatches = selectedRaw.filter((d) => d.isRework).length
   const rework = reworkDispatches > 0
-  const failedDispatchCount = allRaw.filter((d) => isFailedStatus(d.status)).length
+  const failedDispatchCount = selectedRaw.filter((d) => isFailedStatus(d.status)).length
 
   let durationSec = null
   let dispatchSumSec = null
@@ -770,6 +721,14 @@ function buildQualityGuard(a, b, minSamples, versionMismatch) {
   const bMed = b.durationSec.median
   const fasterGroup = aMed === null || bMed === null || aMed === bMed ? null : bMed < aMed ? 'B' : 'A'
   const candidateFaster = fasterGroup === 'B'
+  const durationComparison =
+    aMed === null || bMed === null
+      ? '实际历时中位数缺少可比数值'
+      : bMed < aMed
+        ? '候选组（B）实际历时中位数更短'
+        : bMed > aMed
+          ? '候选组（B）实际历时中位数更长'
+          : '候选组（B）与基线组（A）实际历时中位数持平'
   const regressions = []
   if (a.failed.rate.pct !== null && b.failed.rate.pct !== null && b.failed.rate.pct > a.failed.rate.pct) {
     regressions.push(`失败率上升 ${Math.round((b.failed.rate.pct - a.failed.rate.pct) * 10) / 10} 个百分点`)
@@ -787,11 +746,24 @@ function buildQualityGuard(a, b, minSamples, versionMismatch) {
   const insufficientB = b.includedCount < minSamples || b.qualityTaskCount < minSamples
   const candidateAllFailed = b.failed.rate.denominator > 0 && b.failed.count === b.failed.rate.denominator
   const baselineAllFailed = a.failed.rate.denominator > 0 && a.failed.count === a.failed.rate.denominator
-  const firstPassUnknown = a.firstPass.denominator === 0 || b.firstPass.denominator === 0
+  const firstPassUnknown =
+    a.firstPass.denominator === 0 ||
+    b.firstPass.denominator === 0 ||
+    a.firstPassUnknownUnits > 0 ||
+    b.firstPassUnknownUnits > 0
+  const reopenUnknown =
+    a.reopen.recorded === 0 ||
+    b.reopen.recorded === 0 ||
+    a.reopen.unknown > 0 ||
+    b.reopen.unknown > 0
   const reasons = []
-  if (!candidateFaster) reasons.push('未观察到候选组（B）实际历时中位数下降，不判为高效')
+  if (!candidateFaster) reasons.push(`${durationComparison}，未观察到候选组（B）实际历时中位数下降，不判为高效`)
   if (regressions.length > 0) {
-    reasons.push(`候选组（B）实际历时中位数更短，但${regressions.join('、')}，不能判定为高效`)
+    reasons.push(
+      candidateFaster
+        ? `${durationComparison}，但${regressions.join('、')}，不能判定为高效`
+        : `${durationComparison}，且${regressions.join('、')}，不能判定为高效`
+    )
   }
   if (insufficientA || insufficientB) {
     reasons.push(
@@ -803,6 +775,7 @@ function buildQualityGuard(a, b, minSamples, versionMismatch) {
   if (baselineAllFailed) reasons.push('基线组（A）全部失败，不能判定为高效')
   if (a.incompleteCount > 0 || b.incompleteCount > 0) reasons.push('存在未完成样本，不能判定为高效')
   if (firstPassUnknown) reasons.push('首轮验收结果不可确认，不能判定为高效')
+  if (reopenUnknown) reasons.push('重开存在未知业务单元或缺少事件记录，不能判定为高效')
   const efficiencyClaimAllowed =
     candidateFaster &&
     regressions.length === 0 &&
@@ -813,7 +786,8 @@ function buildQualityGuard(a, b, minSamples, versionMismatch) {
     !baselineAllFailed &&
     a.incompleteCount === 0 &&
     b.incompleteCount === 0 &&
-    !firstPassUnknown
+    !firstPassUnknown &&
+    !reopenUnknown
   return {
     fasterGroup,
     candidateFaster,

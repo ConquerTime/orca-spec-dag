@@ -228,7 +228,7 @@ flowchart TB
   1. **L1 内存增量 Tail 器**：按 `filePath` 维护 `{ size, mtimeMs, byteOffset, events, dedupMap }`。若 `size > prevSize && mtimeMs >= prevMtimeMs`，仅 `open + read` 从 `byteOffset` 起的新增字节追加解析；若文件被截断或重写（`size < prevSize`），自动从 0 重算。
   2. **L2 持久化摘要缓存**使用 `storage:own` 中的 `tokenCache.v1`。终结且满足静默期的会话可缓存数值摘要。当前仅在同一会话关联多个派发且事件数不超过 250 时附加紧凑事件。现有容量阈值为 1,800,000 字节。摘要命中不代表逐轮明细完整。
 - **当前实现**。先按来源和事件身份去重后归属，最后筛选窗口：独占会话使用 `exact_exclusive`，共享会话仅在唯一有效派发窗口命中时使用 `exact_window_split`，窗口重叠、无匹配或缺时间保留归属待定；协调者单独按 Run 使用 `interval_approx`，缺起点不猜固定回看时长，跨 Run 交叠同一事件只计一次。五级口径与例外见[统计口径](docs/METRICS.md)。
-- **目标边界**。多选/分组比较与阶段 4 `compare` 为设计目标，尚未实现或验证；真实宿主与模型报告验收未完成，实测限制见[交付计划](docs/ROADMAP.md)。
+- **目标边界**。多选/分组比较与只读 CLI `compare` 已有实现（Worker `comparison.load` 与 `specdag-query compare` 共用 `comparison.mjs` 内核），并以合成样例、模拟宿主与 CLI 一致性回归；真实项目历史分布、受控宿主完整点击、真实重开事件源与模型报告验收未完成，实测限制见[交付计划](docs/ROADMAP.md)。
 
 ### 4.4 慢轨（GitHub GraphQL 批量同步与离线降级）
 
@@ -280,7 +280,7 @@ flowchart TB
 ### 5.4 统计与告警的关系
 
 - **当前实现**。时间轴与投影按派发分类并归因，`TimelinePayload.lanes[].nodes[].taskKeys` 仍以 `runId::taskId` 引用共享任务池；`classifyStep` 对每次派发输出工作量类别与依据，返工、质量保障、同步与待判定单列。第 5.2、5.3 节阈值仅用于发现异常，失败终态、尝试次数或规则命中仅作事实提示，不单独判定返工，也不推导可节省时长。
-- **目标边界**。多选/分组比较与阶段 4 `compare` 为设计目标，尚未实现或验证；真实宿主验收未完成，实测限制见[交付计划](docs/ROADMAP.md)。
+- **目标边界**。多选/分组比较与只读 CLI `compare` 已有实现与合成样例/模拟宿主/CLI 一致性回归；真实项目历史分布、受控宿主完整点击、真实重开事件源与模型报告验收未完成，实测限制见[交付计划](docs/ROADMAP.md)。
 - 同一范围的时间轴、项目汇总、派发详情和 CLI 统一执行[统计口径](docs/METRICS.md)。保留 `7d / 30d / all`，新增任意选区。已完成样本以完成时刻入选，周期不截断。实时诊断冻结 `asOf`，时间条和用量点均受相同上界约束。
 - 交付历时和一次通过率需要独立证据。GitHub 关闭、PR 合入可以确定进度状态，不能直接充当验收事件。缺少边界时显示有明确名称的其他历时。
 

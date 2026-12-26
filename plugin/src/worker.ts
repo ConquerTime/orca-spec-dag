@@ -67,9 +67,10 @@ import { selectionReportProjection } from './selection.mjs'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
 import { buildOverview } from './overview.ts'
-import { buildComparison, type ComparisonTaskInput } from './comparison.mjs'
+import { buildComparison } from './comparison.mjs'
+import { buildComparisonTaskInputs } from './comparisonInput.ts'
 import { buildRequirementDetail } from './requirementDetail.ts'
-import { projectTaskQuality } from './quality.ts'
+import { provenanceDetail } from './provenance.ts'
 import { projectTimeline } from './timeline.ts'
 import { buildSnapshotData } from './snapshotCore.ts'
 import {
@@ -296,20 +297,6 @@ function extractOpenPrBranches(ghGraph: GhRepoGraph | null): Set<string> {
   return set
 }
 
-function buildProvenanceDetail(p: string): string {
-  switch (p) {
-    case 'exact_exclusive':
-      return '独占会话直连本地日志（精确归因）'
-    case 'exact_window_split':
-      return '共享会话按时间窗去重切分（精确归因）'
-    case 'interval_approx':
-      return '协调者主聊天区间估算（不混入 Worker 账单）'
-    case 'unknown_missing':
-      return '未找到本地日志或会话记录（数据缺口）'
-    default:
-      return '尚未派发或人工验收'
-  }
-}
 
 let activeRuntime: WorkerRuntimeController | null = null
 
@@ -1403,122 +1390,14 @@ export function createWorkerRuntime(
               forceRefresh: Boolean(input?.forceRefresh),
               allowBackgroundGh: false
             })
-      const reworkRegex = compileReworkRegex(settings.reworkPattern)
       const nowSec = ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
-      const tasks: ComparisonTaskInput[] = []
-      const seenTasks = new Set<string>()
-      const scopeSessionIds = new Set<string>()
-      for (const spec of ctx.dashboard.specs) {
-        const runIds = [spec.currentRunId, ...spec.historicalRunIds].filter((x): x is string => Boolean(x))
-        const specTasks = runIds.flatMap((rid) => ctx.bundle.tasksByRun.get(rid) ?? [])
-        const qualityByTask = projectTaskQuality({
-          lane: spec,
-          tasks: specTasks,
-          bundle: ctx.bundle,
-          tokenResult: ctx.tokenResult,
-          ghGraph: ctx.ghGraph,
-          settings
-        })
-        for (const rid of runIds) {
-          for (const task of ctx.bundle.tasksByRun.get(rid) ?? []) {
-            if (!task.id) continue
-            const taskKey = `${rid}::${task.id}`
-            if (seenTasks.has(taskKey)) continue
-            seenTasks.add(taskKey)
-            const ds = (ctx.bundle.dispatchesByTask.get(task.id) ?? []).filter(
-              (d) => Boolean(d.dispatchId) && (!d.runId || d.runId === rid)
-            )
-            const turnsByDispatch = new Map<string, number>()
-            let turns = 0
-            for (const d of ds) {
-              const metric = ctx.tokenResult.byDispatch.get(d.dispatchId)
-              if (!metric) continue
-              turnsByDispatch.set(d.dispatchId, metric.usage.turns)
-              turns += metric.usage.turns
-            }
-            const cls = classifyStep({
-              title: task.title,
-              status: task.status,
-              dispatches: ds,
-              turns,
-              turnsByDispatch,
-              reworkRegex,
-              highTurnsThreshold: settings.highTurnsThreshold
-            })
-            const dispatchClassById = new Map(cls.dispatchClasses.map((c) => [c.dispatchId, c]))
-            const dispatches = ds.map((d) => {
-              const metric = ctx.tokenResult.byDispatch.get(d.dispatchId)
-              if (metric?.sessionId) scopeSessionIds.add(metric.sessionId)
-              const dc = dispatchClassById.get(d.dispatchId)
-              const tokenDetail: 'events' | 'summary_only' | 'missing' =
-                !metric || metric.detail === 'missing' || metric.provenance === 'unknown_missing'
-                  ? 'missing'
-                  : metric.detail === 'summary_only' || !Array.isArray(metric.events)
-                    ? 'summary_only'
-                    : 'events'
-              const tokenEvents =
-                tokenDetail === 'events'
-                  ? (metric?.events ?? []).map((ev) => ({
-                      key: ev.key ?? null,
-                      t: ev.t,
-                      input: ev.input,
-                      output: ev.output,
-                      cacheRead: ev.cacheRead,
-                      cacheWrite: ev.cacheWrite
-                    }))
-                  : []
-              return {
-                dispatchId: d.dispatchId,
-                startTs: d.startTs,
-                endTs: d.endTs,
-                status: d.status,
-                model: metric?.model || metric?.usage?.primaryModel || d.dockModel || null,
-                agent: metric?.provider && metric.provider !== 'unknown' ? metric.provider : null,
-                isRework: Boolean(dc?.isRework),
-                retryOrFollowUp: Boolean(d.retryOfDispatchId || d.followUpOfDispatchId),
-                workload: dc?.workload ?? 'unknown',
-                tokenDetail,
-                tokenEvents,
-                eventSessionKey: metric?.sessionId ?? null,
-                summaryTotal: tokenDetail === 'summary_only' ? metric?.usage?.total ?? null : null
-              }
-            })
-            const qp = qualityByTask.get(taskKey)
-            tasks.push({
-              taskKey,
-              runId: rid,
-              taskId: task.id,
-              title: task.title || task.id,
-              status: task.status,
-              depsCount: task.deps.length,
-              taskType: cls.category,
-              isRework: cls.isRework,
-              qualityUnit: qp
-                ? {
-                    key: qp.unitKey,
-                    firstResult: qp.firstResult,
-                    firstPass: qp.firstPass,
-                    reopened: qp.reopened,
-                    reopenNote: qp.reopenNote
-                  }
-                : null,
-              dispatches,
-              statsVersion: task.statsVersion ?? null
-            })
-          }
-        }
-      }
-      let pendingTokens = 0
-      let pendingEvents = 0
-      const seenPending = new Set<string>()
-      for (const ev of ctx.tokenResult.pending ?? []) {
-        if (!scopeSessionIds.has(ev.sessionId)) continue
-        const key = `${ev.sessionId}:${ev.key ?? ''}`
-        if (seenPending.has(key)) continue
-        seenPending.add(key)
-        pendingTokens += ev.input + ev.output + ev.cacheRead + ev.cacheWrite
-        pendingEvents++
-      }
+      const { tasks, pendingTokens, pendingEvents } = buildComparisonTaskInputs({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings
+      })
       const entityName =
         entityKind === 'project'
           ? ctx.dashboard.projectKey || ctx.projectKey || '当前项目'
@@ -1787,7 +1666,7 @@ export function createWorkerRuntime(
         resultSubject: raw.resultSubject,
         resultBody: raw.resultBody,
         provenance,
-        provenanceDetail: buildProvenanceDetail(provenance),
+        provenanceDetail: provenanceDetail(provenance),
         tokens: {
           input: aggIn,
           output: aggOut,

@@ -10,8 +10,10 @@ import type {
   RequirementTimeMetrics,
   SpecTimeEvidence,
   TimeBoundary,
-  TimeMetrics
+  TimeMetrics,
+  TimelineRange
 } from './protocol.ts'
+import { round1 } from './stats.mjs'
 
 export type TimedDispatchInput = {
   dispatchId?: string
@@ -46,7 +48,29 @@ export type NormalizedDispatchTime = {
   workload: DispatchWorkload
 }
 
-const round1 = (v: number): number => Math.round(v * 10) / 10
+export function windowForRange(range: TimelineRange, nowSec: number): { start: number | null; end: number | null } {
+  if (range === '1h') return { start: nowSec - 3600, end: nowSec }
+  if (range === '7d') return { start: nowSec - 7 * 86400, end: nowSec }
+  if (range === '30d') return { start: nowSec - 30 * 86400, end: nowSec }
+  return { start: null, end: null }
+}
+
+export function inWindow(t: number, ws: number | null, we: number | null): boolean {
+  return (ws === null || t >= ws) && (we === null || t < we)
+}
+
+export function dispatchOverlapsWindow(
+  d: { start: number | null; end: number | null; ongoing?: boolean },
+  ws: number | null,
+  we: number | null,
+  nowSec: number
+): boolean {
+  if (ws === null && we === null) return true
+  if (d.start === null) return false
+  const end = d.end !== null ? d.end : nowSec
+  if (end <= d.start) return false
+  return (ws === null || end > ws) && (we === null || d.start < we)
+}
 
 export function toTimedDispatchInput(
   d: LocalDispatchRecord,
@@ -410,16 +434,6 @@ function parseBoundaryTs(v: string | number | null | undefined): number | null {
   return Number.isFinite(ms) ? ms / 1000 : null
 }
 
-function clipDurationSec(
-  start: number,
-  end: number,
-  windowStart: number | null,
-  windowEnd: number | null
-): number {
-  const s = windowStart !== null ? Math.max(start, windowStart) : start
-  const e = windowEnd !== null ? Math.min(end, windowEnd) : end
-  return Math.max(0, e - s)
-}
 
 const DURATION_LABELS: Record<DurationKey, string> = {
   delivery: '交付历时',
@@ -495,7 +509,9 @@ export function computeRequirementDurations(input: RequirementDurationInput): Re
       durationSec = 0
       reason = '逆序时间，时长记 0'
     } else {
-      durationSec = Math.round(clipDurationSec(start, end, windowStart, windowEnd) * 10) / 10
+      // Delivery, processing and orchestration are full-cycle metrics (selected by completion
+      // time where applicable); only window-investment execution durations are clipped.
+      durationSec = Math.round((end - start) * 10) / 10
       state = completionState
       if (state === 'ongoing') asOf = nowSec
       if (state === 'partial') reason = '部分记录缺少时间戳'

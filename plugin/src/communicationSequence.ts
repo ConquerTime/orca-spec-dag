@@ -2,8 +2,9 @@
 // and tool records derived from orchestration records and restricted session traces.
 // Structural metadata only: message bodies and tool outputs never enter the index.
 
-import { createHash } from 'node:crypto'
 import { sanitizeText, type LocalDispatchRecord, type LocalTaskRecord } from './localOrchestration.ts'
+import { round3 } from './stats.mjs'
+import { hashId, isDelegateToolName } from './traceUtils.mjs'
 import type {
   SnapshotProviderCoverage,
   SnapshotResolvedScope,
@@ -26,13 +27,6 @@ import type { SessionTraceSource } from './tokenTailer.ts'
 const TERMINAL_OK = new Set(['completed', 'done', 'success'])
 const TERMINAL_ERROR = new Set(['failed', 'cancelled', 'circuit_broken', 'abandoned', 'stopped'])
 
-function hashId(input: string): string {
-  return createHash('sha256').update(input).digest('hex').slice(0, 24)
-}
-
-function round3(value: number): number {
-  return Math.round(value * 1000) / 1000
-}
 
 export type SequenceRunRef = { id: string; coordinatorSessionId: string | null }
 
@@ -78,10 +72,6 @@ function isTerminal(status: string): boolean {
   return TERMINAL_OK.has(status) || TERMINAL_ERROR.has(status)
 }
 
-function isDelegateTool(name: string | null | undefined): boolean {
-  if (!name) return false
-  return /^(task|agent|subagent|delegate|spawn_agent|spawn|dispatch_agent)$/i.test(name) || /^delegate[_-]/i.test(name)
-}
 
 function toolCategoryOf(toolName: string | null, family: string): string {
   if (!toolName) return family
@@ -631,7 +621,7 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
       const status: SnapshotSequenceEventStatus = rec.isError ? 'error' : boundsMissing ? 'missing' : 'ok'
       const confidence: SnapshotSequenceEvent['confidence'] = boundsMissing ? 'unknown' : 'observed'
       const parent = open.endpoint
-      if (isDelegateTool(open.record.toolName)) {
+      if (isDelegateToolName(open.record.toolName)) {
         const target = open.record.delegateType || open.record.agentId || callId
         const subagent = subagentFor(sessionId, target, parent)
         const delegate = makeBase('delegate', parent, subagent, {
@@ -825,7 +815,7 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
     for (const [callId, open] of pendingEntries) {
       const start = open.record.t
       const status: SnapshotSequenceEventStatus = open.dispatch && !isTerminal(open.dispatch.status) ? 'in_progress' : 'missing'
-      if (isDelegateTool(open.record.toolName)) {
+      if (isDelegateToolName(open.record.toolName)) {
         const target = open.record.delegateType || open.record.agentId || callId
         const subagent = subagentFor(sessionId, target, open.endpoint)
         events.push(

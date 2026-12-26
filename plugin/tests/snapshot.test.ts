@@ -145,6 +145,31 @@ test('snapshot data is sanitized: secrets, task bodies and absolute paths never 
   assert.ok(built.tasks.find((t) => t.taskId === 'task_a')?.label.includes('[REDACTED]') || built.tasks.find((t) => t.taskId === 'task_a')?.label.includes('[LOCAL_PATH]'))
 })
 
+test('snapshot sanitization covers cross-platform paths and Chinese/space paths without breaking URLs or model IDs', () => {
+  const fx = sampleFixture()
+  const url = 'https://github.com/acme/alpha/issues/100'
+  const taskA = fx.bundle.tasksByRun.get('run_r1')![0]
+  taskA.title = url + ' 实现 /Users/张三/我的 项目/密钥.txt D:\\work\\客户 数据\\app.env ~/repo file:///srv/我的 项目/x.txt'
+  fx.tokenResult.byDispatch.get('ctx_a')!.model = 'deepseek/provider-model-1'
+  const built = buildSnapshotData({
+    scope: { kind: 'requirement', specKey: 'acme/alpha#100' },
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    nowSec: fx.nowSec
+  })
+  const serialized = JSON.stringify(built)
+  for (const fragment of ['/Users/张三', '我的 项目/密钥', 'D:\\work', '客户 数据', '~/repo', 'file:///srv']) {
+    assert.equal(serialized.includes(fragment), false, `不得泄露 ${fragment}`)
+  }
+  const label = built.tasks.find((t) => t.taskId === 'task_a')!.label
+  assert.ok(label.includes('[LOCAL_PATH]'))
+  assert.ok(label.includes(url))
+  assert.equal(built.tasks.find((t) => t.taskId === 'task_a')!.dispatches[0].model, 'deepseek/provider-model-1')
+})
+
 test('snapshot Run scope keeps only that Run and its coordinator window', () => {
   const fx = sampleFixture()
   const built = buildSnapshotData({

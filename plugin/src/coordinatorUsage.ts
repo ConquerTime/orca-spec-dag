@@ -15,6 +15,7 @@ import {
   type TokenCollectionResult,
   type TokenEvent
 } from './tokenTailer.ts'
+import { round1 } from './stats.mjs'
 
 const TERMINAL_STATUSES: Record<string, true> = {
   completed: true,
@@ -78,8 +79,6 @@ export function buildCoordinatorWindows(bundle: LocalRunsBundle, asOf: number): 
   }
   return out
 }
-
-const round1 = (v: number): number => Math.round(v * 10) / 10
 
 export type CoordinatorLedgerInput = {
   runIds: Iterable<string>
@@ -168,18 +167,29 @@ export function computeCoordinatorLedger(
 
   const runBuckets: TokenBucket[] = []
   const runs: CoordinatorRunUsage[] = []
+  const untimedAssigned = new Map<string, { events: number; tokens: number }>()
   for (const w of windows) {
     const key = `${w.runId}:${w.sessionId}`
     const metric = tokenResult.byCoordinatorSessionRun.get(key)
     let dEvents: TokenEvent[] = []
     if (metric?.events) {
-      dEvents = bounded
-        ? metric.events.filter(
-            (ev) =>
-              ev.t === null ||
-              ((windowStart === null || ev.t >= windowStart) && (windowEnd === null || ev.t < windowEnd))
-          )
-        : metric.events
+      if (bounded) {
+        const kept: TokenEvent[] = []
+        for (const ev of metric.events) {
+          if (ev.t === null) {
+            // No reliable timer: keep it in the full bill only, never inside a bounded window.
+            const acc = untimedAssigned.get(w.sessionId) ?? { events: 0, tokens: 0 }
+            acc.events += 1
+            acc.tokens += ev.input + ev.output + ev.cacheRead + ev.cacheWrite
+            untimedAssigned.set(w.sessionId, acc)
+            continue
+          }
+          if ((windowStart === null || ev.t >= windowStart) && (windowEnd === null || ev.t < windowEnd)) kept.push(ev)
+        }
+        dEvents = kept
+      } else {
+        dEvents = metric.events
+      }
     }
     let bucket: TokenBucket
     if (metric?.events) {
@@ -226,6 +236,9 @@ export function computeCoordinatorLedger(
   for (const r of runs) {
     if (!r.gapReason) continue
     addGap(gapReasonOf(r.gapReason, r.runId, r.sessionId, 0, 0))
+  }
+  for (const [sessionId, acc] of untimedAssigned) {
+    addGap(gapReasonOf('missing_event_time', null, sessionId, acc.events, acc.tokens))
   }
 
   const pending = tokenResult.coordinatorPending ?? []

@@ -3,7 +3,7 @@ import { test } from 'orca/testing'
 import { DEFAULT_SETTINGS, SNAPSHOT_RULES_VERSION, SNAPSHOT_SCHEMA_VERSION } from '../src/protocol.ts'
 import { buildSnapshotData } from '../src/snapshotCore.ts'
 import { buildAnalysisReport } from '../src/analysisReport.mjs'
-import { iso, sampleFixture } from './snapshotFixture.ts'
+import { at, iso, makeDisp, sampleFixture } from './snapshotFixture.ts'
 
 type ReportItem = {
   label: '已验证事实' | '合理推断' | '数据不足'
@@ -23,9 +23,14 @@ type Report = {
   markdown: string
   criticalPath: {
     status: 'complete' | 'partial' | 'unavailable'
+    provisional?: boolean
     pathTaskIds: string[]
     pathLabels: string[]
+    criticalPaths?: string[][]
     lengthSec: number | null
+    localPaths?: string[][]
+    localPathLengthSec?: number | null
+    excludedTaskIds?: string[]
     slackByTask: Record<string, number>
     gaps: Array<{ code: string; message: string }>
   }
@@ -248,4 +253,57 @@ test('report redacts secrets and paths in record text, treats prompt injection a
   // 注入文本可以作为不可信证据文本出现，但必须带安全边界声明且不得改变报告结构/事实标签。
   assert.ok(report.sections.conclusion.items.some((i) => i.confidence === 'verified'))
   assert.ok(report.sections.causes.items.some((i) => i.confidence === 'unknown'))
+})
+
+test('report redacts cross-platform and Chinese/space paths while keeping ordinary URLs readable', () => {
+  const url = 'https://github.com/acme/alpha/issues/100'
+  const report = buildReport((fx) => {
+    const taskA = fx.bundle.tasksByRun.get('run_r1')!.find((t) => t.id === 'task_a')!
+    taskA.title = url + ' A /Users/张三/我的 项目/密钥.txt D:\\work\\客户 数据\\app.env ~/repo file:///srv/我的 项目/x.txt'
+  })
+  const serialized = JSON.stringify(report)
+  for (const fragment of ['/Users/张三', '我的 项目/密钥', 'D:\\work', '客户 数据', '~/repo', 'file:///srv']) {
+    assert.equal(serialized.includes(fragment), false, `不得泄露 ${fragment}`)
+  }
+  assert.ok(serialized.includes(url))
+  assert.ok(report.sections.evidence.items.some((i) => i.text.includes('[LOCAL_PATH]')))
+})
+
+test('report critical path reuses the execution envelope including dispatch gaps and keeps a local explainable chain when partial', () => {
+  const gapReport = buildReport((fx) => {
+    const first = fx.bundle.dispatchesByTask.get('task_b')![0]
+    first.endTs = at(9, 20)
+    first.completedAt = iso(at(9, 20))
+    const d2 = makeDisp({
+      dispatchId: 'ctx_b2',
+      taskId: 'task_b',
+      runId: 'run_r1',
+      startTs: at(9, 25),
+      endTs: at(9, 35)
+    })
+    fx.bundle.dispatchesByRun.get('run_r1')!.push(d2)
+    fx.bundle.dispatchesByTask.get('task_b')!.push(d2)
+    fx.bundle.allDispatches.push(d2)
+  })
+  // Task B runs 09:15–09:20 and 09:25–09:35: envelope 20m with a 5m gap (old sum was 15m).
+  assert.equal(gapReport.criticalPath.status, 'complete')
+  assert.equal(gapReport.criticalPath.lengthSec, 55 * 60)
+  assert.equal(gapReport.criticalPath.slackByTask['run_r1::task_b'], 10 * 60)
+  assert.equal(gapReport.criticalPath.criticalPaths?.length, 1)
+  const bEvidence = gapReport.sections.evidence.items.find((i) => i.text.includes('B 前端'))
+  assert.ok(bEvidence?.text.includes('耗时 20 分钟'))
+  assert.ok(gapReport.sections.evidence.items.every((i) => !i.text.includes('「B 前端」') || i.text.includes('耗时 20 分钟')))
+
+  const partial = buildReport((fx) => {
+    const taskC = fx.bundle.tasksByRun.get('run_r2')!.find((t) => t.id === 'task_c')!
+    taskC.deps = [...taskC.deps, 'ghost_missing_task']
+  })
+  assert.equal(partial.criticalPath.status, 'partial')
+  assert.deepEqual(partial.criticalPath.pathTaskIds, [])
+  assert.equal(partial.criticalPath.lengthSec, null)
+  assert.equal(partial.criticalPath.localPathLengthSec, 30 * 60)
+  assert.deepEqual(partial.criticalPath.localPaths, [['run_r1::task_a']])
+  assert.ok(partial.criticalPath.excludedTaskIds?.includes('run_r2::task_c'))
+  assert.ok(partial.criticalPath.excludedTaskIds?.includes('run_r2::task_d'))
+  assert.ok(partial.sections.causes.items.some((i) => i.confidence === 'unknown' && i.text.includes('局部')))
 })

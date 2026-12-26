@@ -136,19 +136,8 @@ export function resolveOrcaAppDir(override?: string): string {
   return join(home, '.config', 'orca')
 }
 
-export function sanitizeText(raw: unknown, maxLen = 1600): string {
-  if (!raw) return ''
-  let text = String(raw)
-  text = text.replace(
-    /(bearer\s+[a-z0-9._\-]{10,}|sk-[a-z0-9_\-]{12,}|ghp_[a-z0-9]{12,}|gho_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|cookie:\s*[^\n]+|(?:api[_-]?key|secret|access[_-]?token|password)\s*[:=]\s*[^\s,;]+)/gi,
-    '[REDACTED]'
-  )
-  text = text.replace(/\/Users\/[^/\s"'`]+(?:\/[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  text = text.replace(/\/home\/[^/\s"'`]+(?:\/[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  text = text.replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+(?:\\[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  if (text.length > maxLen) return text.slice(0, maxLen) + '…'
-  return text
-}
+import { sanitizeText } from './textSanitize.mjs'
+export { sanitizeText } from './textSanitize.mjs'
 
 export function parseTsSec(v: unknown): number | null {
   if (v === null || v === undefined) return null

@@ -75,6 +75,7 @@ test('requirement detail leads with plain language, shows running blockers and d
   assert.equal(bFix.dispatches[0].isRework, true)
   assert.equal(bFix.dispatches[0].tokensTotal, 10000)
   assert.equal(bFix.dispatches[0].tokensKnown, true)
+  assert.equal(bFix.dispatches[0].provenanceDetail, '独占会话直连本地日志（精确归因）')
   const dDev = detail.tasks.find((t) => t.taskId === 'd_dev')!
   assert.equal(dDev.dispatches[0].ongoing, true)
   assert.equal(dDev.dispatches[0].endTs, null)

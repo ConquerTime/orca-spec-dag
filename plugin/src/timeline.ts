@@ -34,8 +34,7 @@ import {
   type TimedDispatchInput,
   type TimeRange
 } from './timeStats.ts'
-
-const round1 = (v: number): number => Math.round(v * 10) / 10
+import { round1 } from './stats.mjs'
 
 export type TimelineProjectionOpts = {
   dashboard: DashboardPayload

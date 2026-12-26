@@ -4,9 +4,10 @@
 // Only structural metadata and content fingerprints enter the private index; raw evidence
 // text is read on demand, clipped and redacted before returning.
 
-import { createHash } from 'node:crypto'
-import type { LocalDispatchRecord } from './localOrchestration.ts'
-import { parseTsSec, sanitizeText } from './localOrchestration.ts'
+import { parseTsSec, type LocalDispatchRecord } from './localOrchestration.ts'
+import { sanitizeSingleLine } from './textSanitize.mjs'
+import { round3 } from './stats.mjs'
+import { hashId, isDelegateToolName, traceDispatchWindow } from './traceUtils.mjs'
 import type {
   SnapshotCompactionDetail,
   SnapshotEvidenceBindingRow,
@@ -35,36 +36,15 @@ import {
 } from './providerTrace.ts'
 import type { SessionTraceSource, SessionTraceSourceFile, TokenCollectionResult } from './tokenTailer.ts'
 
-const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'circuit_broken', 'abandoned', 'stopped'])
 const MAX_MODEL_ACTIVITY_GAP_SEC = 900
 const DEFAULT_SNIPPET_CHARS = 400
 const MAX_SNIPPET_CHARS = 2000
 const MIN_SNIPPET_CHARS = 40
-const ABSOLUTE_PATH_PATTERNS: RegExp[] = [
-  /file:\/\/[^\s"'`,;)\]]+/gi,
-  /(?<![A-Za-z0-9._-])(?:~|\.{1,2})?\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g,
-  /(?<![A-Za-z0-9._-])\/(?:Users|home|tmp|var|private|opt|etc|root|mnt|Volumes)\/[^\s"'`,;)\]]*/g,
-  /[A-Za-z]:\\[^\s"'`,;)\]]+/g
-]
 
-function hashId(input: string): string {
-  return createHash('sha256').update(input).digest('hex').slice(0, 24)
-}
-
-function round3(value: number): number {
-  return Math.round(value * 1000) / 1000
-}
 
 /** Redact secrets and local absolute paths, then clip to maxLen. Raw text must never reach output. */
 export function sanitizeEvidenceText(raw: unknown, maxLen = 200): string {
-  const source = raw === null || raw === undefined ? '' : String(raw)
-  let text = sanitizeText(source, source.length + 1)
-  for (const pattern of ABSOLUTE_PATH_PATTERNS) {
-    text = text.replace(pattern, '[LOCAL_PATH]')
-  }
-  text = text.replace(/\s+/g, ' ').trim()
-  if (text.length > maxLen) return `${text.slice(0, maxLen)}…`
-  return text
+  return sanitizeSingleLine(raw, maxLen)
 }
 
 export function normalizeSnippetMaxChars(raw: unknown): number {
@@ -87,7 +67,7 @@ function safeErrorClass(raw: unknown, fallback: string): string {
 export function classifyToolFamily(name: string | null | undefined): string {
   const n = String(name ?? '').toLowerCase()
   if (!n) return 'unknown'
-  if (/^(task|agent|subagent|spawn_agent|delegate|delegate_task|dispatch_agent)$/.test(n)) return 'delegate'
+  if (isDelegateToolName(n)) return 'delegate'
   if (n.startsWith('mcp__') || n.startsWith('mcp.') || n.includes('mcp')) return 'mcp'
   if (/(bash|shell|exec|command|terminal|local_shell|powershell)/.test(n)) return 'shell'
   if (/(web_search|web_fetch|fetch|browser|http)/.test(n)) return 'web'
@@ -646,13 +626,6 @@ function parseCodexLine(
   return out
 }
 
-function isDelegateToolName(name: string | null | undefined): boolean {
-  if (!name) return false
-  return (
-    /^(task|agent|subagent|delegate|spawn|spawn_agent|dispatch_agent|delegate_task)$/i.test(name) ||
-    /^delegate[_-]/i.test(name)
-  )
-}
 
 function recordEventId(r: Record<string, unknown>, msg: Record<string, unknown> | null): string | null {
   return optionalId(
@@ -1362,12 +1335,6 @@ function scopeObjectKey(scope: SnapshotResolvedScope, dispatchId: string | null,
   return `${scope.kind}:${scope.label}`
 }
 
-function dispatchWindow(d: LocalDispatchRecord, nowSec: number): { start: number | null; end: number | null } {
-  if (d.startTs === null || !Number.isFinite(d.startTs)) return { start: null, end: null }
-  if (d.endTs !== null && Number.isFinite(d.endTs)) return { start: d.startTs, end: d.endTs }
-  if (!TERMINAL_STATUSES.has(d.status)) return { start: d.startTs, end: Math.max(d.startTs, nowSec) }
-  return { start: d.startTs, end: null }
-}
 
 function buildSessionEntries(opts: TraceBuildContext): Map<string, SessionEntry[]> {
   const { scope, dispatches, tokenResult, windowStart, windowEnd } = opts
@@ -1390,7 +1357,7 @@ function buildSessionEntries(opts: TraceBuildContext): Map<string, SessionEntry[
     if (!sessionId) continue
     const source = opts.traceSources.get(sessionId)
     const provider = metric?.provider || source?.provider || 'unknown'
-    const win = dispatchWindow(d, opts.nowSec)
+    const win = traceDispatchWindow(d, opts.nowSec)
     const exclusive = metric?.provenance === 'exact_exclusive' && (sessionDispatchCount.get(sessionId) ?? 1) <= 1
     push({
       sessionId,

@@ -538,3 +538,42 @@ test('overview rankings switch between duration, tokens, rework, wait, coordinat
   assert.ok(repeated.note.includes('不直接判为浪费'))
   assert.ok((repeated.items[0].note || '').includes('线索'))
 })
+
+test('overview keeps full delivery cycles and averages only deliveries completed inside the window', () => {
+  const fx = sampleFixture()
+  const inWindow = buildOverview({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    range: '1h',
+    timezone: 'UTC',
+    entityKind: 'bot',
+    nowSec: at(10, 45)
+  })
+  // [09:45, 10:45): execution is clipped, delivery runs 09:00–10:30 in full.
+  assert.equal(inWindow.summary.activeSec, 25 * 60)
+  assert.equal(inWindow.requirements[0].deliverySec, 90 * 60)
+  assert.equal(inWindow.requirements[0].deliveryState, 'complete')
+  assert.equal(inWindow.requirements[0].deliveredInWindow, true)
+  assert.equal(inWindow.summary.avgDeliverySec, 90 * 60)
+
+  // [11:00, 12:00): acceptance at 10:30 is outside the window, so the requirement still shows
+  // its full-cycle delivery but no completion sample enters the window average.
+  const outside = buildOverview({
+    dashboard: fx.dashboard,
+    bundle: fx.bundle,
+    tokenResult: fx.tokenResult,
+    ghGraph: null,
+    settings: DEFAULT_SETTINGS,
+    range: '1h',
+    timezone: 'UTC',
+    entityKind: 'bot',
+    nowSec: at(12, 0)
+  })
+  assert.equal(outside.requirements[0].deliverySec, 90 * 60)
+  assert.equal(outside.requirements[0].deliveryState, 'complete')
+  assert.equal(outside.requirements[0].deliveredInWindow, false)
+  assert.equal(outside.summary.avgDeliverySec, null)
+})

@@ -81,6 +81,7 @@ specdag-query sequence   --snapshot <snapshotId> --revision <n> --participant wo
 specdag-query selection  --snapshot <snapshotId> --revision <n> --window-start 1766620000 --window-end 1766623600
 specdag-query evidence   --snapshot <snapshotId> --revision <n> --ref ev-D
 specdag-query report     --snapshot <snapshotId> --revision <n> --question-type 综合复盘
+specdag-query compare    --snapshot <snapshotId> --revision <n> --a-label 优化前 --b-label 优化后 --a-window-start 1766610000 --a-window-end 1766613600 --b-window-start 1766620000 --b-window-end 1766623600
 specdag-query components --home "$HOME"
 specdag-query --version
 ```
@@ -95,7 +96,7 @@ specdag-query --version
 | `waterfall` / `sequence` | 脱敏执行瀑布与协作时序投影；仅创建快照的同一仍打开面板实例可读，独立 CLI 返回未核验空集合与缺口 |
 | `evidence` | 引用对应的必要脱敏片段，或不可提供的原因；独立 CLI 无宿主信任时返回 `status: "denied"` 与缺口，不读取来源日志 |
 | `report` | 结论、耗时、Token、原因、建议、证据六节确定性脱敏报告草稿（`autoApplied: false`、`requiresHumanReview: true`），保留未核验缺口 |
-| `compare`（阶段 4，设计目标） | 两组样本范围、样本数、分布、质量、不可比项及缺失率；尚未实现或验证，不宣称可用 |
+| `compare` | 两组筛选条件、样本范围与纳入/排除原因、分布、质量、不可比项及缺失率；与 Worker `comparison.load` 共用 `comparison.mjs` 内核并以合成样例、模拟宿主与独立 CLI 一致性回归；真实历史分布、真实重开事件源与受控宿主完整点击未验收 |
 
 响应统一携带 `meta`（`snapshotId`、`revision`、`rulesVersion`、`dataVersion`、`dataAt`、`asOf`、`scope`、`tz`）、`kind`、`page`（含 `hasMore` / `nextCursor`）与 `data`；追踪类查询另带 `access`、`gaps`、`coverage`，报告带六节内容与缺口。无记录返回空集合。无权、过期、索引版本不符与缺失分别报告。只持有分析标识不构成授权，呈现给用户的引用不携带访问凭证。独立 CLI 无法核验宿主会话身份，因此不开放 `trace` / `evidence` 正文；仅在宿主/Worker 显式注入可信授权端口时开放，未注入时以未核验/拒绝结构与缺口降级。
 

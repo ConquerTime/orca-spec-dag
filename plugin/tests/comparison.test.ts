@@ -807,3 +807,194 @@ test('comparison quality uses confirmed business-unit acceptance, counts known f
   assert.equal(incomparable.qualityGuard.efficiencyClaimAllowed, false)
   assert.ok(incomparable.qualityGuard.reasons.some((r) => (r.includes('版本') || r.includes('口径')) && r.includes('不能判定为高效')))
 })
+
+test('comparison failed dispatch count uses the same selected window dispatches as rework and usage', () => {
+  const crossFail: ComparisonTaskInput = {
+    taskKey: 'run_x::crossfail',
+    runId: 'run_x',
+    taskId: 'crossfail',
+    title: '跨窗失败派发',
+    status: 'completed',
+    depsCount: 0,
+    taskType: 'core_dev',
+    isRework: false,
+    qualityUnit: unit('u_crossfail', 'passed', 'passed'),
+    dispatches: [
+      dispatch('cf-in', { startSec: BASE, durationSec: 100, tokens: 1000, status: 'completed' }),
+      dispatch('cf-out', { startSec: BASE + 1000, durationSec: 100, tokens: 1000, status: 'failed' })
+    ]
+  }
+  const bounded = buildComparison({
+    groupA: {
+      label: '窗内',
+      filter: emptyFilter({ windowStart: BASE - 10, windowEnd: BASE + 500, taskKeys: ['run_x::crossfail'] }) as never
+    },
+    groupB: { label: '空组', filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never },
+    tasks: [crossFail],
+    nowSec: BASE + 4000
+  })
+  assert.equal(bounded.groups.A.sampleCount, 1)
+  assert.equal(bounded.groups.A.samples[0].failedDispatchCount, 0)
+  assert.equal(bounded.groups.A.failedDispatches, 0)
+
+  const full = buildComparison({
+    groupA: { label: '全量', filter: emptyFilter({ taskKeys: ['run_x::crossfail'] }) as never },
+    groupB: { label: '空组', filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never },
+    tasks: [crossFail],
+    nowSec: BASE + 4000
+  })
+  assert.equal(full.groups.A.samples[0].failedDispatchCount, 1)
+  assert.equal(full.groups.A.failedDispatches, 1)
+})
+
+test('quality guard descriptions match the actual duration comparison and align reopen-unknown with efficiencyClaimAllowed', () => {
+  const mkGroup = (prefix: string, durationSec: number, status: string, reopened: 'reopened' | 'none' | 'unknown') => {
+    const model = prefix === 'run_a' ? 'claude-m' : 'codex-m'
+    const agent = prefix === 'run_a' ? 'claude' : 'codex'
+    return task(`${prefix}::${prefix}${durationSec}`, {
+      durationSec,
+      tokens: 1000,
+      status,
+      qualityUnit:
+        status === 'failed'
+          ? unit(`u_${prefix}${durationSec}`, 'failed', 'failed_first', reopened)
+          : unit(`u_${prefix}${durationSec}`, 'passed', 'passed', reopened),
+      dispatches: [
+        dispatch(`${prefix}-${durationSec}`, {
+          startSec: BASE,
+          durationSec,
+          tokens: 1000,
+          status,
+          model,
+          agent
+        })
+      ]
+    })
+  }
+
+  // Candidate B is slower (1500s vs 600s median) and has a quality regression: the reason must not claim B is shorter.
+  const slower = buildComparison({
+    groupA: { label: '基线', filter: emptyFilter({ models: ['claude-m'] }) as never },
+    groupB: { label: '候选', filter: emptyFilter({ models: ['codex-m'] }) as never },
+    tasks: [
+      mkGroup('run_a', 300, 'completed', 'none'),
+      { ...mkGroup('run_a', 600, 'completed', 'none'), taskKey: 'run_a::a600' },
+      { ...mkGroup('run_a', 900, 'completed', 'none'), taskKey: 'run_a::a900' },
+      { ...mkGroup('run_b', 1200, 'failed', 'none'), taskKey: 'run_b::b1200' },
+      { ...mkGroup('run_b', 1500, 'failed', 'none'), taskKey: 'run_b::b1500' },
+      { ...mkGroup('run_b', 1800, 'failed', 'none'), taskKey: 'run_b::b1800' }
+    ],
+    nowSec: BASE + 5000
+  })
+  const slowerGuard = slower.qualityGuard
+  assert.equal(slowerGuard.fasterGroup, 'A')
+  assert.equal(slowerGuard.candidateFaster, false)
+  assert.equal(slowerGuard.efficiencyClaimAllowed, false)
+  assert.ok(slowerGuard.qualityRegressions.length > 0)
+  assert.equal(slowerGuard.reasons.some((r) => r.includes('更短')), false)
+  assert.ok(slowerGuard.reasons.some((r) => r.includes('未观察到候选组（B）实际历时中位数下降')))
+  assert.ok(slowerGuard.reasons.some((r) => r.includes('失败率上升') && r.includes('不能判定为高效')))
+  assert.equal(slower.report.markdown.includes('候选组（B）实际历时中位数更短'), false)
+  assert.ok(slower.report.conclusion.some((c) => c.text.includes('未观察到候选组（B）实际历时中位数下降')))
+
+  // Equal medians with a quality regression also never describe B as shorter.
+  const tie = buildComparison({
+    groupA: { label: '基线', filter: emptyFilter({ models: ['claude-m'] }) as never },
+    groupB: { label: '候选', filter: emptyFilter({ models: ['codex-m'] }) as never },
+    tasks: [
+      mkGroup('run_a', 600, 'completed', 'none'),
+      { ...mkGroup('run_a', 1200, 'completed', 'none'), taskKey: 'run_a::a1200' },
+      { ...mkGroup('run_a', 1800, 'completed', 'none'), taskKey: 'run_a::a1800' },
+      mkGroup('run_b', 600, 'completed', 'none'),
+      { ...mkGroup('run_b', 1200, 'failed', 'none'), taskKey: 'run_b::b1200' },
+      { ...mkGroup('run_b', 1800, 'completed', 'none'), taskKey: 'run_b::b1800' }
+    ],
+    nowSec: BASE + 5000
+  })
+  assert.equal(tie.qualityGuard.fasterGroup, null)
+  assert.equal(tie.qualityGuard.efficiencyClaimAllowed, false)
+  assert.equal(tie.qualityGuard.reasons.some((r) => r.includes('更短')), false)
+  assert.ok(tie.qualityGuard.qualityRegressions.some((r) => r.includes('失败率上升')))
+
+  // Clean eligible comparison with known reopen records allows the descriptive efficiency claim.
+  const eligibleA = [
+    mkGroup('run_a', 600, 'completed', 'none'),
+    { ...mkGroup('run_a', 1200, 'completed', 'none'), taskKey: 'run_a::a1200' },
+    { ...mkGroup('run_a', 1800, 'completed', 'none'), taskKey: 'run_a::a1800' }
+  ]
+  const eligibleB = [
+    mkGroup('run_b', 300, 'completed', 'none'),
+    { ...mkGroup('run_b', 600, 'completed', 'none'), taskKey: 'run_b::b600' },
+    { ...mkGroup('run_b', 900, 'completed', 'none'), taskKey: 'run_b::b900' }
+  ]
+  const eligible = buildComparison({
+    groupA: { label: '优化前', filter: emptyFilter({ models: ['claude-m'] }) as never },
+    groupB: { label: '优化后', filter: emptyFilter({ models: ['codex-m'] }) as never },
+    tasks: [...eligibleA, ...eligibleB],
+    nowSec: BASE + 5000
+  })
+  assert.equal(eligible.qualityGuard.efficiencyClaimAllowed, true)
+  assert.equal(eligible.qualityGuard.reasons.length, 0)
+
+  // If any business unit has unknown reopen status, the same comparison cannot claim efficiency.
+  const unknownReopenB = eligibleB.map((t, i) =>
+    i === 1 ? { ...t, qualityUnit: unit('u_run_b600', 'passed', 'passed', 'unknown') } : t
+  )
+  const blocked = buildComparison({
+    groupA: { label: '优化前', filter: emptyFilter({ models: ['claude-m'] }) as never },
+    groupB: { label: '优化后', filter: emptyFilter({ models: ['codex-m'] }) as never },
+    tasks: [...eligibleA, ...unknownReopenB],
+    nowSec: BASE + 5000
+  })
+  assert.equal(blocked.qualityGuard.efficiencyClaimAllowed, false)
+  assert.ok(blocked.qualityGuard.reasons.some((r) => r.includes('重开') && r.includes('不能判定为高效')))
+  assert.ok(blocked.qualityGuard.note.includes('重开未知'))
+})
+
+test('comparison redacts cross-platform local paths and secrets while preserving URLs, model IDs and task keys', () => {
+  const url = 'https://github.com/acme/alpha/issues/100'
+  const t = task('run_x::p1', {
+    title: url + ' 实现 /Users/张三/我的 项目/密钥.txt D:\\work\\客户 数据\\app.env ~/repo file:///srv/我的 项目/x.txt sk-1234567890abcdefghij Bearer super-secret-token-123',
+    dispatches: [
+      dispatch('p1-d', {
+        startSec: BASE,
+        durationSec: 600,
+        tokens: 1000,
+        model: 'deepseek/provider-model-1',
+        agent: 'omp',
+        status: 'failed'
+      })
+    ]
+  })
+  const payload = buildComparison({
+    groupA: { label: 'repo1::/work/alpha 优化前 /Users/alice/我的 项目/plan.txt', filter: emptyFilter({ models: ['deepseek/provider-model-1'] }) as never },
+    groupB: { label: '优化后', filter: emptyFilter({ taskKeys: ['run_x::none'] }) as never },
+    tasks: [t],
+    nowSec: BASE + 5000,
+    projectLabel: url + ' /Users/alice/我的 项目/plan.txt'
+  })
+  const serialized = JSON.stringify(payload)
+  for (const fragment of [
+    '/Users/张三',
+    '我的 项目/密钥',
+    'D:\\work',
+    '客户 数据',
+    '~/repo',
+    'file:///srv',
+    'sk-1234567890abcdefghij',
+    'super-secret-token-123',
+    '/Users/alice'
+  ]) {
+    assert.equal(serialized.includes(fragment), false, `不得泄露 ${fragment}`)
+  }
+  const sampleTitle = payload.groups.A.samples[0].title
+  assert.ok(sampleTitle.includes('[LOCAL_PATH]'))
+  assert.ok(sampleTitle.includes('[REDACTED]'))
+  assert.ok(sampleTitle.includes(url))
+  assert.ok(payload.groups.A.label.includes('[LOCAL_PATH]'))
+  assert.ok(payload.groups.A.label.includes('repo1::/work/alpha'))
+  assert.ok(payload.ai.summary.includes(url))
+  assert.equal(payload.available.tasks[0].taskKey, 'run_x::p1')
+  assert.equal(payload.groups.A.samples[0].models[0], 'deepseek/provider-model-1')
+  assert.ok(payload.report.markdown.includes('deepseek/provider-model-1'))
+})

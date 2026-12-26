@@ -21,8 +21,8 @@ import type {
 import { emptyTokenBucket } from './tokenTailer.ts'
 import { unionSeconds, type TimeRange } from './timeStats.ts'
 import { sanitizeEvidenceText } from './traceEvidence.ts'
-
-const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'circuit_broken', 'abandoned', 'stopped'])
+import { round3 } from './stats.mjs'
+import { traceDispatchWindow } from './traceUtils.mjs'
 
 export type WaterfallDispatchInput = {
   dispatchId: string
@@ -82,7 +82,6 @@ type UsageEvent = {
   cacheWrite: number
 }
 
-const round3 = (v: number): number => Math.round(v * 1000) / 1000
 
 function emptyWaterfallTokens(): SnapshotWaterfallTokens {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, turns: 0 }
@@ -319,14 +318,6 @@ function traceRowGeometry(ev: SnapshotTraceEvent): {
   return { state: 'unknown', start: null, end: null, at: null, durationSec: null }
 }
 
-function dispatchWindow(d: WaterfallDispatchInput, nowSec: number): { start: number | null; end: number | null } {
-  if (typeof d.startTs !== 'number' || !Number.isFinite(d.startTs)) return { start: null, end: null }
-  const start = d.startTs
-  if (typeof d.endTs === 'number' && Number.isFinite(d.endTs)) return { start, end: d.endTs }
-  const status = String(d.status ?? '').trim().toLowerCase()
-  if (status && TERMINAL_STATUSES.has(status)) return { start, end: null }
-  return { start, end: Math.max(start, nowSec) }
-}
 
 function compareRows(a: SnapshotWaterfallRow, b: SnapshotWaterfallRow): number {
   const dispatchRank = (d: string | null) => d ?? ''
@@ -585,7 +576,7 @@ export function buildWaterfallView(input: WaterfallBuildInput): WaterfallBuildRe
     const s = sessionByDispatch.get(d.dispatchId)
     const sessionId = d.sessionId ?? s?.sessionId ?? root.sessionId
     const provider = d.provider ?? s?.provider ?? root.provider
-    const win = dispatchWindow(d, nowSec)
+    const win = traceDispatchWindow(d, nowSec)
     let state: SnapshotWaterfallRowState = 'unknown'
     let durationSec: number | null = null
     if (win.start !== null && win.end !== null && win.end >= win.start) {
@@ -722,7 +713,7 @@ export function buildWaterfallView(input: WaterfallBuildInput): WaterfallBuildRe
   // Observed activity gaps inside each dispatch window become explicit wait rows.
   for (const d of input.dispatches) {
     const rootId = rootIdForDispatch(d.dispatchId, d.sessionId ?? sessionByDispatch.get(d.dispatchId)?.sessionId ?? null)
-    const win = dispatchWindow(d, nowSec)
+    const win = traceDispatchWindow(d, nowSec)
     if (win.start === null || win.end === null || win.end <= win.start) continue
     const dispatchRows = rows.filter((r) => r.dispatchId === d.dispatchId)
     // Only infer wait gaps when at least one observed activity interval exists; point-only or

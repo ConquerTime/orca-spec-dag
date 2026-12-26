@@ -1277,3 +1277,41 @@ test('projectTimeline unions overlapping rework, separates review/sync/unknown a
   assert.equal(fixNode.metrics.reworkSec, 600)
   assert.equal(fixNode.metrics.reviewSec, 0)
 })
+
+test('window clipping keeps full delivery, processing and orchestration cycles while clipping window investment', () => {
+  const at = (h: number, m: number) => Date.UTC(2026, 11, 25, h, m) / 1000
+  const iso = (s: number) => new Date(s * 1000).toISOString()
+  const base = {
+    scope: 'requirement' as const,
+    evidence: { proposedAt: iso(at(9, 0)), processingStartedAt: iso(at(9, 5)), acceptedAt: iso(at(10, 30)) },
+    runCreatedAts: [iso(at(9, 10))],
+    dispatches: [
+      { dispatchId: 'a', status: 'completed', startTs: at(9, 15), endTs: at(9, 45), dispatchedAt: 'x', completedAt: 'y' },
+      { dispatchId: 'b', status: 'completed', startTs: at(9, 15), endTs: at(9, 35), dispatchedAt: 'x', completedAt: 'y' },
+      { dispatchId: 'c', status: 'completed', startTs: at(9, 45), endTs: at(10, 0), dispatchedAt: 'x', completedAt: 'y' },
+      { dispatchId: 'd', status: 'completed', startTs: at(10, 0), endTs: at(10, 10), dispatchedAt: 'x', completedAt: 'y' }
+    ],
+    nowSec: at(10, 45)
+  }
+  // [09:45, 10:45): only C/D executions overlap the window.
+  const clipped = computeRequirementDurations({ ...base, windowStart: at(9, 45), windowEnd: at(10, 45) })
+  assert.equal(clipped.durations.delivery.durationSec, 90 * 60)
+  assert.equal(clipped.durations.processing.durationSec, 65 * 60)
+  assert.equal(clipped.durations.orchestration.durationSec, 60 * 60)
+  assert.equal(clipped.durations.execution.durationSec, 25 * 60)
+  assert.equal(clipped.dispatch.activeSec, 25 * 60)
+  assert.equal(clipped.dispatch.cumulativeSec, 25 * 60)
+
+  // [10:35, 11:00): no execution overlaps, yet the completed delivery keeps its full cycle.
+  const afterWindow = computeRequirementDurations({
+    ...base,
+    nowSec: at(11, 0),
+    windowStart: at(10, 35),
+    windowEnd: at(11, 0)
+  })
+  assert.equal(afterWindow.durations.delivery.durationSec, 90 * 60)
+  assert.equal(afterWindow.durations.delivery.state, 'complete')
+  assert.equal(afterWindow.durations.processing.durationSec, 65 * 60)
+  assert.equal(afterWindow.durations.orchestration.durationSec, 60 * 60)
+  assert.equal(afterWindow.durations.execution.durationSec, 0)
+})

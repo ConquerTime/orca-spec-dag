@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert'
 import { test } from 'orca/testing'
 import type { LocalDispatchRecord, LocalRunsBundle, LocalRunRecord, LocalTaskRecord } from '../src/localOrchestration.ts'
 import { buildCoordinatorWindows, computeCoordinatorLedger } from '../src/coordinatorUsage.ts'
-import { emptyTokenBucket, type TokenCollectionResult } from '../src/tokenTailer.ts'
+import { emptyTokenBucket, sumTokenEvents, type TokenCollectionResult } from '../src/tokenTailer.ts'
 
 const at = (h: number, m: number) => Date.UTC(2026, 11, 25, h, m) / 1000
 const iso = (s: number) => new Date(s * 1000).toISOString()
@@ -260,4 +260,72 @@ test('coordinator ledger separates Worker and coordinator, dedupes cross-Run ove
   assert.equal(r1Only.runs.length, 1)
   assert.equal(r1Only.unidentifiable.total, 0)
   assert.equal(r1Only.sharePct, 50)
+})
+
+test('bounded coordinator windows exclude untimed events and record a gap while full bills keep them', () => {
+  const mk = (t: number | null, input: number) => ({
+    key: `ev-${t ?? 'none'}-${input}`,
+    t,
+    model: 'c1',
+    input,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0
+  })
+  const events = [mk(1500, 300), mk(2500, 200), mk(null, 700)]
+  const tokenResult: TokenCollectionResult = {
+    byDispatch: new Map(),
+    byCoordinatorSessionRun: new Map([
+      [
+        'r1:s-coord',
+        {
+          sessionId: 's-coord',
+          provider: 'claude',
+          model: 'c1',
+          provenance: 'interval_approx' as const,
+          bucket: sumTokenEvents(events),
+          events,
+          runId: 'r1',
+          startTs: 1000,
+          endTs: 3000,
+          extendedToAsOf: false
+        }
+      ]
+    ]),
+    coordinatorWindows: [
+      { runId: 'r1', sessionId: 's-coord', startTs: 1000, endTs: 3000, extendedToAsOf: false, gapReason: null }
+    ],
+    coordinatorPending: [],
+    coordinatorWindowGaps: [],
+    coveragePct: 100,
+    cacheHits: 0,
+    totalSessions: 1,
+    collectedAt: '2026-12-25T10:00:00Z'
+  }
+
+  const bounded = computeCoordinatorLedger(tokenResult, {
+    runIds: ['r1'],
+    workerTotal: 0,
+    asOf: 4000,
+    windowStart: 1000,
+    windowEnd: 2000
+  })
+  assert.equal(bounded.bucket.total, 300)
+  assert.equal(bounded.runs[0].bucket.total, 300)
+  assert.equal(bounded.runs[0].events, 1)
+  assert.equal(bounded.unidentifiable.total, 0)
+  const untimedGap = bounded.gaps.find((g) => g.reason === 'missing_event_time')
+  assert.ok(untimedGap)
+  assert.equal(untimedGap?.events, 1)
+  assert.equal(untimedGap?.tokens, 700)
+  assert.equal(bounded.status, 'partial')
+
+  const unbounded = computeCoordinatorLedger(tokenResult, {
+    runIds: ['r1'],
+    workerTotal: 0,
+    asOf: 4000
+  })
+  assert.equal(unbounded.bucket.total, 1200)
+  assert.equal(unbounded.runs[0].bucket.total, 1200)
+  assert.equal(unbounded.status, 'ok')
 })

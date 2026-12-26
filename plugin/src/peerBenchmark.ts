@@ -13,7 +13,9 @@ import type {
   PeerSampleExclusion,
   StepCategory
 } from './protocol.ts'
-import { normalizeDispatchTime, toTimedDispatchInput } from './timeStats.ts'
+import { dispatchOverlapsWindow, normalizeDispatchTime, toTimedDispatchInput } from './timeStats.ts'
+import { median, normalizeCompletionCondition, p90, round1 } from './stats.mjs'
+export { median, normalizeCompletionCondition, p90 }
 import type { TokenCollectionResult } from './tokenTailer.ts'
 import { computeTimelineTokenUsage } from './tokenUsage.ts'
 
@@ -33,7 +35,6 @@ export const PEER_TASK_TYPE_LABELS: Record<StepCategory, string> = {
   unclassified: '未分类'
 }
 
-const round1 = (v: number): number => Math.round(v * 10) / 10
 
 export type PeerBenchmarkTaskInput = {
   specKey: string | null
@@ -59,45 +60,6 @@ export type PeerBenchmarkBuildInput = {
   pendingEvents: number
 }
 
-export function median(values: number[]): number | null {
-  if (values.length === 0) return null
-  const s = [...values].sort((a, b) => a - b)
-  const mid = Math.floor(s.length / 2)
-  const raw = s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid]
-  return round1(raw)
-}
-
-/** P90 = ascending item at 1-based rank ceil(0.9 × n). */
-export function p90(values: number[]): number | null {
-  if (values.length === 0) return null
-  const s = [...values].sort((a, b) => a - b)
-  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(0.9 * s.length) - 1))
-  return s[idx]
-}
-
-export function normalizeCompletionCondition(status: string): string {
-  const s = (status || '').trim().toLowerCase()
-  if (!s) return 'unknown'
-  if (s === 'completed' || s === 'complete' || s === 'done' || s === 'success' || s === 'succeeded') return 'completed'
-  if (s === 'failed' || s === 'error' || s === 'cancelled' || s === 'canceled' || s === 'aborted' || s === 'timed_out' || s === 'timeout') {
-    return 'failed'
-  }
-  if (s === 'in_progress' || s === 'running' || s === 'dispatched' || s === 'working') return 'in_progress'
-  return s
-}
-
-function dispatchOverlapsWindow(
-  d: { start: number | null; end: number | null; ongoing?: boolean },
-  ws: number | null,
-  we: number | null,
-  nowSec: number
-): boolean {
-  if (ws === null && we === null) return true
-  if (d.start === null) return false
-  const end = d.end !== null ? d.end : nowSec
-  if (end <= d.start) return false
-  return (ws === null || end > ws) && (we === null || d.start < we)
-}
 
 type EvaluatedTask = {
   key: string

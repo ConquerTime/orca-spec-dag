@@ -79,7 +79,17 @@ function seedComparisonEnv(root: string) {
   insRun.run('run_r2', 'Alpha R2 candidate', 'sess-coord', iso(at(10, 0)), iso(at(10, 30)))
 
   const defs: SeedDef[] = [
-    { runId: 'run_r1', taskId: 'task_a1', dispatchId: 'ctx_a1', title: '#101@dev 基线任务一', status: 'completed', start: at(9, 15), end: at(9, 25), tokens: 1000 },
+    {
+      runId: 'run_r1',
+      taskId: 'task_a1',
+      dispatchId: 'ctx_a1',
+      title:
+        '#101@dev 基线任务一 https://github.com/acme/alpha/issues/100 /Users/张三/我的 项目/secret.txt D:\\work\\客户 数据\\app.env ~/repo sk-1234567890abcdefghij',
+      status: 'completed',
+      start: at(9, 15),
+      end: at(9, 25),
+      tokens: 1000
+    },
     { runId: 'run_r1', taskId: 'task_a2', dispatchId: 'ctx_a2', title: '#101@dev 基线任务二', status: 'completed', start: at(9, 15), end: at(9, 35), tokens: 2000 },
     { runId: 'run_r1', taskId: 'task_a3', dispatchId: 'ctx_a3', title: '#101@dev 基线任务三', status: 'completed', start: at(9, 15), end: at(9, 45), tokens: 3000 },
     { runId: 'run_r1', taskId: 'task_a_acc', title: '#101@accept 验收', status: 'completed', start: at(9, 46), end: at(9, 49), tokens: null },
@@ -449,6 +459,15 @@ test('worker comparison.load and CLI compare agree on window clipping, unaccepte
     assert.ok(payload.available.tasks.some((t) => t.taskKey === 'run_r1::task_a1' && t.taskType === 'core_dev'))
     assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') < 500 * 1024)
     assert.equal(analysisCalls.length, 0)
+    // 跨平台路径/中文空格路径与密钥在 Worker 对比结果中脱敏，普通 URL 与 taskKey 保持不变。
+    const serialized = JSON.stringify(payload)
+    for (const fragment of ['/Users/张三', '我的 项目/secret', 'D:\\work', '客户 数据', '~/repo', 'sk-1234567890abcdefghij']) {
+      assert.equal(serialized.includes(fragment), false, `worker 对比不得泄露 ${fragment}`)
+    }
+    const sampleA1 = payload.groups.A.samples.find((s) => s.taskKey === 'run_r1::task_a1')!
+    assert.ok(sampleA1.title.includes('[LOCAL_PATH]'))
+    assert.ok(sampleA1.title.includes('https://github.com/acme/alpha/issues/100'))
+    assert.equal(sampleA1.taskKey, 'run_r1::task_a1')
 
     // 跨窗同一派发两次用量：按事件裁剪到各自时段，不能在两边各计全量。
     const crossInput: ComparisonLoadInput = {
@@ -531,6 +550,10 @@ test('worker comparison.load and CLI compare agree on window clipping, unaccepte
       '--b-model', 'claude-m'
     ])
     assert.deepEqual(compareNumbers(cliMain), compareNumbers(payload))
+    const cliMainRaw = JSON.stringify(cliMain)
+    for (const fragment of ['/Users/张三', '我的 项目/secret', 'D:\\work', '客户 数据', '~/repo', 'sk-1234567890abcdefghij']) {
+      assert.equal(cliMainRaw.includes(fragment), false, `CLI compare 不得泄露 ${fragment}`)
+    }
 
     const cliCross = await runCompare([
       '--a-label', '前半窗',
