@@ -3,6 +3,13 @@ import { fmtAbsTs, fmtTok, tokenBreakdownText } from '../../lib/format'
 import { dashboardActions, useDashboardStore } from '../../store/useDashboardStore'
 import { Icon } from '../icons/Icon'
 
+function pricingReasonLabel(code: string | null): string {
+  if (code === 'cache_write_ttl_unconfirmed') return '缓存写期限未确认'
+  if (code === 'price_incomplete') return '分项价格不全'
+  if (code === 'mixed_unpriced') return '多项缺价'
+  return '未核实价格'
+}
+
 function markerCounts(data: SnapshotSelectionData): { compactions: number; errors: number; tools: number } {
   let compactions = 0
   let errors = 0
@@ -23,6 +30,14 @@ export default function SelectionPanel() {
   const counts = data ? markerCounts(data) : { compactions: 0, errors: 0, tools: 0 }
   const peak = data?.peak ?? null
   const pricing = data?.pricing ?? null
+  const pricedTurns = pricing?.pricedTurns ?? 0
+  const partialModels = pricing?.partialModels ?? []
+  const unpricedModels = pricing?.unpricedModels ?? []
+  const hasPriced = pricedTurns > 0
+  const uncoveredText =
+    pricing && pricing.uncoveredTurns > 0
+      ? ` · 未覆盖 ${pricing.uncoveredTurns} 轮 / ${fmtTok(pricing.uncoveredTokens)} Token`
+      : ''
   return (
     <div className="tl-sel-panel" data-tl-selection-panel="1" data-tl-selection-window={`${sel.start}-${sel.end}`}>
       <div className="tl-sel-head">
@@ -110,20 +125,27 @@ export default function SelectionPanel() {
             data-tl-pricing-source={pricing?.source ?? ''}
             data-tl-pricing-verified-at={pricing?.verifiedAt ?? ''}
             data-tl-pricing-reference-estimate={pricing?.referenceEstimate ? '1' : '0'}
+            data-tl-price-priced-turns={pricedTurns}
+            data-tl-price-uncovered-turns={pricing?.uncoveredTurns ?? 0}
+            data-tl-price-uncovered-tokens={pricing?.uncoveredTokens ?? 0}
           >
-            <span className="k">已定价小计</span>
+            <span className="k">{hasPriced && partialModels.length > 0 ? '部分已定价小计' : '已定价小计'}</span>
             <span className="v" data-tl-price-subtotal={pricing?.pricedSubtotal ?? 0}>
-              {pricing ? `${pricing.currency} ${pricing.pricedSubtotal}` : '—'}
+              {pricing
+                ? hasPriced
+                  ? `${pricing.currency} ${pricing.pricedSubtotal}`
+                  : '—（无可计价轮次）'
+                : '—'}
             </span>
             <span className="s" title={`${pricing?.sourceUrl ?? ''}\n${pricing?.basis ?? ''}`}>
               {pricing
                 ? `来源：${pricing.source}（${pricing.catalogVersion}，${
                     pricing.effectiveFrom ? `生效 ${pricing.effectiveFrom}` : `核验 ${pricing.verifiedAt}`
                   }${pricing.referenceEstimate ? '，参考估算' : ''}）${
-                    pricing.unpricedModels.length > 0
-                      ? ` · 缺价 ${pricing.unpricedModels.join('、')}（未覆盖 ${fmtTok(pricing.uncoveredTokens)} Token）`
-                      : ''
-                  }`
+                    partialModels.length > 0 ? ` · 部分覆盖 ${partialModels.join('、')}` : ''
+                  }${
+                    unpricedModels.length > 0 ? ` · 缺价 ${unpricedModels.join('、')}` : ''
+                  }${uncoveredText}`
                 : '—'}
             </span>
           </div>
@@ -158,31 +180,41 @@ export default function SelectionPanel() {
       ) : null}
       {data && pricing && pricing.models.length > 0 ? (
         <div className="tl-sel-models" data-tl-pricing-models="1">
-          {pricing.models.map((m) => (
-            <span
-              key={m.model}
-              className={`tl-sel-model${m.priced ? '' : ' unpriced'}`}
-              data-tl-price-model={m.model}
-              data-tl-price-model-priced={m.priced ? '1' : '0'}
-              title={
-                m.priced
-                  ? `${m.model} · 输入 ${m.tokens.input} / 输出 ${m.tokens.output} / 缓存读 ${m.tokens.cacheRead} / 缓存写 ${m.tokens.cacheWrite} · ${m.cost} ${m.currency} · ${m.source}（${m.effectiveFrom ? `生效 ${m.effectiveFrom}` : `核验 ${m.verifiedAt}`}${m.referenceEstimate ? '，参考估算' : ''}）· ${m.basis ?? ''}`
-                  : `${m.model} · 缺价（${
-                      m.reason === 'cache_write_ttl_unconfirmed'
-                        ? '缓存写期限未确认'
-                        : m.reason === 'price_incomplete'
-                          ? '分项价格不全'
-                          : '未核实价格'
-                    }），不计入已定价小计 · 未覆盖 ${m.tokens.total} Token${
-                      m.unitPrices?.cacheWrite5m != null || m.unitPrices?.cacheWrite1h != null
-                        ? ` · 5 分钟写 ${m.unitPrices.cacheWrite5m ?? '—'}/1 小时写 ${m.unitPrices.cacheWrite1h ?? '—'}（需期限）`
-                        : ''
-                    } · ${m.source ?? ''}（${m.effectiveFrom ? `生效 ${m.effectiveFrom}` : `核验 ${m.verifiedAt ?? '未知'}`}${m.referenceEstimate ? '，参考估算' : ''}）`
-              }
-            >
-              {m.model} {fmtTok(m.tokens.total)} · {m.priced ? `${m.currency} ${m.cost}` : '缺价'}
-            </span>
-          ))}
+          {pricing.models.map((m) => {
+            const isPartial = m.partiallyPriced || (m.pricedTurns > 0 && !m.priced)
+            const reasonText = pricingReasonLabel(m.reason)
+            const title = m.priced
+              ? `${m.model} · 输入 ${m.tokens.input} / 输出 ${m.tokens.output} / 缓存读 ${m.tokens.cacheRead} / 缓存写 ${m.tokens.cacheWrite} · ${m.cost} ${m.currency} · ${m.source}（${m.effectiveFrom ? `生效 ${m.effectiveFrom}` : `核验 ${m.verifiedAt}`}${m.referenceEstimate ? '，参考估算' : ''}）· ${m.basis ?? ''}`
+              : `${m.model} · ${
+                  isPartial
+                    ? `部分已定价 ${m.currency} ${m.cost}（${reasonText}）`
+                    : `缺价（${reasonText}）`
+                } · 未覆盖 ${m.uncoveredTurns} 轮 / ${m.uncoveredTokens} Token${
+                  m.unitPrices?.cacheWrite5m != null || m.unitPrices?.cacheWrite1h != null
+                    ? ` · 5 分钟写 ${m.unitPrices.cacheWrite5m ?? '—'}/1 小时写 ${m.unitPrices.cacheWrite1h ?? '—'}（需期限）`
+                    : ''
+                } · ${m.source ?? ''}（${m.effectiveFrom ? `生效 ${m.effectiveFrom}` : `核验 ${m.verifiedAt ?? '未知'}`}${m.referenceEstimate ? '，参考估算' : ''}）`
+            return (
+              <span
+                key={m.model}
+                className={`tl-sel-model${m.priced ? '' : isPartial ? ' partial' : ' unpriced'}`}
+                data-tl-price-model={m.model}
+                data-tl-price-model-priced={m.priced ? '1' : '0'}
+                data-tl-price-model-partial={isPartial ? '1' : '0'}
+                data-tl-price-model-cost={m.cost ?? ''}
+                data-tl-price-model-uncovered-turns={m.uncoveredTurns}
+                data-tl-price-model-uncovered-tokens={m.uncoveredTokens}
+                title={title}
+              >
+                {m.model} {fmtTok(m.tokens.total)} ·{' '}
+                {m.priced
+                  ? `${m.currency} ${m.cost}`
+                  : isPartial
+                    ? `部分已定价 ${m.currency} ${m.cost}`
+                    : '缺价'}
+              </span>
+            )
+          })}
         </div>
       ) : null}
       {data && (data.background.usage.length > 0 || data.background.trace.length > 0) ? (

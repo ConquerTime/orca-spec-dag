@@ -319,6 +319,23 @@ test('selection pricing stays identical across Worker, read-only CLI and report 
           },
           content: []
         }
+      },
+      {
+        type: 'assistant',
+        requestId: 'req-price-opus45-ttl',
+        timestamp: env.iso(env.at(9, 43, 15)),
+        message: {
+          id: 'm-price-opus45-ttl',
+          model: 'claude-opus-4-5',
+          role: 'assistant',
+          usage: {
+            input_tokens: 500_000,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 100_000
+          },
+          content: []
+        }
       }
     ]
       .map((l) => JSON.stringify(l))
@@ -343,7 +360,9 @@ test('selection pricing stays identical across Worker, read-only CLI and report 
       dispatchId: 'ctx_claude',
       granularity: 'events'
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotSelectionData>
-    assert.equal(query.data.usage.total, 3_400_000)
+    // 1.3M complete + 0.6M same-model TTL-unknown + 1.0M unknown suffix + 1.1M TTL-unknown = 4.0M.
+    assert.equal(query.data.usage.total, 4_000_000)
+    assert.equal(query.data.usage.turns, 4)
     const pricing = query.data.pricing
     assert.equal(pricing.currency, 'USD')
     assert.equal(pricing.sourceUrl, 'https://platform.claude.com/docs/en/about-claude/pricing')
@@ -351,15 +370,25 @@ test('selection pricing stays identical across Worker, read-only CLI and report 
     assert.equal(pricing.verifiedAt, '2026-12-26')
     assert.equal(pricing.referenceEstimate, true)
     assert.ok(pricing.basis.includes('标准'))
-    // Fixed expected amount: Opus 4.5 1M input ($5) + 0.1M output ($2.5) + 0.2M cache read ($0.1) = $7.6.
+    // Fixed expected amount: the complete Opus 4.5 event is $7.6; the same-model TTL-unknown event
+    // must not cancel it, and only that incomplete event is uncovered.
     assert.equal(pricing.pricedSubtotal, 7.6)
-    assert.deepEqual(pricing.pricedModels, ['claude-opus-4-5'])
+    assert.equal(pricing.pricedTurns, 1)
+    assert.deepEqual(pricing.pricedModels, [])
+    assert.deepEqual(pricing.partialModels, ['claude-opus-4-5'])
     assert.deepEqual(pricing.unpricedModels, ['claude-sonnet-4-5', 'claude-opus-4-5-unknown'])
-    assert.equal(pricing.uncoveredTokens, 2_100_000)
-    assert.equal(pricing.uncoveredTurns, 2)
+    assert.equal(pricing.uncoveredTokens, 2_700_000)
+    assert.equal(pricing.uncoveredTurns, 3)
     const opus45 = pricing.models.find((m) => m.model === 'claude-opus-4-5')!
-    assert.equal(opus45.priced, true)
+    assert.equal(opus45.priced, false)
+    assert.equal(opus45.partiallyPriced, true)
     assert.equal(opus45.cost, 7.6)
+    assert.equal(opus45.tokens.total, 1_900_000)
+    assert.equal(opus45.pricedTurns, 1)
+    assert.equal(opus45.uncoveredTurns, 1)
+    assert.equal(opus45.uncoveredTokens, 600_000)
+    assert.equal(opus45.reason, 'cache_write_ttl_unconfirmed')
+    assert.deepEqual(opus45.uncoveredReasons, ['cache_write_ttl_unconfirmed'])
     assert.equal(opus45.effectiveFrom, null)
     assert.equal(opus45.verifiedAt, '2026-12-26')
     assert.equal(opus45.referenceEstimate, true)
@@ -407,6 +436,8 @@ test('selection pricing stays identical across Worker, read-only CLI and report 
     assert.ok(reportText.includes('缓存写期限未确认'))
     assert.ok(reportResp.data.markdown.includes('7.6'))
     assert.ok(reportResp.data.markdown.includes('USD 已定价小计 7.6'))
+    assert.ok(reportResp.data.markdown.includes('部分覆盖 claude-opus-4-5'))
+    assert.ok(reportResp.data.markdown.includes('未覆盖 600,000 Token / 1 轮'))
     const cliReport = await cliJson<SnapshotReportResponse>([
       'report',
       '--index-dir',
@@ -419,6 +450,74 @@ test('selection pricing stays identical across Worker, read-only CLI and report 
       'Token'
     ])
     assert.deepEqual(cliReport, JSON.parse(JSON.stringify(reportResp)))
+
+    // All-unpriced window: Worker/CLI/report still match, and nothing claims a free zero price.
+    const allUnpriced = await mounted.worker.request('snapshot.create', {
+      kind: 'selection',
+      runId: 'run_r1',
+      windowStart: env.at(9, 43, 0),
+      windowEnd: env.at(9, 43, 30),
+      timezone: 'Asia/Shanghai'
+    } satisfies SnapshotCreateInput)
+    const unpricedId = allUnpriced.meta.snapshotId
+    const unpricedRev = allUnpriced.meta.versions.revision
+    const unpricedQuery = (await mounted.worker.request('snapshot.query', {
+      snapshotId: unpricedId,
+      revision: unpricedRev,
+      kind: 'selection',
+      dispatchId: 'ctx_claude',
+      granularity: 'events'
+    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotSelectionData>
+    assert.equal(unpricedQuery.data.usage.total, 1_700_000)
+    assert.equal(unpricedQuery.data.pricing.pricedSubtotal, 0)
+    assert.equal(unpricedQuery.data.pricing.pricedTurns, 0)
+    assert.equal(unpricedQuery.data.pricing.uncoveredTurns, 2)
+    assert.equal(unpricedQuery.data.pricing.uncoveredTokens, 1_700_000)
+    assert.deepEqual(unpricedQuery.data.pricing.pricedModels, [])
+    assert.deepEqual(unpricedQuery.data.pricing.partialModels, [])
+    assert.deepEqual(unpricedQuery.data.pricing.unpricedModels, ['claude-sonnet-4-5', 'claude-opus-4-5'])
+    for (const m of unpricedQuery.data.pricing.models) {
+      assert.equal(m.priced, false)
+      assert.equal(m.partiallyPriced, false)
+      assert.equal(m.cost, null)
+      assert.equal(m.pricedTurns, 0)
+      assert.equal(m.uncoveredTokens, m.tokens.total)
+    }
+    const unpricedCli = await cliJson<SnapshotQueryResponse<SnapshotSelectionData>>([
+      'selection',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      unpricedId,
+      '--revision',
+      String(unpricedRev),
+      '--dispatch',
+      'ctx_claude'
+    ])
+    assert.deepEqual(unpricedCli, JSON.parse(JSON.stringify(unpricedQuery)))
+    const unpricedReport = (await mounted.worker.request('snapshot.report', {
+      snapshotId: unpricedId,
+      revision: unpricedRev,
+      questionType: 'Token'
+    })) as SnapshotReportResponse
+    assert.ok(unpricedReport.data.selection)
+    assert.deepEqual(unpricedReport.data.selection!.pricing, unpricedQuery.data.pricing)
+    assert.ok(unpricedReport.data.markdown.includes('无可计价轮次'))
+    assert.ok(unpricedReport.data.markdown.includes('不按免费处理'))
+    assert.ok(unpricedReport.data.markdown.includes('未覆盖 1,700,000 Token / 2 轮'))
+    assert.equal(unpricedReport.data.markdown.includes('USD 已定价小计 0'), false)
+    const unpricedCliReport = await cliJson<SnapshotReportResponse>([
+      'report',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      unpricedId,
+      '--revision',
+      String(unpricedRev),
+      '--question-type',
+      'Token'
+    ])
+    assert.deepEqual(unpricedCliReport, JSON.parse(JSON.stringify(unpricedReport)))
   } finally {
     await mounted.worker.deactivate()
     mounted.runtimeHolder.current?.dispose()

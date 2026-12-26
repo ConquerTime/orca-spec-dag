@@ -676,27 +676,43 @@ export function buildAnalysisReport(input) {
     const pricing = selection.pricing ?? null
     if (pricing) {
       const pricedNames = Array.isArray(pricing.pricedModels) ? pricing.pricedModels : []
+      const partialNames = Array.isArray(pricing.partialModels) ? pricing.partialModels : []
       const unpricedNames = Array.isArray(pricing.unpricedModels) ? pricing.unpricedModels : []
+      const pricedTurns = asNumber(pricing.pricedTurns) ?? 0
+      const uncoveredTurns = asNumber(pricing.uncoveredTurns) ?? 0
+      const uncoveredTokens = asNumber(pricing.uncoveredTokens) ?? 0
       const priceDate = pricing.effectiveFrom
         ? `生效日期 ${sanitizeReportText(pricing.effectiveFrom, 40)}`
         : `核验日期 ${sanitizeReportText(pricing.verifiedAt ?? '未知', 40)}`
       const estimateText = pricing.referenceEstimate ? '，参考估算' : ''
+      const reasonLabel = (code) => {
+        if (code === 'cache_write_ttl_unconfirmed') return '缓存写期限未确认'
+        if (code === 'price_incomplete') return '分项价格不全'
+        if (code === 'mixed_unpriced') return '多项缺价'
+        return '未核实价格'
+      }
       const unpricedDetail = (Array.isArray(pricing.models) ? pricing.models : [])
-        .filter((m) => m && m.priced === false)
+        .filter((m) => m && ((m.uncoveredTurns ?? 0) > 0 || m.priced === false))
         .map((m) => {
-          const reason =
-            m.reason === 'cache_write_ttl_unconfirmed'
-              ? '缓存写期限未确认'
-              : m.reason === 'price_incomplete'
-                ? '分项价格不全'
-                : '未核实价格'
-          return `${sanitizeReportText(m.model ?? '未知模型', 60)}（${reason}，未覆盖 ${formatTokens(m.tokens?.total ?? 0)} Token）`
+          const label = sanitizeReportText(m.model ?? '未知模型', 60)
+          const reasons = Array.isArray(m.uncoveredReasons) && m.uncoveredReasons.length > 0
+            ? m.uncoveredReasons.map(reasonLabel).join('、')
+            : reasonLabel(m.reason)
+          const uncovered = `未覆盖 ${formatTokens(m.uncoveredTokens ?? 0)} Token / ${m.uncoveredTurns ?? 0} 轮`
+          if ((m.pricedTurns ?? 0) > 0) {
+            return `部分覆盖 ${label}（${reasons}；已定价 ${m.currency ?? ''} ${m.cost ?? 0}，${uncovered}）`
+          }
+          return `${label}（${reasons}，${uncovered}）`
         })
         .join('、')
+      const subtotalText =
+        pricedTurns > 0
+          ? `${pricing.currency ?? 'USD'} 已定价小计 ${pricing.pricedSubtotal ?? 0}（已定价模型：${pricedNames.length > 0 ? pricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}${partialNames.length > 0 ? `；部分覆盖：${partialNames.map((m) => sanitizeReportText(m, 60)).join('、')}` : ''}）`
+          : `${pricing.currency ?? 'USD'} 已定价小计：无可计价轮次（未覆盖 ${formatTokens(uncoveredTokens)} Token / ${uncoveredTurns} 轮，不按免费处理）`
       addItem(
         'tokens',
-        pricedNames.length > 0 || unpricedNames.length === 0 ? 'verified' : 'unknown',
-        `模型价格来源：${sanitizeReportText(pricing.source ?? '未知来源', 100)}（目录 ${sanitizeReportText(pricing.catalogVersion ?? '未知', 40)}，${priceDate}${estimateText}；范围与依据：${sanitizeReportText(pricing.basis ?? '未知', 240)}）；${pricing.currency ?? 'USD'} 已定价小计 ${pricing.pricedSubtotal ?? 0}（${pricedNames.length > 0 ? pricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}）；未定价模型 ${unpricedNames.length > 0 ? unpricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}（未覆盖 ${formatTokens(pricing.uncoveredTokens ?? 0)} Token / ${pricing.uncoveredTurns ?? 0} 轮${unpricedDetail ? `：${unpricedDetail}` : ''}）。${sanitizeReportText(pricing.note ?? '', 160)}`,
+        pricedTurns > 0 || uncoveredTurns === 0 ? 'verified' : 'unknown',
+        `模型价格来源：${sanitizeReportText(pricing.source ?? '未知来源', 100)}（目录 ${sanitizeReportText(pricing.catalogVersion ?? '未知', 40)}，${priceDate}${estimateText}；范围与依据：${sanitizeReportText(pricing.basis ?? '未知', 240)}）；${subtotalText}；未定价模型 ${unpricedNames.length > 0 ? unpricedNames.map((m) => sanitizeReportText(m, 60)).join('、') : '无'}（未覆盖 ${formatTokens(uncoveredTokens)} Token / ${uncoveredTurns} 轮${unpricedDetail ? `：${unpricedDetail}` : ''}）。${sanitizeReportText(pricing.note ?? '', 160)}`,
         ['selection:pricing']
       )
     }

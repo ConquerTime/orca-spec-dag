@@ -221,3 +221,93 @@ test('selection pricing uses fixed official amounts, excludes unknown suffixes a
   assert.equal(pricing.uncoveredTurns, 3)
   assert.ok(pricing.note.includes('已定价'))
 })
+
+test('pricing judges each event before aggregation, preserves priced subtotal for partial same-model coverage, and is order independent', () => {
+  const complete = turn('t-opus45-complete', 1100, 'claude-opus-4-5', {
+    input: 1_000_000,
+    output: 100_000,
+    cacheRead: 200_000
+  })
+  const ttlUnknown = turn('t-opus45-ttl', 1200, 'claude-opus-4-5', {
+    input: 1_000_000,
+    cacheWrite: 100_000
+  })
+  const build = (turns: SnapshotTurnItem[]) =>
+    buildSelectionData({
+      scope: scope(),
+      asOf: 3000,
+      asOfIso: new Date(3000 * 1000).toISOString(),
+      turns,
+      filters: { granularity: 'events' },
+      markersAccess: 'unverified'
+    })
+
+  const forward = build([complete, ttlUnknown])
+  const reversed = build([ttlUnknown, complete])
+  // The complete event is $7.6; the same-model TTL-unknown event must not cancel it.
+  assert.equal(forward.pricing.pricedSubtotal, 7.6)
+  assert.equal(forward.pricing.pricedTurns, 1)
+  assert.equal(forward.pricing.uncoveredTokens, 1_100_000)
+  assert.equal(forward.pricing.uncoveredTurns, 1)
+  assert.deepEqual(forward.pricing.pricedModels, [])
+  assert.deepEqual(forward.pricing.partialModels, ['claude-opus-4-5'])
+  assert.deepEqual(forward.pricing.unpricedModels, [])
+  assert.equal(forward.pricing.models.length, 1)
+  const model = forward.pricing.models[0]
+  assert.equal(model.model, 'claude-opus-4-5')
+  assert.equal(model.tokens.total, 2_400_000)
+  assert.equal(model.priced, false)
+  assert.equal(model.partiallyPriced, true)
+  assert.equal(model.cost, 7.6)
+  assert.equal(model.pricedTurns, 1)
+  assert.equal(model.uncoveredTurns, 1)
+  assert.equal(model.uncoveredTokens, 1_100_000)
+  assert.equal(model.reason, 'cache_write_ttl_unconfirmed')
+  assert.deepEqual(model.uncoveredReasons, ['cache_write_ttl_unconfirmed'])
+  // Selected total usage is unchanged by pricing eligibility and equals the sum of model tokens once.
+  assert.equal(forward.usage.total, 2_400_000)
+  assert.equal(forward.usage.input, 2_000_000)
+  assert.equal(forward.usage.output, 100_000)
+  assert.equal(forward.usage.cacheRead, 200_000)
+  assert.equal(forward.usage.cacheWrite, 100_000)
+  assert.equal(forward.usage.turns, 2)
+  assert.equal(
+    forward.pricing.models.reduce((sum, m) => sum + m.tokens.total, 0),
+    forward.usage.total
+  )
+  // Same-model record order must not change totals, subtotal, coverage or model entries.
+  assert.deepEqual(reversed.usage, forward.usage)
+  assert.deepEqual(reversed.pricing, forward.pricing)
+})
+
+test('all-unpriced selection reports missing coverage instead of a free zero subtotal', () => {
+  const turns: SnapshotTurnItem[] = [
+    turn('t-opus45-ttl', 1100, 'claude-opus-4-5', { input: 1_000_000, cacheWrite: 100_000 }),
+    turn('t-unknown', 1200, 'claude-opus-4-5-unknown', { input: 500_000 })
+  ]
+  const data = buildSelectionData({
+    scope: scope(),
+    asOf: 3000,
+    asOfIso: new Date(3000 * 1000).toISOString(),
+    turns,
+    filters: { granularity: 'events' },
+    markersAccess: 'unverified'
+  })
+  const pricing = data.pricing
+  assert.equal(data.usage.total, 1_600_000)
+  assert.equal(pricing.pricedSubtotal, 0)
+  assert.equal(pricing.pricedTurns, 0)
+  assert.equal(pricing.uncoveredTokens, 1_600_000)
+  assert.equal(pricing.uncoveredTurns, 2)
+  assert.deepEqual(pricing.pricedModels, [])
+  assert.deepEqual(pricing.partialModels, [])
+  assert.deepEqual(pricing.unpricedModels, ['claude-opus-4-5', 'claude-opus-4-5-unknown'])
+  const ttl = pricing.models.find((m) => m.model === 'claude-opus-4-5')!
+  assert.equal(ttl.priced, false)
+  assert.equal(ttl.partiallyPriced, false)
+  assert.equal(ttl.cost, null)
+  assert.equal(ttl.pricedTurns, 0)
+  assert.equal(ttl.uncoveredTurns, 1)
+  assert.equal(ttl.reason, 'cache_write_ttl_unconfirmed')
+  assert.ok(pricing.note.includes('未覆盖') || pricing.note.includes('不计入'))
+})

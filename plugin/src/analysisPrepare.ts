@@ -73,8 +73,12 @@ export function buildAnalysisSummaryText(input: {
     )
     const p = selection.pricing
     const priceDate = p.effectiveFrom ? `生效日期 ${p.effectiveFrom}` : `核验日期 ${p.verifiedAt}`
+    const subtotalText =
+      p.pricedTurns > 0
+        ? `${p.currency} 已定价小计 ${p.pricedSubtotal}（已定价模型：${p.pricedModels.length > 0 ? p.pricedModels.join('、') : '无'}${p.partialModels.length > 0 ? `；部分覆盖：${p.partialModels.join('、')}` : ''}）`
+        : `${p.currency} 已定价小计：无可计价轮次（未覆盖 ${fmtTokens(p.uncoveredTokens)} Token / ${p.uncoveredTurns} 轮，不按免费处理）`
     lines.push(
-      `【选区价格】${p.source}（${p.catalogVersion}，${priceDate}${p.referenceEstimate ? '，参考估算' : ''}）· 范围与依据：${p.basis} · ${p.currency} 已定价小计 ${p.pricedSubtotal}（${p.pricedModels.length > 0 ? p.pricedModels.join('、') : '无'}）· 未定价 ${p.unpricedModels.length > 0 ? p.unpricedModels.join('、') : '无'}（未覆盖 ${fmtTokens(p.uncoveredTokens)} Token）`
+      `【选区价格】${p.source}（${p.catalogVersion}，${priceDate}${p.referenceEstimate ? '，参考估算' : ''}）· 范围与依据：${p.basis} · ${subtotalText} · 未定价 ${p.unpricedModels.length > 0 ? p.unpricedModels.join('、') : '无'}（未覆盖 ${fmtTokens(p.uncoveredTokens)} Token / ${p.uncoveredTurns} 轮）`
     )
     if (selection.background.usage.length > 0) {
       lines.push(

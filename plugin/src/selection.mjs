@@ -111,7 +111,9 @@ function emptyPricing(note) {
     referenceEstimate: true,
     models: [],
     pricedSubtotal: 0,
+    pricedTurns: 0,
     pricedModels: [],
+    partialModels: [],
     unpricedModels: [],
     uncoveredTokens: 0,
     uncoveredTurns: 0,
@@ -120,99 +122,93 @@ function emptyPricing(note) {
 }
 
 function buildPricing(events) {
+  // Judge each deduped usage event first, then aggregate by model. This keeps a priced
+  // event's cost and coverage intact when another event of the same model lacks a price
+  // (e.g. unresolved cache write TTL) and makes the result independent of record order.
   const byModel = new Map()
   for (const ev of events) {
     const model = ev.model || 'unknown'
-    const entry = byModel.get(model) || {
-      model,
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      total: 0,
-      turns: 0
-    }
-    entry.input += ev.input
-    entry.output += ev.output
-    entry.cacheRead += ev.cacheRead
-    entry.cacheWrite += ev.cacheWrite
-    entry.total += ev.input + ev.output + ev.cacheRead + ev.cacheWrite
-    entry.turns += 1
-    byModel.set(model, entry)
-  }
-  const models = []
-  let pricedSubtotalRaw = 0
-  const pricedModels = []
-  const unpricedModels = []
-  let uncoveredTokens = 0
-  let uncoveredTurns = 0
-  const ordered = [...byModel.values()].sort((a, b) => b.total - a.total || a.model.localeCompare(b.model))
-  for (const tokens of ordered) {
-    const lookup = lookupModelPrice(tokens.model)
-    if (!lookup.priced || !lookup.unitPrices) {
-      unpricedModels.push(tokens.model)
-      uncoveredTokens += tokens.total
-      uncoveredTurns += tokens.turns
-      models.push({
-        model: tokens.model,
-        tokens,
-        priced: false,
-        currency: null,
-        unitPrices: null,
-        source: lookup.source,
-        sourceUrl: lookup.sourceUrl,
-        basis: lookup.basis,
-        effectiveFrom: lookup.effectiveFrom,
-        verifiedAt: lookup.verifiedAt,
-        referenceEstimate: lookup.referenceEstimate,
-        catalogVersion: lookup.catalogVersion,
-        cost: null,
-        reason: lookup.reason || 'price_missing'
-      })
-      continue
-    }
+    const lookup = lookupModelPrice(model)
+    let priced = false
+    let reason = null
+    let costRaw = 0
     const up = lookup.unitPrices
-    const ttlUnconfirmed = tokens.cacheWrite > 0 && !finite(up.cacheWrite) && lookup.cacheWriteTtlRequired
-    const needsMissingPrice =
-      (tokens.input > 0 && !finite(up.input)) ||
-      (tokens.output > 0 && !finite(up.output)) ||
-      (tokens.cacheRead > 0 && !finite(up.cacheRead)) ||
-      (!ttlUnconfirmed && tokens.cacheWrite > 0 && !finite(up.cacheWrite))
-    if (ttlUnconfirmed || needsMissingPrice) {
-      unpricedModels.push(tokens.model)
-      uncoveredTokens += tokens.total
-      uncoveredTurns += tokens.turns
-      models.push({
-        model: tokens.model,
-        tokens,
-        priced: false,
-        currency: lookup.currency,
-        unitPrices: up,
-        source: lookup.source,
-        sourceUrl: lookup.sourceUrl,
-        basis: lookup.basis,
-        effectiveFrom: lookup.effectiveFrom,
-        verifiedAt: lookup.verifiedAt,
-        referenceEstimate: lookup.referenceEstimate,
-        catalogVersion: lookup.catalogVersion,
-        cost: null,
-        reason: ttlUnconfirmed ? 'cache_write_ttl_unconfirmed' : 'price_incomplete'
-      })
-      continue
+    if (!lookup.priced || !up) {
+      reason = lookup.reason || 'price_missing'
+    } else {
+      const ttlUnconfirmed = ev.cacheWrite > 0 && !finite(up.cacheWrite) && lookup.cacheWriteTtlRequired
+      const missingComponent =
+        (ev.input > 0 && !finite(up.input)) ||
+        (ev.output > 0 && !finite(up.output)) ||
+        (ev.cacheRead > 0 && !finite(up.cacheRead)) ||
+        (!ttlUnconfirmed && ev.cacheWrite > 0 && !finite(up.cacheWrite))
+      if (ttlUnconfirmed) reason = 'cache_write_ttl_unconfirmed'
+      else if (missingComponent) reason = 'price_incomplete'
+      else {
+        priced = true
+        costRaw =
+          (ev.input / 1e6) * up.input +
+          (ev.output / 1e6) * up.output +
+          (ev.cacheRead / 1e6) * up.cacheRead +
+          (ev.cacheWrite / 1e6) * up.cacheWrite
+      }
     }
-    const costRaw =
-      (tokens.input / 1e6) * up.input +
-      (tokens.output / 1e6) * up.output +
-      (tokens.cacheRead / 1e6) * up.cacheRead +
-      (tokens.cacheWrite / 1e6) * up.cacheWrite
-    pricedSubtotalRaw += costRaw
-    pricedModels.push(tokens.model)
-    models.push({
-      model: tokens.model,
+    const key =
+      typeof ev.turnId === 'string' && ev.turnId
+        ? ev.turnId
+        : `${ev.at ?? ''}|${ev.input ?? 0}|${ev.output ?? 0}|${ev.cacheRead ?? 0}|${ev.cacheWrite ?? 0}`
+    const list = byModel.get(model) ?? []
+    list.push({
+      key,
+      input: ev.input ?? 0,
+      output: ev.output ?? 0,
+      cacheRead: ev.cacheRead ?? 0,
+      cacheWrite: ev.cacheWrite ?? 0,
+      total: (ev.input ?? 0) + (ev.output ?? 0) + (ev.cacheRead ?? 0) + (ev.cacheWrite ?? 0),
+      priced,
+      reason,
+      costRaw,
+      lookup
+    })
+    byModel.set(model, list)
+  }
+
+  const aggregated = []
+  for (const [model, rawList] of byModel) {
+    const list = rawList.slice().sort((a, b) => a.key.localeCompare(b.key))
+    const tokens = { model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, turns: 0 }
+    let pricedTurns = 0
+    let uncoveredTurns = 0
+    let pricedTokens = 0
+    let uncoveredTokens = 0
+    let costSum = 0
+    const reasons = []
+    for (const item of list) {
+      tokens.input += item.input
+      tokens.output += item.output
+      tokens.cacheRead += item.cacheRead
+      tokens.cacheWrite += item.cacheWrite
+      tokens.total += item.total
+      tokens.turns += 1
+      if (item.priced) {
+        pricedTurns += 1
+        pricedTokens += item.total
+        costSum += item.costRaw
+      } else {
+        uncoveredTurns += 1
+        uncoveredTokens += item.total
+        if (item.reason && !reasons.includes(item.reason)) reasons.push(item.reason)
+      }
+    }
+    reasons.sort()
+    const lookup = list[0].lookup
+    aggregated.push({
+      model,
       tokens,
-      priced: true,
+      priced: uncoveredTurns === 0 && pricedTurns > 0,
+      partiallyPriced: pricedTurns > 0 && uncoveredTurns > 0,
       currency: lookup.currency,
-      unitPrices: up,
+      unitPrices: lookup.unitPrices,
       source: lookup.source,
       sourceUrl: lookup.sourceUrl,
       basis: lookup.basis,
@@ -220,9 +216,35 @@ function buildPricing(events) {
       verifiedAt: lookup.verifiedAt,
       referenceEstimate: lookup.referenceEstimate,
       catalogVersion: lookup.catalogVersion,
-      cost: round6(costRaw),
-      reason: null
+      cost: pricedTurns > 0 ? round6(costSum) : null,
+      pricedTurns,
+      uncoveredTurns,
+      pricedTokens,
+      uncoveredTokens,
+      uncoveredReasons: reasons,
+      reason: reasons.length === 0 ? null : reasons.length === 1 ? reasons[0] : 'mixed_unpriced',
+      costSum
     })
+  }
+  aggregated.sort((a, b) => b.tokens.total - a.tokens.total || a.model.localeCompare(b.model))
+  const models = []
+  const pricedModels = []
+  const partialModels = []
+  const unpricedModels = []
+  let pricedSubtotalRaw = 0
+  let pricedTurns = 0
+  let uncoveredTokens = 0
+  let uncoveredTurns = 0
+  for (const entry of aggregated) {
+    const { costSum, ...model } = entry
+    models.push(model)
+    pricedSubtotalRaw += costSum
+    pricedTurns += model.pricedTurns
+    uncoveredTokens += model.uncoveredTokens
+    uncoveredTurns += model.uncoveredTurns
+    if (model.uncoveredTurns === 0) pricedModels.push(model.model)
+    else if (model.pricedTurns > 0) partialModels.push(model.model)
+    else unpricedModels.push(model.model)
   }
   return {
     currency: 'USD',
@@ -236,14 +258,16 @@ function buildPricing(events) {
     referenceEstimate: true,
     models,
     pricedSubtotal: round6(pricedSubtotalRaw),
+    pricedTurns,
     pricedModels,
+    partialModels,
     unpricedModels,
     uncoveredTokens,
     uncoveredTurns,
     note:
-      unpricedModels.length > 0
-        ? '仅汇总已定价模型的小计；缺价、分项价格不全或缓存写期限未确认的模型不计入金额，也不按零价处理。'
-        : '全部选区模型均有价格来源，金额为按分项公开单价计算的参考估算小计。'
+      uncoveredTurns > 0
+        ? '仅汇总已定价轮次的小计；缺价、分项价格不全或缓存写期限未确认的轮次不计入金额，也不按零价处理，未覆盖量单列。'
+        : '全部选区轮次均有价格来源，金额为按分项公开单价计算的参考估算小计。'
   }
 }
 

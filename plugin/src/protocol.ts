@@ -2634,8 +2634,12 @@ export type SnapshotSelectionUnitPrices = {
 
 export type SnapshotSelectionModelPrice = {
   model: string
+  /** All events for this model (selected usage total breakdown; counted once). */
   tokens: SnapshotSelectionModelTokens
+  /** True only when every event of this model was priced. */
   priced: boolean
+  /** True when some events were priced and some were unpriced (e.g. unresolved cache write TTL). */
+  partiallyPriced: boolean
   currency: string | null
   unitPrices: SnapshotSelectionUnitPrices | null
   source: string | null
@@ -2645,7 +2649,13 @@ export type SnapshotSelectionModelPrice = {
   verifiedAt: string | null
   referenceEstimate: boolean
   catalogVersion: string | null
+  /** Sum of priced events only; null when no event of this model was priced. */
   cost: number | null
+  pricedTurns: number
+  uncoveredTurns: number
+  pricedTokens: number
+  uncoveredTokens: number
+  uncoveredReasons: string[]
   reason: string | null
 }
 
@@ -2660,8 +2670,12 @@ export type SnapshotSelectionPricing = {
   verifiedAt: string
   referenceEstimate: true
   models: SnapshotSelectionModelPrice[]
+  /** Sum of all priced events across fully priced and partially priced models. */
   pricedSubtotal: number
+  /** Number of events included in pricedSubtotal. */
+  pricedTurns: number
   pricedModels: string[]
+  partialModels: string[]
   unpricedModels: string[]
   uncoveredTokens: number
   uncoveredTurns: number

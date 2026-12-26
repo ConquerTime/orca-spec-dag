@@ -3170,3 +3170,4 @@ html.light .tl-sel-marker-row { background: rgba(248, 250, 252, 0.8); }
   .rd-runtime-grid { grid-template-columns: 1fr; }
 }
 .tl-sel-price-basis { color: var(--text-dim); font-size: 8.5px; line-height: 1.4; }
+.tl-sel-model.partial { color: var(--amber); border-color: var(--amber); border-style: dashed; }
