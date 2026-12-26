@@ -10,14 +10,22 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { resolveOrcaBinary } from './discovery.ts'
 import { sanitizeText } from './localOrchestration.ts'
 import { analyzeComponents, ANALYSIS_SKILL_NAME, type AnalyzeComponentsOptions } from './analysisComponents.mjs'
-import type {
-  AnalysisChatCapabilities,
-  AnalysisChatInput,
-  AnalysisChatListOutput,
-  AnalysisChatRecord,
-  AnalysisChatStatus,
-  AnalysisChatStep,
-  AnalysisWorkspaceOption
+import {
+  ANALYSIS_QUESTION_TYPES,
+  type AnalysisChatCapabilities,
+  type AnalysisChatInput,
+  type AnalysisChatListOutput,
+  type AnalysisChatRecord,
+  type AnalysisChatStatus,
+  type AnalysisChatStep,
+  type AnalysisFrozenScope,
+  type AnalysisModelList,
+  type AnalysisQuestionType,
+  type AnalysisScopeRef,
+  type AnalysisSnapshotStatus,
+  type AnalysisUsageSummary,
+  type AnalysisWorkspaceOption,
+  type SnapshotMeta
 } from './protocol.ts'
 
 export const ANALYSIS_INDEX_KEY = 'analysisIndex.v1'
@@ -36,6 +44,12 @@ export type AnalysisCliRunner = {
   run(args: string[]): Promise<AnalysisCliResult>
 }
 
+export type SnapshotVersionLookup = {
+  available: boolean
+  meta: SnapshotMeta | null
+  hint: string | null
+}
+
 export type AnalysisChatServiceOptions = {
   cli?: AnalysisCliRunner | null
   orcaAppDir: string
@@ -46,14 +60,19 @@ export type AnalysisChatServiceOptions = {
   showAttempts?: number
   sleep?: (ms: number) => Promise<void>
   now?: () => number
+  /** 检查点击时固定的快照版本是否仍可用（索引重建后旧版本不可用，但关联保留）。 */
+  snapshotLookup?: (snapshotId: string, revision: number) => SnapshotVersionLookup
+  /** 独立读取分析会话自身日志用量，不进入原任务/沟通/项目基准。 */
+  readUsage?: (sessionIds: string[]) => Promise<Map<string, AnalysisUsageSummary>>
 }
 
 export type AnalysisChatService = {
-  capabilities(input?: { workspaceId?: string | null }): Promise<AnalysisChatCapabilities>
+  capabilities(input?: { workspaceId?: string | null; agent?: string | null }): Promise<AnalysisChatCapabilities>
   start(input: AnalysisChatInput): Promise<AnalysisChatRecord>
   wait(input: { analysisId: string; timeoutSec?: number }): Promise<AnalysisChatRecord>
   replay(input: { analysisId: string }): Promise<AnalysisChatRecord>
   list(): Promise<AnalysisChatListOutput>
+  sessionIds(): Promise<string[]>
 }
 
 export const ANALYSIS_LIMITATIONS = [
@@ -189,7 +208,19 @@ function normalizeAnalysisId(raw: unknown): string {
 function buildCopyText(input: AnalysisChatInput): string {
   const prompt = sanitizeText(String(input.prompt ?? '').trim(), 8000)
   const summary = sanitizeText(String(input.summary ?? '').trim(), 16000)
+  const scope = asString(input.scopeLabel) ? sanitizeText(asString(input.scopeLabel)!, 200) : null
+  const questionType = asString(input.questionType) ? sanitizeText(asString(input.questionType)!, 80) : null
+  const question = asString(input.question) ? sanitizeText(asString(input.question)!, 2000) : null
   const parts: string[] = []
+  const header: string[] = []
+  if (scope) header.push(`【分析范围】${scope}`)
+  if (questionType) header.push(`【问题类型】${questionType}`)
+  if (question) header.push(`【问题】${question}`)
+  const versions = asString(input.snapshotId)
+    ? `【固定版本】${sanitizeText(input.snapshotId!, 160)} rev ${Number(input.revision) || 1}`
+    : null
+  if (versions) header.push(versions)
+  if (header.length > 0) parts.push(header.join('\n'))
   if (prompt) parts.push(prompt)
   if (summary) parts.push(`【脱敏摘要】\n${summary}`)
   return parts.join('\n\n')
@@ -198,6 +229,112 @@ function buildCopyText(input: AnalysisChatInput): string {
 function normalizeAgent(raw: unknown): string | null {
   const s = asString(raw)?.toLowerCase() ?? ''
   return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) ? s : null
+}
+
+function normalizeModel(raw: unknown): string | null {
+  const s = asString(raw) ?? ''
+  if (!s || s.length > 128) return null
+  // 模型 ID 原样透传；只拒绝空白、控制字符与前导 - 以免影响 CLI 参数解析。
+  return /^[A-Za-z0-9][A-Za-z0-9._/@:+-]*$/.test(s) ? s : null
+}
+
+function normalizeQuestionType(raw: unknown): AnalysisQuestionType | null {
+  const s = asString(raw)
+  if (!s) return '综合复盘'
+  return (ANALYSIS_QUESTION_TYPES as readonly string[]).includes(s) ? (s as AnalysisQuestionType) : null
+}
+
+function defaultPromptFor(questionType: AnalysisQuestionType, question: string | null, scopeLabel: string | null): string {
+  const scope = scopeLabel ? `范围：${scopeLabel}。` : ''
+  if (questionType === '自定义问题' && question) {
+    return `$analyze-task ${scope}请围绕以下问题复盘：${question} 先给结论，再列证据并区分已验证事实、合理推断与数据不足。`
+  }
+  const focus: Record<AnalysisQuestionType, string> = {
+    综合复盘: '综合复盘本次交付：先列结论，再解释耗时、Token 与原因，并给出可验证的建议。',
+    耗时: '只分析耗时：区分交付、处理、编排、执行与累计派发，指出影响交付的最长环节。',
+    Token: '只分析 Token：拆分新增输入、缓存读写、输出与协调开销，指出用量集中位置与证据。',
+    编排: '只分析编排：检查依赖、并行机会、等待与协调瓶颈，给出可验证的调整建议。',
+    重复劳动: '只分析重复劳动：列出有证据的重试、重复调用或返工线索，说明依据与不确定性。',
+    自定义问题: '按分析范围复盘本次交付。'
+  }
+  return `$analyze-task ${scope}${focus[questionType]} 区分已验证事实、合理推断与数据不足。`
+}
+
+function sanitizeScopeRef(raw: unknown): AnalysisScopeRef | null {
+  if (!isObject(raw)) return null
+  const kind = asString(raw.kind)
+  if (kind !== 'requirement' && kind !== 'run' && kind !== 'task' && kind !== 'dispatch') return null
+  const pick = (key: string, max = 160): string | null => {
+    const v = asString(raw[key])
+    return v ? sanitizeText(v, max) : null
+  }
+  return {
+    kind,
+    label: pick('label', 200),
+    specKey: pick('specKey'),
+    runId: pick('runId'),
+    taskId: pick('taskId'),
+    dispatchId: pick('dispatchId'),
+    entityKind: raw.entityKind === 'project' || raw.entityKind === 'bot' ? raw.entityKind : null,
+    botName: pick('botName'),
+    projectKey: pick('projectKey')
+  }
+}
+
+function emptyUsage(note: string): AnalysisUsageSummary {
+  return {
+    status: 'unavailable',
+    total: 0,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    turns: 0,
+    model: null,
+    provider: null,
+    collectedAt: null,
+    note
+  }
+}
+
+const USAGE_NOTE = '分析会话独立核算：不计入原任务、沟通列表或项目基准；此处仅汇总该分析会话自身日志用量。'
+
+function notBoundScope(inputScope: AnalysisScopeRef | null, input: AnalysisChatInput): AnalysisFrozenScope {
+  const label = asString(input.scopeLabel) ? sanitizeText(asString(input.scopeLabel)!, 200) : null
+  return {
+    kind: inputScope?.kind ?? null,
+    label: inputScope?.label ?? label,
+    specKey: inputScope?.specKey ?? null,
+    runId: inputScope?.runId ?? null,
+    taskId: inputScope?.taskId ?? null,
+    dispatchId: inputScope?.dispatchId ?? null,
+    snapshotId: asString(input.snapshotId) ?? null,
+    revision: typeof input.revision === 'number' && Number.isFinite(input.revision) ? Math.floor(input.revision) : null,
+    dataVersion: null,
+    rulesVersion: null,
+    asOfIso: null
+  }
+}
+
+function frozenScopeFromMeta(meta: SnapshotMeta): AnalysisFrozenScope {
+  return {
+    kind: meta.scope.kind,
+    label: meta.scope.label,
+    specKey: meta.scope.specKey,
+    runId: meta.scope.runId,
+    taskId: meta.scope.taskId,
+    dispatchId: meta.scope.dispatchId,
+    snapshotId: meta.snapshotId,
+    revision: meta.versions.revision,
+    dataVersion: meta.versions.dataVersion,
+    rulesVersion: meta.versions.rulesVersion,
+    asOfIso: meta.asOfIso
+  }
+}
+
+function unboundSnapshotStatus(scope: AnalysisFrozenScope): AnalysisSnapshotStatus {
+  if (!scope.snapshotId || scope.revision === null) return { state: 'not_bound', hint: null }
+  return { state: 'not_bound', hint: '未绑定固定快照版本；建议从详情页入口重新分析以沿用点击时版本。' }
 }
 const REVIEW_NOTE = '尚未实测按会话 ID 重开或回看原生对话；当前只保存会话关联与可复制 ID。'
 const SHOW_METHOD = 'orca agent show --json + kind=chat + 工作区匹配'
@@ -298,7 +435,7 @@ export function createAnalysisChatService(
   const nowFn = options.now ?? (() => Date.now())
   const cli = options.cli === undefined ? createDefaultAnalysisCliRunner() : options.cli
 
-  async function capabilities(input?: { workspaceId?: string | null }): Promise<AnalysisChatCapabilities> {
+  async function capabilities(input?: { workspaceId?: string | null; agent?: string | null }): Promise<AnalysisChatCapabilities> {
     const home = options.homeDir ?? homedir()
     const hints: string[] = []
 
@@ -366,8 +503,37 @@ export function createAnalysisChatService(
           ? workspaces[0]
           : null
 
+    const agentId = normalizeAgent(input?.agent)
+    const models: AnalysisModelList = { agent: agentId, ids: [], source: 'unavailable', hint: null }
+    if (agentId && cli && cli.available && supportsChatSurface !== false) {
+      const modelArgs = ['agent', 'models', '--agent', agentId]
+      if (selected) modelArgs.push('--worktree', selected.selector)
+      modelArgs.push('--json')
+      const modelRes = await safeCliRun(cli, modelArgs)
+      const env = parseEnvelope(modelRes.stdout)
+      const result = env && env.ok ? env.result : null
+      const list = isObject(result) && Array.isArray(result.models)
+        ? result.models
+        : Array.isArray(result)
+          ? result
+          : isObject(result) && Array.isArray(result.agents)
+            ? result.agents.flatMap((entry) => (isObject(entry) && entry.agent === agentId && Array.isArray(entry.models) ? entry.models : []))
+            : []
+      const ids: string[] = []
+      for (const item of list) {
+        const id = isObject(item) ? asString(item.id) : asString(item)
+        if (id && normalizeModel(id) && !ids.includes(id)) ids.push(id)
+      }
+      models.ids = ids
+      models.source = ids.length > 0 ? 'orca agent models' : 'empty'
+      if (ids.length === 0) models.hint = '未取得可选模型列表：可在对话框中手动填写模型 ID（会原样传给新建 Chat）。'
+    } else if (!agentId) {
+      models.hint = '选择 Agent 后读取可用模型列表；也可手动填写模型 ID。'
+    }
+
     return {
       checkedAt: new Date(nowFn()).toISOString(),
+      models,
       host: {
         apiMajor: orca.api?.major ?? 0,
         apiMinor: orca.api?.minor ?? 0,
@@ -500,6 +666,9 @@ export function createAnalysisChatService(
     input: AnalysisChatInput,
     ws: AnalysisWorkspaceOption | null,
     agent: string | null,
+    model: string | null,
+    frozenScope: AnalysisFrozenScope,
+    snapshotStatus: AnalysisSnapshotStatus,
     copyText: string
   ): AnalysisChatRecord {
     const at = nowIso()
@@ -515,13 +684,18 @@ export function createAnalysisChatService(
       succeeded: false,
       target: {
         agent: agent ?? (asString(input.agent) ?? '').slice(0, 32),
+        model,
         workspaceId: ws?.id ?? (asString(input.workspaceId) ?? null),
         workspaceName: ws?.name ?? null,
         worktreeSelector: ws?.selector ?? null,
-        scopeLabel: asString(input.scopeLabel) ? sanitizeText(asString(input.scopeLabel)!, 200) : null,
-        questionType: asString(input.questionType) ? sanitizeText(asString(input.questionType)!, 200) : null,
+        scopeLabel: frozenScope.label ?? (asString(input.scopeLabel) ? sanitizeText(asString(input.scopeLabel)!, 200) : null),
+        questionType: asString(input.questionType) ? sanitizeText(asString(input.questionType)!, 80) : null,
+        question: asString(input.question) ? sanitizeText(asString(input.question)!, 2000) : null,
         focusRequested: input.focus !== false
       },
+      scope: frozenScope,
+      snapshotStatus,
+      analysisUsage: emptyUsage(USAGE_NOTE),
       sessionId: null,
       sessionAddress: null,
       requestId: null,
@@ -579,6 +753,34 @@ export function createAnalysisChatService(
   function withStep(record: AnalysisChatRecord, step: AnalysisChatStep): AnalysisChatRecord {
     const steps = [...record.steps, { ...step, detail: sanitizeText(step.detail, 300) }].slice(-24)
     return { ...record, steps, updatedAt: nowIso() }
+  }
+
+  function currentSnapshotStatus(record: AnalysisChatRecord): AnalysisSnapshotStatus {
+    const { snapshotId, revision } = record.scope
+    if (!snapshotId || revision === null) return unboundSnapshotStatus(record.scope)
+    if (!options.snapshotLookup) return { state: 'available', hint: null }
+    const looked = options.snapshotLookup(snapshotId, revision)
+    if (looked.available) return { state: 'available', hint: null }
+    return { state: 'unavailable', hint: looked.hint || '固定快照版本已不可用；关联记录保留，请重新分析。' }
+  }
+
+  async function decorate(record: AnalysisChatRecord): Promise<AnalysisChatRecord> {
+    const snapshotStatus = currentSnapshotStatus(record)
+    let analysisUsage = record.analysisUsage ?? emptyUsage(USAGE_NOTE)
+    if (record.sessionId && options.readUsage) {
+      try {
+        const map = await options.readUsage([record.sessionId])
+        const found = map.get(record.sessionId)
+        if (found) {
+          analysisUsage = { ...found, note: USAGE_NOTE }
+        } else {
+          analysisUsage = { ...emptyUsage(USAGE_NOTE), status: 'missing' }
+        }
+      } catch {
+        if (analysisUsage.status !== 'known') analysisUsage = { ...emptyUsage(USAGE_NOTE), status: 'unavailable' }
+      }
+    }
+    return { ...record, snapshotStatus, analysisUsage }
   }
 
   async function verifyIdentity(
@@ -909,21 +1111,60 @@ export function createAnalysisChatService(
   }
 
   async function executeStart(analysisId: string, input: AnalysisChatInput): Promise<AnalysisChatRecord> {
-    const copyText = buildCopyText(input)
     const caps = await capabilities({ workspaceId: input.workspaceId })
     const agent = normalizeAgent(input.agent)
+    const model = normalizeModel(input.model)
+    const questionType = normalizeQuestionType(input.questionType)
+    const question = asString(input.question) ? sanitizeText(asString(input.question)!, 2000) : null
+    const effectivePrompt = asString(input.prompt)
+      ? input.prompt
+      : defaultPromptFor(questionType ?? '综合复盘', question, asString(input.scopeLabel) ?? null)
+    const copyText = buildCopyText({ ...input, prompt: effectivePrompt })
     const ws = caps.workspaces.find((w) => w.id === input.workspaceId) ?? null
-    const base = makeRecord(analysisId, input, ws, agent, copyText)
+    const inputScope = sanitizeScopeRef(input.scope)
+    const requestedSnapshotId = asString(input.snapshotId)
+    const requestedRevision =
+      typeof input.revision === 'number' && Number.isFinite(input.revision) ? Math.floor(input.revision) : null
+    let frozenScope = notBoundScope(inputScope, input)
+    let snapshotStatus: AnalysisSnapshotStatus = unboundSnapshotStatus(frozenScope)
+    let snapshotBlocked: string | null = null
+    if (requestedSnapshotId && requestedRevision !== null && requestedRevision >= 1) {
+      const looked = options.snapshotLookup
+        ? options.snapshotLookup(requestedSnapshotId, requestedRevision)
+        : { available: true, meta: null, hint: null }
+      if (looked.available) {
+        frozenScope = looked.meta
+          ? frozenScopeFromMeta(looked.meta)
+          : {
+              ...frozenScope,
+              snapshotId: requestedSnapshotId,
+              revision: requestedRevision,
+              label: frozenScope.label ?? inputScope?.label ?? null
+            }
+        snapshotStatus = { state: 'available', hint: null }
+      } else {
+        snapshotStatus = {
+          state: 'unavailable',
+          hint: looked.hint || '固定快照版本已不可用；关联记录保留，请重新分析。'
+        }
+        snapshotBlocked = '分析所用固定快照版本不可用（索引已重建或版本不匹配）；未启动对话，请重新分析'
+      }
+    }
+    const base = makeRecord(analysisId, input, ws, agent, model, frozenScope, snapshotStatus, copyText)
     const blockedReasons: string[] = []
     if (!caps.cli.available) blockedReasons.push('未发现 Orca CLI')
     else if (caps.cli.supportsChatSurface === false) blockedReasons.push('当前 CLI 不支持原生 Chat 启动')
     if (!caps.skill.available) blockedReasons.push(`缺少 ${ANALYSIS_SKILL_NAME} Skill`)
     if (!caps.privateIndex.available) blockedReasons.push('插件私有索引/存储不可用')
     if (!agent) blockedReasons.push('未指定有效的 Agent')
+    if (!model) blockedReasons.push('未选择模型 ID（不会静默改用默认模型）')
     if (!ws) blockedReasons.push('未明确选择唯一的目标工作区')
+    if (!questionType) blockedReasons.push('未选择受支持的问题类型')
+    if (questionType === '自定义问题' && !question) blockedReasons.push('自定义问题需要填写具体问题')
+    if (snapshotBlocked) blockedReasons.push(snapshotBlocked)
     if (!copyText.trim()) blockedReasons.push('缺少脱敏摘要或分析提示词')
 
-    if (blockedReasons.length > 0 || !cli || !cli.available || !agent || !ws) {
+    if (blockedReasons.length > 0 || !cli || !cli.available || !agent || !model || !ws || !questionType) {
       const detail = blockedReasons.length > 0 ? blockedReasons.join('；') : '能力条件未满足'
       return withStatus(
         withStep(base, { at: nowIso(), phase: 'capability', result: 'blocked', detail }),
@@ -934,7 +1175,7 @@ export function createAnalysisChatService(
       )
     }
 
-    const launchArgs = ['agent', 'launch', '--agent', agent, '--worktree', ws.selector, '--surface', 'chat']
+    const launchArgs = ['agent', 'launch', '--agent', agent, '--model', model, '--worktree', ws.selector, '--surface', 'chat']
     if (input.focus !== false) launchArgs.push('--focus')
     launchArgs.push('--json')
 
@@ -953,19 +1194,19 @@ export function createAnalysisChatService(
     const analysisId = normalizeAnalysisId(input?.analysisId)
     await ensureRecordsLoaded()
     const pending = startInFlight.get(analysisId)
-    if (pending) return pending
+    if (pending) return decorate(await pending)
     const existing = records.get(analysisId)
-    if (existing) return existing
+    if (existing) return decorate(existing)
     const task = executeStart(analysisId, input)
     startInFlight.set(analysisId, task)
     try {
-      return await task
+      return decorate(await task)
     } finally {
       startInFlight.delete(analysisId)
     }
   }
 
-  async function wait(input: { analysisId: string; timeoutSec?: number }): Promise<AnalysisChatRecord> {
+  async function waitInner(input: { analysisId: string; timeoutSec?: number }): Promise<AnalysisChatRecord> {
     const analysisId = asString(input?.analysisId)
     if (!analysisId) {
       const err = new Error('缺少分析标识 analysisId') as Error & { code: string }
@@ -1115,6 +1356,10 @@ export function createAnalysisChatService(
     )
   }
 
+  async function wait(input: { analysisId: string; timeoutSec?: number }): Promise<AnalysisChatRecord> {
+    return decorate(await waitInner(input))
+  }
+
   async function executeReplay(record: AnalysisChatRecord): Promise<AnalysisChatRecord> {
     if (!cli || !cli.available) return record
     if (record.status === 'send_unconfirmed' && record.requestId && record.sessionAddress) {
@@ -1149,7 +1394,9 @@ export function createAnalysisChatService(
         selector: record.target.worktreeSelector,
         hostId: 'local'
       }
-      const args = ['agent', 'launch', '--agent', record.target.agent, '--worktree', ws.selector, '--surface', 'chat']
+      const args = ['agent', 'launch', '--agent', record.target.agent]
+      if (record.target.model) args.push('--model', record.target.model)
+      args.push('--worktree', ws.selector, '--surface', 'chat')
       if (record.target.focusRequested) args.push('--focus')
       args.push('--retry-launch', record.operationId, '--json')
       const res = await safeCliRun(cli, args)
@@ -1179,11 +1426,11 @@ export function createAnalysisChatService(
       throw err
     }
     const pending = replayInFlight.get(analysisId)
-    if (pending) return pending
+    if (pending) return decorate(await pending)
     const task = executeReplay(existing)
     replayInFlight.set(analysisId, task)
     try {
-      return await task
+      return decorate(await task)
     } finally {
       replayInFlight.delete(analysisId)
     }
@@ -1192,8 +1439,19 @@ export function createAnalysisChatService(
   async function list(): Promise<AnalysisChatListOutput> {
     await ensureRecordsLoaded()
     const sorted = [...records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    return { records: sorted }
+    const out: AnalysisChatRecord[] = []
+    for (const record of sorted) out.push(await decorate(record))
+    return { records: out }
   }
 
-  return { capabilities, start, wait, replay, list }
+  async function sessionIds(): Promise<string[]> {
+    await ensureRecordsLoaded()
+    const ids = new Set<string>()
+    for (const record of records.values()) {
+      if (record.sessionId) ids.add(record.sessionId)
+    }
+    return [...ids]
+  }
+
+  return { capabilities, start, wait, replay, list, sessionIds }
 }

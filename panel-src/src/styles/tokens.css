@@ -1057,6 +1057,66 @@ html, body {
 }
 .pop-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
 
+/* ── AI 分析详情入口与首次确认 ───────────────────────────────────────── */
+.analysis-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.analysis-entry-menu-wrap { position: relative; }
+.analysis-entry-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 40;
+  min-width: 124px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.analysis-entry-menu button {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 5px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.analysis-entry-menu button:hover,
+.analysis-entry-menu button:focus-visible { background: var(--bg-card-hover); outline: none; }
+.analysis-confirm-card {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.analysis-summary-preview {
+  margin: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+
 /* ── AI 分析安全发起对话框 ───────────────────────────────────────────── */
 .analysis-entry-btn {
   display: inline-flex;

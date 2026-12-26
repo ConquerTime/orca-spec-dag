@@ -74,6 +74,16 @@ node plugin/bin/specdag-query.mjs --version
 
 CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` 返回未核验空集合与缺口、`evidence` 拒绝正文，`report` 保留同类缺口且只输出脱敏结论、耗时、Token、原因、建议与证据；摘要、任务、逐轮用量保持可用。`components` 与 `--version` 用于干净环境核对插件、CLI 与随附/已安装 Skill 是否同版，并给出缺组件的初始化或复制入口。
 
+### 从需求、Run、任务与派发详情发起独立 AI 复盘（`#12`）
+
+- 在需求、Run、任务和派发详情的「只读复查 · 固定范围与版本」卡片提供「AI 分析」主入口与「专项分析 ▾」下拉：可选择耗时、Token、编排、重复劳动、自定义问题；下拉菜单可用键盘 Esc 关闭，深浅主题沿用现有面板样式。
+- 首次打开先进入「首次使用确认」，显示范围、目标 Agent、模型、工作区、问题类型、点击时固定版本、脱敏摘要与可能消耗；点「取消」只关闭对话框，不创建会话、不发送消息。确认后才固定快照并只提交一次。
+- 模型不硬编码：`analysis.chat.capabilities` 通过 `orca agent models --agent <id> --worktree <selector> --json` 读取所选 Agent 的可用模型 ID 列表，对话框允许从列表选择或手填。`analysis.chat.start` 必须显式提供模型 ID；缺失时阻止启动并提示，不会静默改用默认模型。
+- 点击时由 `analysis.prepare` 固定快照（`snapshotId + revision + rulesVersion + dataVersion + asOf`）并生成脱敏摘要与默认分析提示；关联记录保存 `scope`。运行中的 `wait` / `list` 始终沿用点击时版本，新快照不会改写旧记录。私有索引被 `snapshot.rebuild` 清空后，分析关联、会话 ID、请求 ID 与独立用量仍保留，旧版本标记为「不可用」并给出重新分析提示；重复点击或状态未确认时不重新启动、不重发消息。
+- 新对话通过独立参数显式传递所选 `--agent`、`--model` 与 `--worktree id:<工作区>`、`--surface chat`，启动后先 `agent show` 核对 `kind=chat` 与会话 ID，再仅发送一次；启动/发送回执待确认时保留可复制脱敏摘要与提示词，会话关闭或从宿主列表消失后仍保留 `orca_session_id:...` 标识。
+- 分析会话用量独立核算：Worker 仅用分析记录中的会话 ID 读取该会话自身日志，在记录中单列 `analysisUsage`（Token、轮次、模型），不并入原任务、项目「沟通中」列表或项目总览基准。模拟样例新增 4,000 分析 Token 时，原任务 Worker 170,000 / 协调者 30,000 与固定快照账单保持不变。
+- 未实测项：受控真实 Orca 环境中的独立 Chat 报告与追问、真实 `--model` 在目标 Agent 上生效、会话关闭后按 ID 重新聚焦/回看以及原生对话聚焦。本票仅以模拟 Orca 宿主 Worker 公共请求响应与面板预览验证，未启动真实 Chat、未发送外部消息。
+
 ## 本地校验命令
 
 ```bash

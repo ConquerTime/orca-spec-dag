@@ -308,6 +308,51 @@ export function snapshotIndexStatus(indexDir: string): SnapshotIndexStatus {
   }
 }
 
+export function inspectSnapshotVersion(
+  indexDir: string,
+  snapshotId: string,
+  revision: number
+): { available: boolean; meta: SnapshotMeta | null; hint: string | null } {
+  let db: SqliteDatabase | null = null
+  try {
+    db = openReadOnly(indexDir)
+    const row = db.prepare('SELECT snapshot_id, revision, meta_json FROM snapshots WHERE snapshot_id = ?').get(snapshotId)
+    if (!row) {
+      return {
+        available: false,
+        meta: null,
+        hint: '点击时固定的快照已被重建或清除，旧版本不可用；分析关联仍保留，请重新发起分析。'
+      }
+    }
+    const storedRevision = Number(row.revision)
+    if (!Number.isFinite(storedRevision) || storedRevision !== revision) {
+      return {
+        available: false,
+        meta: null,
+        hint: `点击时固定的快照版本 rev ${revision} 已失效（当前 rev ${Number.isFinite(storedRevision) ? storedRevision : '未知'}）；不会静默改用新数据，请重新发起分析。`
+      }
+    }
+    const meta = JSON.parse(String(row.meta_json)) as SnapshotMeta
+    return { available: true, meta, hint: null }
+  } catch (error) {
+    const code = (error as { code?: string } | null)?.code
+    if (code === 'index_not_initialized') {
+      return {
+        available: false,
+        meta: null,
+        hint: '插件私有索引尚未初始化或已被清除；分析关联仍保留，请重新初始化并重新发起分析。'
+      }
+    }
+    return {
+      available: false,
+      meta: null,
+      hint: `固定快照版本当前不可读取（${code ?? 'index_unavailable'}）；分析关联仍保留，不会重复发送，请稍后查询或重新分析。`
+    }
+  } finally {
+    db?.close()
+  }
+}
+
 export function initializeSnapshotIndex(indexDir: string): SnapshotIndexStatus {
   if (!existsSync(indexDir)) mkdirSync(indexDir, { recursive: true })
   const dbPath = snapshotIndexDbPath(indexDir)
