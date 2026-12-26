@@ -1,7 +1,8 @@
-// Restricted trace/evidence evidence builder for Codex and Claude sessions.
-// Parses tool round trips by call ID, errors, compaction records, and explicitly-marked
-// model-activity estimates. Only structural metadata and content fingerprints enter the
-// private index; raw evidence text is read on demand, clipped and redacted before returning.
+// Restricted trace/evidence evidence builder for four provider sessions
+// (Claude / Codex / Antigravity / OMP). Parses tool round trips by call ID, errors,
+// compaction records, delegation records and explicitly-marked model-activity estimates.
+// Only structural metadata and content fingerprints enter the private index; raw evidence
+// text is read on demand, clipped and redacted before returning.
 
 import { createHash } from 'node:crypto'
 import type { LocalDispatchRecord } from './localOrchestration.ts'
@@ -12,6 +13,8 @@ import type {
   SnapshotEvidenceData,
   SnapshotEvidenceSelectionInput,
   SnapshotEvidenceSnippet,
+  SnapshotProviderCapability,
+  SnapshotProviderCoverage,
   SnapshotResolvedScope,
   SnapshotTraceEvent,
   SnapshotTraceFilters,
@@ -20,6 +23,16 @@ import type {
   SnapshotTraceSessionRecord,
   SnapshotTraceUsageRecord
 } from './protocol.ts'
+import {
+  buildProviderCoverage,
+  canEstimateModelActivity,
+  deepMissingCapabilities,
+  detectProviderLog,
+  isSupportedTraceProvider,
+  providerTraceProfile,
+  type ProviderCoverageStat,
+  type ProviderLogDetection
+} from './providerTrace.ts'
 import type { SessionTraceSource, SessionTraceSourceFile, TokenCollectionResult } from './tokenTailer.ts'
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'circuit_broken', 'abandoned', 'stopped'])
@@ -95,6 +108,8 @@ export type ParsedRecord = {
   compaction?: SnapshotCompactionDetail
   model?: string
   nativeKey?: string
+  /** Stable native record identity when the provider emits one (used to ignore duplicate imports). */
+  recordKey?: string | null
   usageNativeKey?: string | null
   input?: number
   output?: number
@@ -161,6 +176,8 @@ function extractErrorCode(obj: Record<string, unknown>): string | null {
     obj.code ??
     obj.error_code ??
     obj.errorCode ??
+    obj.errorClass ??
+    obj.error_class ??
     err?.code ??
     err?.type ??
     (typeof obj.subtype === 'string' ? obj.subtype : null) ??
@@ -174,21 +191,37 @@ function parseCompactionRecord(r: Record<string, unknown>, p: Record<string, unk
     meta?.preTokens,
     meta?.pre_tokens,
     meta?.pre_token_count,
+    meta?.tokensBefore,
+    meta?.tokens_before,
     p.pre_tokens,
     p.preTokens,
     p.token_count_before,
     p.pre_compaction_tokens,
-    r.pre_tokens
+    p.tokensBefore,
+    p.tokens_before,
+    r.pre_tokens,
+    r.preTokens,
+    r.tokensBefore,
+    r.tokens_before,
+    r.token_count_before
   )
   const postTokens = firstNumber(
     meta?.postTokens,
     meta?.post_tokens,
     meta?.post_token_count,
+    meta?.tokensAfter,
+    meta?.tokens_after,
     p.post_tokens,
     p.postTokens,
     p.token_count_after,
     p.post_compaction_tokens,
-    r.post_tokens
+    p.tokensAfter,
+    p.tokens_after,
+    r.post_tokens,
+    r.postTokens,
+    r.tokensAfter,
+    r.tokens_after,
+    r.token_count_after
   )
   const triggerRaw = meta?.trigger ?? p.trigger ?? r.trigger ?? null
   const trigger = typeof triggerRaw === 'string' ? sanitizeEvidenceText(triggerRaw, 40) || null : null
@@ -613,6 +646,587 @@ function parseCodexLine(
   return out
 }
 
+function isDelegateToolName(name: string | null | undefined): boolean {
+  if (!name) return false
+  return (
+    /^(task|agent|subagent|delegate|spawn|spawn_agent|dispatch_agent|delegate_task)$/i.test(name) ||
+    /^delegate[_-]/i.test(name)
+  )
+}
+
+function recordEventId(r: Record<string, unknown>, msg: Record<string, unknown> | null): string | null {
+  return optionalId(
+    r.uuid ??
+      r.event_id ??
+      r.eventId ??
+      r.record_id ??
+      r.recordId ??
+      r.id ??
+      msg?.id
+  )
+}
+
+function toolCallError(
+  r: Record<string, unknown>,
+  nested: Record<string, unknown>,
+  rawStatus: unknown
+): { isError: boolean; errorClass: string | null } {
+  const status = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : ''
+  const exitCode = firstNumber(r.exit_code, r.exitCode, nested.exit_code, nested.exitCode)
+  const isError =
+    r.is_error === true ||
+    r.isError === true ||
+    nested.is_error === true ||
+    nested.isError === true ||
+    status === 'error' ||
+    status === 'failed' ||
+    status === 'failure' ||
+    r.success === false ||
+    nested.success === false ||
+    Boolean(r.error_code ?? r.errorCode ?? r.errorClass ?? r.error_class) ||
+    (exitCode !== null && exitCode !== 0)
+  if (!isError) return { isError: false, errorClass: null }
+  const raw =
+    extractErrorCode(r) ??
+    extractErrorCode(nested) ??
+    (status && status !== 'error' && status !== 'failed' && status !== 'failure' ? status : null)
+  return { isError: true, errorClass: safeErrorClass(raw, 'tool_error') }
+}
+
+/**
+ * Antigravity transcript lines (step_index based usage plus optional tool/compaction/delegation/error
+ * records). Boundaries are only kept when the record has a timestamp; untimed records stay unknown.
+ */
+function parseAntigravityLine(
+  r: Record<string, unknown>,
+  state: { model: string },
+  fileIndex: number,
+  lineIdx: number
+): ParsedRecord[] {
+  const out: ParsedRecord[] = []
+  const line = lineIdx + 1
+  const t = parseTsSec(r.created_at ?? r.timestamp ?? r.ts ?? r.time)
+  const msg = asRecord(r.message)
+  const agent = extractAgentInfo(r, msg)
+  if (typeof r.model === 'string' && r.model.trim()) state.model = r.model.trim()
+  const rawType = typeof r.type === 'string' ? r.type : ''
+  const type = rawType.toLowerCase()
+  const recordKey = recordEventId(r, msg)
+
+  const hasTokensNumber =
+    typeof r.input_tokens === 'number' ||
+    typeof r.output_tokens === 'number' ||
+    typeof r.cache_read_tokens === 'number'
+  const usageKey = r.step_index !== undefined && r.step_index !== null ? String(r.step_index) : `l${lineIdx}`
+  const nativeKey = `agy:${usageKey}`
+  let usageNativeKey: string | null = null
+  if (hasTokensNumber) {
+    usageNativeKey = nativeKey
+    out.push({
+      kind: 'usage',
+      t,
+      fileIndex,
+      line,
+      model: state.model,
+      nativeKey,
+      recordKey,
+      input: firstNumber(r.input_tokens) ?? 0,
+      output: (firstNumber(r.output_tokens) ?? 0) + (firstNumber(r.thinking_tokens) ?? 0),
+      cacheRead: firstNumber(r.cache_read_tokens) ?? 0,
+      cacheWrite: firstNumber(r.cache_creation_tokens, r.cache_write_tokens) ?? 0,
+      ...agent
+    })
+  }
+
+  if (type === 'meta' || type === 'session') return out
+
+  const isCompaction =
+    type === 'compaction' ||
+    type === 'context_compaction' ||
+    type === 'context_compacted' ||
+    type === 'compact' ||
+    type === 'compact_boundary' ||
+    Boolean(r.compactMetadata || r.compact_metadata || r.compaction)
+  if (isCompaction) {
+    out.push({
+      kind: 'compaction',
+      t,
+      fileIndex,
+      line,
+      recordKey,
+      compaction: parseCompactionRecord(r, {}),
+      ...agent
+    })
+    return out
+  }
+
+  const toolCall =
+    asRecord(r.tool_call) ??
+    asRecord(r.toolCall) ??
+    asRecord(r.tool_use) ??
+    asRecord(r.function_call) ??
+    null
+  const isToolResult =
+    type === 'tool_result' ||
+    type === 'toolresult' ||
+    type === 'function_result' ||
+    type === 'tool_response' ||
+    type === 'delegate_result' ||
+    type === 'subagent_end' ||
+    Boolean(r.tool_result)
+  if (isToolResult) {
+    const nested = asRecord(r.tool_result) ?? r
+    const callId = safeCallId(
+      r.tool_call_id ??
+        r.tool_callId ??
+        r.toolCallId ??
+        r.tool_use_id ??
+        r.call_id ??
+        r.callId ??
+        nested.tool_call_id ??
+        nested.call_id ??
+        nested.tool_use_id
+    )
+    if (callId) {
+      const outcome = toolCallError(r, nested, r.status ?? r.outcome ?? r.state)
+      out.push({
+        kind: 'tool_result',
+        t,
+        fileIndex,
+        line,
+        callId,
+        recordKey,
+        isError: outcome.isError,
+        errorClass: outcome.errorClass,
+        ...agent
+      })
+    }
+    return out
+  }
+
+  if (type === 'error' || type === 'exception' || (r.error && !toolCall && type !== 'tool_call')) {
+    out.push({
+      kind: 'error',
+      t,
+      fileIndex,
+      line,
+      recordKey,
+      errorClass: extractErrorCode(r) ?? 'provider_error',
+      ...agent
+    })
+    return out
+  }
+
+  if (
+    type === 'user_message' ||
+    type === 'assistant_message' ||
+    type === 'message' ||
+    type === 'user' ||
+    type === 'assistant'
+  ) {
+    const roleRaw = typeof r.role === 'string' ? r.role.toLowerCase() : type.startsWith('assistant') ? 'assistant' : 'user'
+    const role: 'user' | 'assistant' = roleRaw === 'assistant' ? 'assistant' : 'user'
+    const text =
+      typeof r.text === 'string'
+        ? r.text
+        : typeof r.content === 'string'
+          ? r.content
+          : (msg && typeof msg.content === 'string' ? msg.content : '') || textContents(r.content ?? msg?.content).join('')
+    if (text.trim()) {
+      out.push({
+        kind: 'message',
+        t,
+        fileIndex,
+        line,
+        recordKey,
+        agentId: agent.agentId,
+        parentAgentId: agent.parentAgentId,
+        message: {
+          messageId:
+            recordKey ?? optionalId(r.message_id ?? r.messageId) ?? `agy-${role}:${fileIndex}:${lineIdx}`,
+          replyTo: optionalId(r.parentUuid ?? r.replyTo ?? r.reply_to ?? r.reply_to_id),
+          role,
+          explicitFrom: optionalId(r.from ?? r.sender),
+          explicitTo: optionalId(r.to ?? r.recipient),
+          retryOf: optionalId(r.retry_of ?? r.retryOf)
+        }
+      })
+    } else {
+      out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+    }
+    return out
+  }
+
+  const isToolUse =
+    type === 'tool_call' ||
+    type === 'toolcall' ||
+    type === 'tool_use' ||
+    type === 'function_call' ||
+    type === 'delegate' ||
+    type === 'subagent_start' ||
+    type === 'spawn_agent' ||
+    Boolean(toolCall) ||
+    (Boolean(r.tool_name || r.toolName) && Boolean(r.tool_call_id || r.call_id || r.id))
+  if (isToolUse) {
+    const callId = safeCallId(
+      r.tool_call_id ??
+        r.tool_callId ??
+        r.toolCallId ??
+        r.call_id ??
+        r.callId ??
+        r.tool_use_id ??
+        toolCall?.tool_call_id ??
+        toolCall?.id ??
+        toolCall?.call_id ??
+        r.id
+    )
+    if (callId) {
+      const rawName =
+        r.tool_name ??
+        r.toolName ??
+        toolCall?.tool_name ??
+        toolCall?.toolName ??
+        toolCall?.name ??
+        r.name ??
+        (type === 'delegate' || type === 'subagent_start' || type === 'spawn_agent' ? 'spawn_agent' : null)
+      const toolName = typeof rawName === 'string' ? sanitizeEvidenceText(rawName, 80) || null : null
+      const delegateRaw =
+        r.delegate_type ??
+        r.delegateType ??
+        r.subagent_type ??
+        r.subagentType ??
+        r.agent_type ??
+        toolCall?.delegate_type ??
+        toolCall?.subagent_type ??
+        toolCall?.agent_type
+      const delegateType =
+        isDelegateToolName(toolName) || type === 'delegate' || type === 'subagent_start'
+          ? optionalId(delegateRaw)
+          : null
+      out.push({
+        kind: 'tool_use',
+        t,
+        fileIndex,
+        line,
+        callId,
+        toolName,
+        delegateType,
+        recordKey,
+        usageNativeKey,
+        ...agent
+      })
+    }
+  }
+  return out
+}
+
+/**
+ * OMP session lines (message.usage + model_change + optional toolCall/toolResult, compaction,
+ * error and sub-agent records). No reliable request boundary exists, so usage stays a point event.
+ */
+function parseOmpLine(
+  r: Record<string, unknown>,
+  state: { model: string },
+  fileIndex: number,
+  lineIdx: number
+): ParsedRecord[] {
+  const out: ParsedRecord[] = []
+  const line = lineIdx + 1
+  const rawType = typeof r.type === 'string' ? r.type : ''
+  const type = rawType.toLowerCase()
+  const msg = asRecord(r.message) ?? r
+  const t = parseTsSec(r.timestamp ?? r.ts ?? r.time ?? msg.timestamp)
+  const agent = extractAgentInfo(r, msg)
+  const recordKey = recordEventId(r, msg)
+
+  if (type === 'model_change' || type === 'modelchange') {
+    if (typeof r.model === 'string' && r.model) state.model = r.model
+    out.push({ kind: 'boundary', t, fileIndex, line, ...agent })
+    return out
+  }
+  if (type === 'session' || type === 'meta' || type === 'header') return out
+
+  const isCompaction =
+    type === 'compaction' ||
+    type === 'context_compaction' ||
+    type === 'context_compacted' ||
+    type === 'compact' ||
+    type === 'compact_boundary' ||
+    Boolean(r.compaction || r.compactMetadata || r.compact_metadata)
+  if (isCompaction && !msg.usage && !msg.content) {
+    out.push({
+      kind: 'compaction',
+      t,
+      fileIndex,
+      line,
+      recordKey,
+      compaction: parseCompactionRecord(r, msg),
+      ...agent
+    })
+    return out
+  }
+
+  if (type === 'error' || type === 'exception') {
+    out.push({
+      kind: 'error',
+      t,
+      fileIndex,
+      line,
+      recordKey,
+      errorClass: extractErrorCode(r) ?? extractErrorCode(msg) ?? 'provider_error',
+      ...agent
+    })
+    return out
+  }
+
+  const topToolCall = asRecord(r.toolCall) ?? asRecord(r.tool_call) ?? asRecord(r.tool_use) ?? null
+  const isTopToolUse =
+    type === 'tool_call' ||
+    type === 'toolcall' ||
+    type === 'tool_use' ||
+    type === 'tool_execution_start' ||
+    type === 'toolexecutionstart' ||
+    type === 'delegate' ||
+    type === 'subagent_start'
+  if (isTopToolUse || (!r.message && topToolCall)) {
+    const callId = safeCallId(
+      r.toolCallId ??
+        r.tool_call_id ??
+        r.call_id ??
+        r.callId ??
+        topToolCall?.toolCallId ??
+        topToolCall?.tool_call_id ??
+        topToolCall?.id ??
+        r.id
+    )
+    if (callId) {
+      const rawName =
+        r.toolName ??
+        r.tool_name ??
+        topToolCall?.toolName ??
+        topToolCall?.name ??
+        r.name ??
+        (type === 'delegate' || type === 'subagent_start' ? 'task' : null)
+      const toolName = typeof rawName === 'string' ? sanitizeEvidenceText(rawName, 80) || null : null
+      const args = asRecord(r.args ?? r.arguments ?? r.input) ?? asRecord(topToolCall?.args ?? topToolCall?.arguments ?? topToolCall?.input)
+      const delegateRaw =
+        r.agent_id ??
+        r.agentId ??
+        r.subagent_type ??
+        r.delegate_type ??
+        args?.agent_id ??
+        args?.agentId ??
+        args?.subagent_type ??
+        args?.agent_type
+      const delegateType = isDelegateToolName(toolName) ? optionalId(delegateRaw) : null
+      out.push({
+        kind: 'tool_use',
+        t,
+        fileIndex,
+        line,
+        callId,
+        toolName,
+        delegateType,
+        recordKey,
+        usageNativeKey: null,
+        ...agent
+      })
+    }
+    return out
+  }
+
+  const isTopToolResult =
+    type === 'tool_result' ||
+    type === 'toolresult' ||
+    type === 'tool_execution_end' ||
+    type === 'toolexecutionend' ||
+    type === 'delegate_result' ||
+    type === 'subagent_end'
+  if (isTopToolResult) {
+    const nested = asRecord(r.tool_result) ?? asRecord(r.result) ?? r
+    const callId = safeCallId(
+      r.toolCallId ??
+        r.tool_call_id ??
+        r.tool_use_id ??
+        r.call_id ??
+        r.callId ??
+        nested.toolCallId ??
+        nested.tool_call_id ??
+        nested.tool_use_id
+    )
+    if (callId) {
+      const outcome = toolCallError(r, nested, r.status ?? r.outcome ?? r.state)
+      out.push({
+        kind: 'tool_result',
+        t,
+        fileIndex,
+        line,
+        callId,
+        recordKey,
+        isError: outcome.isError,
+        errorClass: outcome.errorClass,
+        ...agent
+      })
+    }
+    return out
+  }
+
+  const roleRaw = typeof msg.role === 'string' ? msg.role.toLowerCase() : type === 'message' ? '' : ''
+  const role =
+    roleRaw === 'toolresult' || roleRaw === 'tool_result' || roleRaw === 'tool'
+      ? 'tool'
+      : roleRaw === 'assistant'
+        ? 'assistant'
+        : roleRaw === 'user'
+          ? 'user'
+          : ''
+
+  const usage = asRecord(msg.usage)
+  const mid = typeof msg.id === 'string' && msg.id ? msg.id : typeof r.id === 'string' && r.id ? r.id : ''
+  const nativeKeyRaw = mid || `l${lineIdx}`
+  const nativeKey = `omp:${nativeKeyRaw}`
+  let usageNativeKey: string | null = null
+  if (usage && (usage.input || usage.output || usage.cacheRead || usage.totalTokens)) {
+    usageNativeKey = nativeKey
+    out.push({
+      kind: 'usage',
+      t,
+      fileIndex,
+      line,
+      model: typeof msg.model === 'string' && msg.model ? msg.model : state.model,
+      nativeKey,
+      recordKey,
+      input: firstNumber(usage.input) ?? 0,
+      output: firstNumber(usage.output) ?? 0,
+      cacheRead: firstNumber(usage.cacheRead) ?? 0,
+      cacheWrite: firstNumber(usage.cacheWrite) ?? 0,
+      ...agent
+    })
+  }
+
+  const contentRaw = Array.isArray(msg.content) ? msg.content : Array.isArray(r.content) ? r.content : []
+  const plainText =
+    typeof msg.content === 'string'
+      ? msg.content
+      : typeof r.content === 'string'
+        ? r.content
+        : textContents(contentRaw).join('')
+
+  if ((role === 'user' || role === 'assistant') && plainText.trim()) {
+    out.push({
+      kind: 'message',
+      t,
+      fileIndex,
+      line,
+      recordKey,
+      agentId: agent.agentId,
+      parentAgentId: agent.parentAgentId,
+      message: {
+        messageId: optionalId(msg.id ?? r.uuid ?? r.id) ?? `omp-${role}:${fileIndex}:${lineIdx}`,
+        replyTo: optionalId(msg.replyTo ?? msg.parentUuid ?? r.replyTo ?? r.parentUuid ?? r.parent_id),
+        role,
+        explicitFrom: optionalId(msg.from ?? r.from ?? r.sender),
+        explicitTo: optionalId(msg.to ?? r.to ?? r.recipient),
+        retryOf: optionalId(msg.retryOf ?? r.retryOf ?? r.retry_of)
+      }
+    })
+  }
+
+  let sawResult = false
+  for (const rawItem of contentRaw) {
+    const item = asRecord(rawItem)
+    if (!item) continue
+    const rawItemType = typeof item.type === 'string' ? item.type : ''
+    const itemType = rawItemType.toLowerCase()
+    if (itemType === 'toolcall' || itemType === 'tool_use' || itemType === 'tool_call' || itemType === 'function_call') {
+      const callId = safeCallId(
+        item.toolCallId ?? item.tool_call_id ?? item.tool_use_id ?? item.id ?? item.call_id ?? item.callId
+      )
+      if (!callId) continue
+      const rawName =
+        item.toolName ??
+        item.tool_name ??
+        item.name ??
+        asRecord(item.function)?.name
+      const toolName = typeof rawName === 'string' ? sanitizeEvidenceText(rawName, 80) || null : null
+      const args = asRecord(item.args ?? item.arguments ?? item.input)
+      const delegateRaw =
+        item.agent_id ??
+        item.agentId ??
+        item.subagent_type ??
+        item.delegate_type ??
+        args?.agent_id ??
+        args?.agentId ??
+        args?.subagent_type ??
+        args?.agent_type
+      const delegateType = isDelegateToolName(toolName) ? optionalId(delegateRaw) : null
+      out.push({
+        kind: 'tool_use',
+        t,
+        fileIndex,
+        line,
+        callId,
+        toolName,
+        delegateType,
+        recordKey,
+        usageNativeKey,
+        ...agent
+      })
+      continue
+    }
+    if (
+      itemType === 'tool_result' ||
+      itemType === 'toolresult' ||
+      itemType === 'tool_result_item' ||
+      (item.tool_use_id && itemType.includes('result')) ||
+      (item.toolCallId && itemType.includes('result'))
+    ) {
+      const callId = safeCallId(
+        item.tool_use_id ?? item.toolCallId ?? item.tool_call_id ?? item.call_id ?? item.callId ?? item.id
+      )
+      if (!callId) continue
+      sawResult = true
+      const nested = asRecord(item.tool_result) ?? item
+      const outcome = toolCallError(
+        { ...r, is_error: item.is_error === true || item.isError === true || msg.is_error === true || msg.isError === true ? true : r.is_error, error_code: item.error_code ?? item.errorCode ?? msg.errorCode },
+        nested,
+        item.status ?? msg.status ?? r.status
+      )
+      out.push({
+        kind: 'tool_result',
+        t,
+        fileIndex,
+        line,
+        callId,
+        recordKey,
+        isError: outcome.isError,
+        errorClass: outcome.errorClass,
+        ...agent
+      })
+    }
+  }
+
+  if (role === 'tool' && !sawResult) {
+    const callId = safeCallId(msg.toolCallId ?? msg.tool_call_id ?? msg.tool_use_id ?? r.toolCallId ?? r.tool_call_id ?? r.tool_use_id)
+    if (callId) {
+      const nested = asRecord(msg.tool_result) ?? msg
+      const outcome = toolCallError(msg, nested, msg.status ?? r.status)
+      out.push({
+        kind: 'tool_result',
+        t,
+        fileIndex,
+        line,
+        callId,
+        recordKey,
+        isError: msg.isError === true || msg.is_error === true || outcome.isError,
+        errorClass: outcome.errorClass ?? (msg.isError === true || msg.is_error === true ? safeErrorClass(extractErrorCode(msg), 'tool_error') : null),
+        ...agent
+      })
+    }
+  }
+  return out
+}
+
 type SourceFileInput = {
   fileIndex: number
   fileVersion: string
@@ -621,13 +1235,15 @@ type SourceFileInput = {
   parentAgentId?: string | null
 }
 
-/** Parse raw Claude/Codex log text into structural records (never persisted raw). */
+/** Parse raw Claude/Codex/Antigravity/OMP log text into structural records (never persisted raw). */
 export function parseSessionTraceRecords(
   provider: string,
   files: SourceFileInput[]
 ): ParsedRecord[] {
   const out: ParsedRecord[] = []
-  const codexState = { model: 'codex' }
+  const state = {
+    model: provider === 'codex' ? 'codex' : provider === 'antigravity' ? 'antigravity' : provider === 'omp' ? 'omp' : provider
+  }
   files.forEach((file, fileIndex) => {
     const lines = file.content.split('\n')
     lines.forEach((rawLine, lineIdx) => {
@@ -645,8 +1261,12 @@ export function parseSessionTraceRecords(
         provider === 'claude'
           ? parseClaudeLine(obj, fileIndex, lineIdx)
           : provider === 'codex'
-            ? parseCodexLine(obj, asRecord(obj.payload) ?? {}, codexState, fileIndex, lineIdx)
-            : []
+            ? parseCodexLine(obj, asRecord(obj.payload) ?? {}, state, fileIndex, lineIdx)
+            : provider === 'antigravity'
+              ? parseAntigravityLine(obj, state, fileIndex, lineIdx)
+              : provider === 'omp'
+                ? parseOmpLine(obj, state, fileIndex, lineIdx)
+                : []
       for (const rec of parsedRecords) {
         if (!rec.agentId && file.agentId) {
           rec.agentId = file.agentId
@@ -688,6 +1308,49 @@ export type TraceBuildResult = {
   evidence: SnapshotEvidenceBindingRow[]
   sessions: SnapshotTraceSessionRecord[]
   usage: SnapshotTraceUsageRecord[]
+  coverage: SnapshotProviderCoverage[]
+}
+
+/** Stable de-duplication key for non-tool records; repeated imports keep the same key. */
+export function recordDedupeKey(provider: string, rec: ParsedRecord): string {
+  if (rec.recordKey) return `${provider}|${rec.kind}|${rec.recordKey}`
+  if (rec.kind === 'usage') {
+    return `${provider}|usage|${rec.nativeKey ?? `${rec.t ?? ''}|${rec.input ?? 0}|${rec.output ?? 0}|${rec.cacheRead ?? 0}|${rec.cacheWrite ?? 0}`}`
+  }
+  if (rec.kind === 'compaction') {
+    return `${provider}|compaction|${rec.t ?? ''}|${rec.compaction?.preTokens ?? ''}|${rec.compaction?.postTokens ?? ''}|${rec.compaction?.trigger ?? ''}`
+  }
+  if (rec.kind === 'error') {
+    return `${provider}|error|${rec.t ?? ''}|${rec.errorClass ?? ''}|${rec.callId ?? ''}`
+  }
+  if (rec.kind === 'message') {
+    return `${provider}|message|${rec.message?.role ?? ''}|${rec.message?.messageId ?? ''}`
+  }
+  if (rec.kind === 'tool_use' || rec.kind === 'tool_result') {
+    return `${provider}|${rec.kind}|${rec.callId ?? ''}`
+  }
+  return `${provider}|${rec.kind}|${rec.t ?? ''}|${rec.fileIndex}|${rec.line}`
+}
+
+function capabilityLabel(cap: SnapshotProviderCapability): string {
+  switch (cap) {
+    case 'usage':
+      return '用量'
+    case 'tool':
+      return '工具'
+    case 'error':
+      return '错误'
+    case 'compaction':
+      return '压缩'
+    case 'delegation':
+      return '委派'
+    case 'message':
+      return '消息'
+    case 'model_activity':
+      return '模型活动'
+    case 'subagent':
+      return '子 Agent'
+  }
 }
 
 function scopeObjectKey(scope: SnapshotResolvedScope, dispatchId: string | null, runId: string | null): string {
@@ -801,6 +1464,7 @@ function chooseEntry(
   const exclusive = entries.filter((e) => e.exclusive)
   if (exclusive.length === 1) {
     const entry = exclusive[0]
+    if (anchor === null) return { entry, ambiguous: false }
     if (!withinScopeWindow(entry, anchor)) return { entry: null, ambiguous: false }
     if (entry.windowStart !== null && anchor !== null && anchor < entry.windowStart) return { entry: null, ambiguous: false }
     if (entry.windowEnd !== null && anchor !== null && anchor >= entry.windowEnd) return { entry: null, ambiguous: false }
@@ -824,7 +1488,46 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
   const evidence: SnapshotEvidenceBindingRow[] = []
   const sessionRecords: SnapshotTraceSessionRecord[] = []
   const usageRecords: SnapshotTraceUsageRecord[] = []
+  const coverageByProvider = new Map<string, ProviderCoverageStat>()
   const bySession = buildSessionEntries(opts)
+
+  const statFor = (provider: string): ProviderCoverageStat => {
+    let stat = coverageByProvider.get(provider)
+    if (!stat) {
+      const profile = providerTraceProfile(provider)
+      stat = {
+        provider,
+        logVersion: `${profile?.baseVersion ?? 'unknown'}/unknown`,
+        versionBasis: 'unknown',
+        observedFields: [],
+        sessions: 0,
+        files: 0,
+        unavailable: false,
+        sourceReason: null,
+        counts: {},
+        eventCount: 0,
+        usageEventCount: 0,
+        knownTokens: 0
+      }
+      coverageByProvider.set(provider, stat)
+    }
+    return stat
+  }
+  const bumpCount = (stat: ProviderCoverageStat, capability: SnapshotProviderCapability, amount = 1): void => {
+    stat.counts[capability] = (stat.counts[capability] ?? 0) + amount
+  }
+  const mergeDetection = (stat: ProviderCoverageStat, detection: ProviderLogDetection): void => {
+    const fields = new Set([...stat.observedFields, ...detection.observedFields])
+    stat.observedFields = [...fields].sort()
+    if (
+      detection.versionBasis === 'declared' ||
+      stat.versionBasis === 'unknown' ||
+      (stat.versionBasis === 'inferred' && detection.versionBasis === 'inferred')
+    ) {
+      stat.logVersion = detection.logVersion
+      stat.versionBasis = detection.versionBasis
+    }
+  }
 
   const sortedSessions = [...bySession.keys()].sort()
   for (const sessionId of sortedSessions) {
@@ -838,8 +1541,12 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
     const provider = firstEntry.provider
     const knownTokens = entries.reduce((sum, e) => sum + e.knownTokens, 0)
     const source = opts.traceSources.get(sessionId)
+    const providerStat = statFor(provider)
+    providerStat.sessions++
+    providerStat.knownTokens += knownTokens
 
-    if (provider !== 'claude' && provider !== 'codex') {
+    if (!isSupportedTraceProvider(provider)) {
+      if (knownTokens > 0) bumpCount(providerStat, 'usage')
       sessionRecords.push({
         sessionId,
         dispatchId: firstEntry.dispatchId,
@@ -851,7 +1558,7 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
       })
       gaps.push({
         code: 'provider_trace_unsupported',
-        message: `${provider} 暂不提供工具与压缩明细，基础用量统计保持可用`,
+        message: `${provider} 暂不提供工具、压缩与委派明细，保留任务、状态与已知用量（${knownTokens}）`,
         provider,
         sessionId,
         dispatchId: firstEntry.dispatchId,
@@ -862,6 +1569,9 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
 
     if (!source || !source.available || source.files.length === 0) {
       const reason = source?.reason ?? 'source_not_collected'
+      if (knownTokens > 0) bumpCount(providerStat, 'usage')
+      providerStat.unavailable = true
+      providerStat.sourceReason = reason
       sessionRecords.push({
         sessionId,
         dispatchId: firstEntry.dispatchId,
@@ -881,6 +1591,10 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
       })
       continue
     }
+
+    const detection = detectProviderLog(provider, source.files)
+    mergeDetection(providerStat, detection)
+    providerStat.files += source.files.length
 
     sessionRecords.push({
       sessionId,
@@ -916,7 +1630,15 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
     let orphanReturns = 0
     let ambiguous = 0
     let duplicateCalls = 0
+    let duplicateRecords = 0
     let sessionSeq = 0
+    const eventsStart = events.length
+    const seenRecordKeys = new Set<string>()
+    const completedCalls = new Set<string>()
+    const seenOrphanReturns = new Set<string>()
+    let sessionMessageCount = 0
+    let sessionUsageCount = 0
+    const sessionSubagentIds = new Set<string>()
 
     const emit = (
       event: Omit<SnapshotTraceEvent, 'eventId' | 'evidenceRef' | 'sessionId' | 'dispatchId' | 'sourceVersion'>,
@@ -1052,22 +1774,40 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
 
     for (const rec of ordered) {
       const fileVersion = files[rec.fileIndex]?.fileVersion ?? ''
+      if (rec.kind === 'boundary' || rec.kind === 'message' || rec.kind === 'usage' || rec.kind === 'compaction' || rec.kind === 'error') {
+        const dedupeKey = recordDedupeKey(provider, rec)
+        if (seenRecordKeys.has(dedupeKey)) {
+          duplicateRecords++
+          continue
+        }
+        seenRecordKeys.add(dedupeKey)
+      }
       if (rec.kind === 'boundary') {
         if (rec.t !== null) modelBoundaryByAgent.set(boundaryKey(rec.agentId), rec.t)
         continue
       }
       if (rec.kind === 'message') {
+        sessionMessageCount++
+        if (rec.agentId) sessionSubagentIds.add(rec.agentId)
         if (rec.message?.role === 'user' && rec.t !== null) {
           modelBoundaryByAgent.set(boundaryKey(rec.agentId), rec.t)
         }
         continue
       }
       if (rec.kind === 'usage') {
+        sessionUsageCount++
+        if (rec.agentId) sessionSubagentIds.add(rec.agentId)
         const turnId = resolveTurnIdForUsage(sessionId, rec.nativeKey, entries, opts.tokenResult)
         const aKey = boundaryKey(rec.agentId)
         const modelBoundary = modelBoundaryByAgent.get(aKey) ?? null
         const agentMeta = rawAgentForRec(rec)
-        if (modelBoundary !== null && rec.t !== null && rec.t > modelBoundary && rec.t - modelBoundary <= MAX_MODEL_ACTIVITY_GAP_SEC) {
+        if (
+          canEstimateModelActivity(provider) &&
+          modelBoundary !== null &&
+          rec.t !== null &&
+          rec.t > modelBoundary &&
+          rec.t - modelBoundary <= MAX_MODEL_ACTIVITY_GAP_SEC
+        ) {
           emit(
             {
               ...baseEvent(),
@@ -1112,6 +1852,7 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
       if (rec.kind === 'compaction') {
         const detail = rec.compaction ?? { trigger: null, preTokens: null, postTokens: null }
         const agentMeta = rawAgentForRec(rec)
+        if (rec.agentId) sessionSubagentIds.add(rec.agentId)
         emit(
           {
             ...baseEvent(),
@@ -1129,6 +1870,7 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
       }
       if (rec.kind === 'error') {
         const agentMeta = rawAgentForRec(rec)
+        if (rec.agentId) sessionSubagentIds.add(rec.agentId)
         emit(
           {
             ...baseEvent(),
@@ -1148,8 +1890,9 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
       if (rec.kind === 'tool_use') {
         const callId = rec.callId ?? ''
         if (!callId) continue
+        if (rec.agentId) sessionSubagentIds.add(rec.agentId)
         const usageTurnId = resolveTurnIdForUsage(sessionId, rec.usageNativeKey ?? undefined, entries, opts.tokenResult)
-        if (pending.has(callId)) {
+        if (pending.has(callId) || completedCalls.has(callId)) {
           duplicateCalls++
           continue
         }
@@ -1159,11 +1902,18 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
       if (rec.kind === 'tool_result') {
         const callId = rec.callId ?? ''
         if (!callId) continue
+        if (rec.agentId) sessionSubagentIds.add(rec.agentId)
+        if (completedCalls.has(callId)) {
+          duplicateCalls++
+          continue
+        }
         const open = pending.get(callId)
         if (open) {
           pending.delete(callId)
+          completedCalls.add(callId)
           const start = open.record.t
           const end = rec.t
+          const boundsMissing = start === null || end === null
           const sameFile = open.record.fileIndex === rec.fileIndex
           const lineStart = sameFile ? Math.min(open.record.line, rec.line) : rec.line
           const lineEnd = sameFile ? Math.max(open.record.line, rec.line) : rec.line
@@ -1186,13 +1936,19 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
               durationSec: start !== null && end !== null ? round3(end - start) : null,
               turnId: open.turnId,
               usageTurnId: open.usageTurnId,
-              missing: false,
+              missing: boundsMissing,
+              reason: boundsMissing ? 'missing_time_bounds' : null,
               ...toolAgent
             },
             { fileIndex: rec.fileIndex, fileVersion, lineStart, lineEnd, objectKey: '', dispatchId: null, runId: null }
           )
           if (rec.isError) emitToolResultError(callId, end, rec.errorClass ?? 'tool_error', open.usageTurnId, { fileIndex: rec.fileIndex, fileVersion, line: rec.line }, open.record.agentId ?? null, open.record.parentAgentId ?? null)
         } else {
+          if (seenOrphanReturns.has(callId)) {
+            duplicateCalls++
+            continue
+          }
+          seenOrphanReturns.add(callId)
           orphanReturns++
           const orphanAgent = rawAgentForRec(rec)
           emitToolResultError(callId, rec.t, rec.errorClass ?? 'tool_error', null, { fileIndex: rec.fileIndex, fileVersion, line: rec.line }, rec.agentId ?? null, rec.parentAgentId ?? null)
@@ -1301,6 +2057,58 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
         count: duplicateCalls
       })
     }
+    if (duplicateRecords > 0) {
+      gaps.push({
+        code: 'duplicate_records_ignored',
+        message: `已忽略 ${duplicateRecords} 条重复导入记录，不重复记账`,
+        provider,
+        sessionId,
+        dispatchId: firstEntry.dispatchId,
+        count: duplicateRecords
+      })
+    }
+
+    const sessionEvents = events.slice(eventsStart)
+    const sessionCounts: Record<string, number> = { tool: 0, delegation: 0, error: 0, compaction: 0, model_activity: 0 }
+    for (const ev of sessionEvents) {
+      if (ev.agentId && ev.agentId !== sessionId) sessionSubagentIds.add(ev.agentId)
+      if (ev.kind === 'tool') {
+        if (ev.toolFamily === 'delegate') sessionCounts.delegation++
+        else sessionCounts.tool++
+      } else if (ev.kind === 'error') {
+        sessionCounts.error++
+      } else if (ev.kind === 'compaction') {
+        sessionCounts.compaction++
+      } else if (ev.kind === 'model_activity') {
+        sessionCounts.model_activity++
+      }
+    }
+    const usageCounted = sessionUsageCount > 0 ? sessionUsageCount : knownTokens > 0 ? 1 : 0
+    bumpCount(providerStat, 'usage', usageCounted)
+    if (sessionMessageCount > 0) bumpCount(providerStat, 'message', sessionMessageCount)
+    for (const cap of ['tool', 'delegation', 'error', 'compaction', 'model_activity'] as const) {
+      if (sessionCounts[cap] > 0) bumpCount(providerStat, cap, sessionCounts[cap])
+    }
+    if (sessionSubagentIds.size > 0) bumpCount(providerStat, 'subagent', sessionSubagentIds.size)
+    providerStat.eventCount += sessionEvents.length
+    providerStat.usageEventCount += sessionUsageCount
+
+    if (provider === 'antigravity' || provider === 'omp') {
+      const profile = providerTraceProfile(provider)
+      const missingDeep = deepMissingCapabilities(provider).filter((cap) => (sessionCounts[cap] ?? 0) === 0)
+      if (profile && missingDeep.length > 0) {
+        const labels = missingDeep.map((cap) => capabilityLabel(cap)).join('、')
+        gaps.push({
+          code: 'provider_trace_partial',
+          message: `${profile.provider}（${detection.logVersion}）缺少 ${labels} 明细，已保留派发、状态与已知用量（${knownTokens}）；空明细不代表没有活动`,
+          provider,
+          sessionId,
+          dispatchId: firstEntry.dispatchId,
+          count: missingDeep.length,
+          knownTokens
+        })
+      }
+    }
   }
 
   const kindRank: Record<SnapshotTraceKind, number> = { tool: 0, error: 1, compaction: 2, model_activity: 3 }
@@ -1312,7 +2120,14 @@ export function buildTraceIndex(opts: TraceBuildContext): TraceBuildResult {
     if (kr !== 0) return kr
     return a.eventId.localeCompare(b.eventId)
   })
-  return { events, gaps, evidence, sessions: sessionRecords, usage: usageRecords }
+  return {
+    events,
+    gaps,
+    evidence,
+    sessions: sessionRecords,
+    usage: usageRecords,
+    coverage: buildProviderCoverage([...coverageByProvider.values()])
+  }
 }
 
 export function normalizeTraceKinds(raw: unknown): SnapshotTraceKind[] {

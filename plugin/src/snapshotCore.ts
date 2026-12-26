@@ -28,6 +28,7 @@ import {
   type SnapshotSummaryData,
   type SnapshotTaskDependency,
   type SnapshotTaskDispatch,
+  type SnapshotProviderCoverage,
   type SnapshotTaskItem,
   type SnapshotTraceEvent,
   type SnapshotTraceGap,
@@ -442,6 +443,7 @@ export function buildSnapshotData(opts: BuildContext): {
   traceGaps: SnapshotTraceGap[]
   evidence: SnapshotEvidenceBindingRow[]
   traceSessions: SnapshotTraceSessionRecord[]
+  traceCoverage: SnapshotProviderCoverage[]
   waterfall: WaterfallBuildResult
   sequence: SnapshotSequenceCore
 } {
@@ -1037,7 +1039,7 @@ export function buildSnapshotData(opts: BuildContext): {
         windowEnd,
         nowSec
       })
-    : { events: [], gaps: [], evidence: [], sessions: [], usage: [] }
+    : { events: [], gaps: [], evidence: [], sessions: [], usage: [], coverage: [] }
   const waterfall = buildWaterfallView({
     scope,
     dispatches: dispatches.map((d) => {
@@ -1059,6 +1061,7 @@ export function buildSnapshotData(opts: BuildContext): {
     traceUsage: traceBuilt.usage,
     traceGaps: traceBuilt.gaps,
     traceSessions: traceBuilt.sessions,
+    traceCoverage: traceBuilt.coverage,
     nowSec
   })
   const sequenceBuilt = buildCommunicationSequence({
@@ -1070,6 +1073,8 @@ export function buildSnapshotData(opts: BuildContext): {
       coordinatorSessionId: opts.bundle.runs.get(id)?.coordinatorSessionId ?? null
     })),
     traceSources: opts.traceSources ?? new Map(),
+    traceGaps: traceBuilt.gaps,
+    traceCoverage: traceBuilt.coverage,
     windowStart,
     windowEnd,
     nowSec
@@ -1088,13 +1093,15 @@ export function buildSnapshotData(opts: BuildContext): {
     traceGaps: traceBuilt.gaps,
     evidence: traceBuilt.evidence,
     traceSessions: traceBuilt.sessions,
+    traceCoverage: traceBuilt.coverage,
     waterfall,
     sequence: {
       participants: sequenceBuilt.participants,
       events: sequenceBuilt.events,
       parallelWindows: sequenceBuilt.parallelWindows,
       gaps: sequenceBuilt.gaps,
-      notes: sequenceBuilt.notes
+      notes: sequenceBuilt.notes,
+      coverage: sequenceBuilt.coverage
     }
   }
 }

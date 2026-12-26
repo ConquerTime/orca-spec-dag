@@ -35,8 +35,9 @@ export type TokenEvent = {
 const PROVIDER_COVERAGE_NOTES: Record<string, string> = {
   claude: 'Claude：新增输入取 input_tokens，缓存读/写取 cache_read_input_tokens / cache_creation_input_tokens；忽略合成消息',
   codex: 'Codex：原始 input_tokens 扣除 cached_input_tokens 得新增输入；缓存写取 cache_write_input_tokens / cache_creation_input_tokens（缺省记 0）；重复 total_token_usage 签名已忽略',
-  antigravity: 'Antigravity：按 step_index 覆盖去重；输出含 thinking_tokens；缓存读/写取 cache_read_tokens / cache_creation_tokens',
-  omp: 'OMP：读取 message.usage 的新增输入、输出、缓存读写；随 message 记录模型',
+  antigravity:
+    'Antigravity：按 step_index 覆盖去重；输出含 thinking_tokens；缓存读/写取 cache_read_tokens / cache_creation_tokens；工具、压缩、委派仅在日志含对应记录时展示，缺少可靠请求边界不估算模型活动',
+  omp: 'OMP：读取 message.usage 的新增输入、输出、缓存读写；随 message 记录模型；工具按 toolCallId 配对，缺少可靠边界时保留用量事件点',
   unknown: '未知来源：缺少会话记录或日志，无法核对分项（显示未知）'
 }
 
@@ -676,7 +677,7 @@ export class TokenTailer {
         continue
       }
       const provider = typeof rec.provider === 'string' && rec.provider ? rec.provider : 'unknown'
-      if (provider !== 'claude' && provider !== 'codex') {
+      if (provider !== 'claude' && provider !== 'codex' && provider !== 'antigravity' && provider !== 'omp') {
         out.set(sessionId, {
           sessionId,
           provider,

@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto'
 import { sanitizeText, type LocalDispatchRecord, type LocalTaskRecord } from './localOrchestration.ts'
 import type {
+  SnapshotProviderCoverage,
   SnapshotResolvedScope,
   SnapshotSequenceAnchor,
   SnapshotSequenceEndpoint,
@@ -18,7 +19,8 @@ import type {
   SnapshotSequenceToolGroup,
   SnapshotTraceGap
 } from './protocol.ts'
-import { classifyToolFamily, parseSessionTraceRecords, type ParsedRecord } from './traceEvidence.ts'
+import { classifyToolFamily, parseSessionTraceRecords, recordDedupeKey, type ParsedRecord } from './traceEvidence.ts'
+import { isSupportedTraceProvider } from './providerTrace.ts'
 import type { SessionTraceSource } from './tokenTailer.ts'
 
 const TERMINAL_OK = new Set(['completed', 'done', 'success'])
@@ -40,6 +42,8 @@ export type SequenceBuildContext = {
   tasks: LocalTaskRecord[]
   runs: SequenceRunRef[]
   traceSources: Map<string, SessionTraceSource>
+  traceGaps?: SnapshotTraceGap[]
+  traceCoverage?: SnapshotProviderCoverage[]
   windowStart: number | null
   windowEnd: number | null
   nowSec: number
@@ -52,6 +56,7 @@ export type SequenceBuildResult = {
   parallelWindows: SnapshotSequenceParallelWindow[]
   gaps: SnapshotTraceGap[]
   notes: string[]
+  coverage: SnapshotProviderCoverage[]
 }
 
 function unknownEndpoint(): SnapshotSequenceEndpoint {
@@ -390,7 +395,17 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
   }
 
   const events: SnapshotSequenceEvent[] = []
-  const gaps: SnapshotTraceGap[] = []
+  // Provider-level coverage gaps (unsupported/partial/unreadable/duplicate-import) carry over from
+  // the trace index so an empty sequence chart never implies there was no activity.
+  const carryGapCodes: Record<string, true> = {
+    provider_trace_unsupported: true,
+    provider_trace_partial: true,
+    trace_source_unreadable: true,
+    duplicate_records_ignored: true
+  }
+  const gaps: SnapshotTraceGap[] = (opts.traceGaps ?? [])
+    .filter((g) => carryGapCodes[g.code] === true)
+    .map((g) => ({ ...g }))
   const makeBase = (
     kind: SnapshotSequenceEventKind,
     from: SnapshotSequenceEndpoint,
@@ -477,7 +492,7 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
   for (const sessionId of sortedSessions) {
     const source = opts.traceSources.get(sessionId)
     if (!source || !source.available || source.files.length === 0) continue
-    if (source.provider !== 'claude' && source.provider !== 'codex') continue
+    if (!isSupportedTraceProvider(source.provider)) continue
     const files = source.files.map((f, idx) => ({ fileIndex: idx, fileVersion: f.version, content: f.content }))
     const records = parseSessionTraceRecords(source.provider, files).slice().sort((a, b) => {
       const ta = a.t ?? Number.POSITIVE_INFINITY
@@ -595,6 +610,9 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
     }
 
     const pending = new Map<string, PendingTool>()
+    const completedCalls = new Set<string>()
+    const seenOrphanReturns = new Set<string>()
+    const seenRecordKeys = new Set<string>()
 
     const endpointForRecord = (
       rec: ParsedRecord
@@ -609,7 +627,9 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
       const start = open.record.t
       const end = rec.t
       const durationSec = start !== null && end !== null ? round3(Math.max(0, end - start)) : null
-      const status: SnapshotSequenceEventStatus = rec.isError ? 'error' : 'ok'
+      const boundsMissing = start === null || end === null
+      const status: SnapshotSequenceEventStatus = rec.isError ? 'error' : boundsMissing ? 'missing' : 'ok'
+      const confidence: SnapshotSequenceEvent['confidence'] = boundsMissing ? 'unknown' : 'observed'
       const parent = open.endpoint
       if (isDelegateTool(open.record.toolName)) {
         const target = open.record.delegateType || open.record.agentId || callId
@@ -629,7 +649,7 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
           taskId: open.dispatch?.taskId ?? null,
           callId,
           toolName: open.record.toolName ?? null,
-          confidence: 'observed'
+          confidence
         })
         events.push(delegate)
         events.push(
@@ -648,7 +668,7 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
             taskId: open.dispatch?.taskId ?? null,
             callId,
             delegateEventId: delegate.eventId,
-            confidence: 'observed'
+            confidence
           })
         )
         return
@@ -674,7 +694,7 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
           toolCategory: toolCategoryOf(toolName, family),
           toolName,
           standalone: status !== 'ok',
-          confidence: 'observed'
+          confidence
         })
       )
       if (rec.isError && end !== null) {
@@ -706,23 +726,27 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
       }
       if (rec.kind === 'tool_use') {
         const callId = rec.callId ?? ''
-        if (!callId || pending.has(callId)) continue
+        if (!callId || pending.has(callId) || completedCalls.has(callId)) continue
         pending.set(callId, { record: rec, ...endpointForRecord(rec) })
         continue
       }
       if (rec.kind === 'tool_result') {
         const callId = rec.callId ?? ''
         if (!callId) continue
+        if (completedCalls.has(callId)) continue
         const open = pending.get(callId)
         if (open) {
           pending.delete(callId)
+          completedCalls.add(callId)
           emitToolResult(callId, rec, open)
         } else {
+          if (seenOrphanReturns.has(callId)) continue
+          seenOrphanReturns.add(callId)
           const ep = endpointForRecord(rec)
           const family = classifyToolFamily(null)
           events.push(
             makeBase('tool', ep.endpoint, ep.endpoint, {
-              eventKey: `tool-orphan|${sessionId}|${callId}|${rec.line}`,
+              eventKey: `tool-orphan|${sessionId}|${callId}|${rec.t ?? ''}`,
               at: rec.t,
               start: null,
               end: rec.t,
@@ -745,10 +769,13 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
         continue
       }
       if (rec.kind === 'error') {
+        const dedupeKey = recordDedupeKey(source.provider, rec)
+        if (seenRecordKeys.has(dedupeKey)) continue
+        seenRecordKeys.add(dedupeKey)
         const ep = endpointForRecord(rec)
         events.push(
           makeBase('error', ep.endpoint, ep.endpoint, {
-            eventKey: `error|${sessionId}|${rec.line}|${rec.t ?? ''}`,
+            eventKey: dedupeKey,
             at: rec.t,
             start: null,
             end: rec.t,
@@ -766,10 +793,13 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
         continue
       }
       if (rec.kind === 'compaction') {
+        const dedupeKey = recordDedupeKey(source.provider, rec)
+        if (seenRecordKeys.has(dedupeKey)) continue
+        seenRecordKeys.add(dedupeKey)
         const ep = endpointForRecord(rec)
         events.push(
           makeBase('compaction', ep.endpoint, ep.endpoint, {
-            eventKey: `compaction|${sessionId}|${rec.line}|${rec.t ?? ''}`,
+            eventKey: dedupeKey,
             at: rec.t,
             start: null,
             end: rec.t,
@@ -923,7 +953,8 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
     toolGroups,
     parallelWindows,
     gaps,
-    notes: ['回复间隔仅显示实测间隔，不直接计为 Agent 停工']
+    notes: ['回复间隔仅显示实测间隔，不直接计为 Agent 停工'],
+    coverage: [...(opts.traceCoverage ?? [])]
   }
 }
 

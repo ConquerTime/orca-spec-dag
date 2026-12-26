@@ -335,7 +335,8 @@ function unverifiedSequenceResponse(meta, flags) {
       filters,
       access: 'unverified',
       notes: [],
-      window: { start: filters.windowStart, end: filters.windowEnd }
+      window: { start: filters.windowStart, end: filters.windowEnd },
+      coverage: []
     }
   })
   if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
@@ -377,7 +378,8 @@ function unverifiedTraceResponse(meta, flags) {
       events: [],
       gaps: [{ code: 'host_verification_unavailable', message: HOST_VERIFICATION_MESSAGE }],
       filters,
-      access: 'unverified'
+      access: 'unverified',
+      coverage: []
     }
   })
   if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
@@ -438,7 +440,8 @@ function unverifiedWaterfallResponse(meta, flags) {
       rows: [],
       summary: emptyWaterfallSummary(),
       gaps: [{ code: 'host_verification_unavailable', message: HOST_VERIFICATION_MESSAGE }],
-      filters
+      filters,
+      coverage: []
     }
   })
   if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {

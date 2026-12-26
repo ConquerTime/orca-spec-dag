@@ -22,6 +22,7 @@ import {
   type SnapshotPageInfo,
   type SnapshotQueryInput,
   type SnapshotQueryKind,
+  type SnapshotProviderCoverage,
   type SnapshotQueryResponse,
   type SnapshotRebuildOutput,
   type SnapshotSummaryData,
@@ -211,6 +212,13 @@ const TRACE_SCHEMA_SQL = `
     reason TEXT,
     PRIMARY KEY (snapshot_id, revision, ord)
   );
+  CREATE TABLE IF NOT EXISTS snapshot_trace_coverage (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision, ord)
+  );
   CREATE TABLE IF NOT EXISTS snapshot_waterfall_agents (
     snapshot_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
@@ -364,7 +372,7 @@ export function initializeSnapshotIndex(indexDir: string): SnapshotIndexStatus {
   const db = openSqlite(dbPath)
   try {
     db.exec(
-      'DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS snapshot_grants; DROP TABLE IF EXISTS snapshot_trace; DROP TABLE IF EXISTS snapshot_trace_gaps; DROP TABLE IF EXISTS snapshot_evidence; DROP TABLE IF EXISTS snapshot_trace_sessions; DROP TABLE IF EXISTS snapshot_waterfall_agents; DROP TABLE IF EXISTS snapshot_waterfall_rows; DROP TABLE IF EXISTS snapshot_waterfall_meta; DROP TABLE IF EXISTS snapshot_sequence;'
+      'DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS snapshot_grants; DROP TABLE IF EXISTS snapshot_trace; DROP TABLE IF EXISTS snapshot_trace_gaps; DROP TABLE IF EXISTS snapshot_evidence; DROP TABLE IF EXISTS snapshot_trace_sessions; DROP TABLE IF EXISTS snapshot_trace_coverage; DROP TABLE IF EXISTS snapshot_waterfall_agents; DROP TABLE IF EXISTS snapshot_waterfall_rows; DROP TABLE IF EXISTS snapshot_waterfall_meta; DROP TABLE IF EXISTS snapshot_sequence;'
     )
     createSchema(db)
     setMeta(db, 'schema_version', String(SNAPSHOT_SCHEMA_VERSION))
@@ -393,6 +401,7 @@ export function persistSnapshot(
     traceGaps?: SnapshotTraceGap[]
     evidence?: SnapshotEvidenceBindingRow[]
     traceSessions?: SnapshotTraceSessionRecord[]
+    traceCoverage?: SnapshotProviderCoverage[]
     waterfall?: WaterfallBuildResult
     sequence?: SnapshotSequenceCore
   }
@@ -506,6 +515,12 @@ export function persistSnapshot(
           session.reason
         )
       })
+      const insertCoverage = db.prepare(
+        `INSERT INTO snapshot_trace_coverage (snapshot_id, revision, ord, payload_json) VALUES (?, ?, ?, ?)`
+      )
+      ;(built.traceCoverage ?? []).forEach((coverage, ord) => {
+        insertCoverage.run(snapshotId, revision, ord, JSON.stringify(coverage))
+      })
       const wf = built.waterfall
       const insertWfAgent = db.prepare(
         `INSERT INTO snapshot_waterfall_agents (snapshot_id, revision, ord, agent_id, parent_agent_id, dispatch_id, payload_json)
@@ -527,16 +542,20 @@ export function persistSnapshot(
         JSON.stringify({
           summary: wf?.summary ?? emptyWaterfallSummary(),
           dispatchSummaries: wf?.dispatchSummaries ?? {},
-          gaps: wf?.gaps ?? []
+          gaps: wf?.gaps ?? [],
+          coverage: wf?.coverage ?? built.traceCoverage ?? []
         })
       )
-      const sequenceCore: SnapshotSequenceCore = built.sequence ?? {
-        participants: [],
-        events: [],
-        parallelWindows: [],
-        gaps: [],
-        notes: []
-      }
+      const sequenceCore: SnapshotSequenceCore = built.sequence
+        ? { ...built.sequence, coverage: built.sequence.coverage ?? built.traceCoverage ?? [] }
+        : {
+            participants: [],
+            events: [],
+            parallelWindows: [],
+            gaps: [],
+            notes: [],
+            coverage: built.traceCoverage ?? []
+          }
       db.prepare(
         'INSERT OR REPLACE INTO snapshot_sequence (snapshot_id, revision, payload_json) VALUES (?, ?, ?)'
       ).run(snapshotId, revision, JSON.stringify(sequenceCore))
@@ -611,13 +630,15 @@ function paginateTrace(opts: {
   gaps: SnapshotTraceGap[]
   filters: SnapshotTraceFilters
   access: 'verified' | 'unverified'
+  coverage?: SnapshotProviderCoverage[]
   input: SnapshotQueryInput
 }): SnapshotQueryResponse {
   const limit = normalizeLimit(opts.input.limit)
   const offset = parseCursor(opts.input.cursor)
   const total = opts.events.length
   const capped = opts.events.slice(offset, offset + limit)
-  const emptyData: SnapshotTraceData = { events: [], gaps: opts.gaps, filters: opts.filters, access: opts.access }
+  const coverage = opts.coverage ?? []
+  const emptyData: SnapshotTraceData = { events: [], gaps: opts.gaps, filters: opts.filters, access: opts.access, coverage }
   const basePage = buildPage('trace', limit, offset, 0, total)
   const baseBytes = jsonBytes({ meta: opts.meta, kind: 'trace', page: basePage, data: emptyData })
   const chosen: SnapshotTraceEvent[] = []
@@ -640,7 +661,7 @@ function paginateTrace(opts: {
     meta: opts.meta,
     kind: 'trace',
     page,
-    data: { events: chosen, gaps: opts.gaps, filters: opts.filters, access: opts.access } satisfies SnapshotTraceData
+    data: { events: chosen, gaps: opts.gaps, filters: opts.filters, access: opts.access, coverage } satisfies SnapshotTraceData
   } as SnapshotQueryResponse)
   if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
     throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
@@ -658,6 +679,7 @@ function paginateSequence(opts: {
   notes: string[]
   filters: SnapshotSequenceFilters
   access: 'verified' | 'unverified'
+  coverage?: SnapshotProviderCoverage[]
   input: SnapshotQueryInput
 }): SnapshotQueryResponse {
   const limit = normalizeLimit(opts.input.limit)
@@ -673,7 +695,8 @@ function paginateSequence(opts: {
     filters: opts.filters,
     access: opts.access,
     notes: opts.notes,
-    window: { start: opts.filters.windowStart, end: opts.filters.windowEnd }
+    window: { start: opts.filters.windowStart, end: opts.filters.windowEnd },
+    coverage: opts.coverage ?? []
   }
   const basePage = buildPage('sequence', limit, offset, 0, total)
   const baseBytes = jsonBytes({ meta: opts.meta, kind: 'sequence', page: basePage, data: baseData })
@@ -826,6 +849,17 @@ function readStoredTraceEvents(db: SqliteDatabase, snapshotId: string, revision:
   }
 }
 
+function readStoredTraceCoverage(db: SqliteDatabase, snapshotId: string, revision: number): SnapshotProviderCoverage[] {
+  try {
+    const rows = db
+      .prepare('SELECT payload_json FROM snapshot_trace_coverage WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, revision)
+    return rows.map((r) => JSON.parse(String(r.payload_json)) as SnapshotProviderCoverage)
+  } catch {
+    return []
+  }
+}
+
 function readStoredTraceSessions(
   db: SqliteDatabase,
   snapshotId: string,
@@ -861,7 +895,8 @@ function readStoredSequence(
       events: parsed.events,
       parallelWindows: Array.isArray(parsed.parallelWindows) ? parsed.parallelWindows : [],
       gaps: Array.isArray(parsed.gaps) ? parsed.gaps : [],
-      notes: Array.isArray(parsed.notes) ? parsed.notes : []
+      notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+      coverage: Array.isArray(parsed.coverage) ? parsed.coverage : []
     }
   } catch {
     return null
@@ -900,6 +935,7 @@ type StoredWaterfallMeta = {
   summary: SnapshotWaterfallSummary
   dispatchSummaries: Record<string, SnapshotWaterfallSummary>
   gaps: SnapshotTraceGap[]
+  coverage: SnapshotProviderCoverage[]
 }
 
 function readStoredWaterfallMeta(db: SqliteDatabase, snapshotId: string, revision: number): StoredWaterfallMeta | null {
@@ -912,7 +948,8 @@ function readStoredWaterfallMeta(db: SqliteDatabase, snapshotId: string, revisio
     return {
       summary: parsed.summary ?? emptyWaterfallSummary(),
       dispatchSummaries: parsed.dispatchSummaries ?? {},
-      gaps: Array.isArray(parsed.gaps) ? parsed.gaps : []
+      gaps: Array.isArray(parsed.gaps) ? parsed.gaps : [],
+      coverage: Array.isArray(parsed.coverage) ? parsed.coverage : []
     }
   } catch {
     return null
@@ -967,6 +1004,7 @@ function paginateWaterfall(opts: {
   gaps: SnapshotTraceGap[]
   filters: SnapshotWaterfallFilters
   access: 'verified' | 'unverified'
+  coverage?: SnapshotProviderCoverage[]
   input: SnapshotQueryInput
 }): SnapshotQueryResponse {
   const limit = normalizeLimit(opts.input.limit)
@@ -980,7 +1018,8 @@ function paginateWaterfall(opts: {
     rows: [],
     summary: opts.summary,
     gaps: opts.gaps,
-    filters: opts.filters
+    filters: opts.filters,
+    coverage: opts.coverage ?? []
   }
   const basePage = buildPage('waterfall', limit, offset, 0, total)
   const baseBytes = jsonBytes({ meta: opts.meta, kind: 'waterfall', page: basePage, data: emptyData })
@@ -1011,7 +1050,8 @@ function paginateWaterfall(opts: {
       rows: chosen,
       summary: opts.summary,
       gaps: opts.gaps,
-      filters: opts.filters
+      filters: opts.filters,
+      coverage: opts.coverage ?? []
     } satisfies SnapshotWaterfallData
   } as SnapshotQueryResponse)
   if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
@@ -1109,6 +1149,7 @@ export async function querySnapshot(
       }
       const scope = meta.scope
       const storedGaps = readStoredTraceGaps(db, snapshotId, storedRevision)
+      const storedCoverage = readStoredTraceCoverage(db, snapshotId, storedRevision)
       const allEvents = readStoredTraceEvents(db, snapshotId, storedRevision)
       const crossWindow =
         (filters.windowStart !== null && scope.windowStart !== null && filters.windowStart < scope.windowStart) ||
@@ -1120,6 +1161,7 @@ export async function querySnapshot(
           gaps: [...storedGaps, { code: 'cross_scope_window', message: '查询窗口超出固定范围，不返回范围外追踪事件' }],
           filters,
           access: 'verified',
+          coverage: storedCoverage,
           input
         })
       }
@@ -1162,6 +1204,7 @@ export async function querySnapshot(
         gaps: [...storedGaps, ...extraGaps],
         filters: { ...filters, sessionId: effectiveSession },
         access: 'verified',
+        coverage: storedCoverage,
         input
       })
     }
@@ -1245,6 +1288,7 @@ export async function querySnapshot(
         gaps,
         filters,
         access: 'verified',
+        coverage: stored.coverage,
         input
       })
     }
@@ -1303,6 +1347,7 @@ export async function querySnapshot(
           notes: stored.notes,
           filters,
           access: 'verified',
+          coverage: stored.coverage,
           input
         })
       }
@@ -1325,6 +1370,7 @@ export async function querySnapshot(
         notes: stored.notes,
         filters,
         access: 'verified',
+        coverage: stored.coverage,
         input
       })
     }
@@ -1489,7 +1535,7 @@ export function rebuildSnapshotIndex(indexDir: string): SnapshotRebuildOutput {
     db.exec('BEGIN IMMEDIATE')
     try {
       db.exec(
-        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions; DELETE FROM snapshot_waterfall_agents; DELETE FROM snapshot_waterfall_rows; DELETE FROM snapshot_waterfall_meta; DELETE FROM snapshot_sequence;'
+        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions; DELETE FROM snapshot_trace_coverage; DELETE FROM snapshot_waterfall_agents; DELETE FROM snapshot_waterfall_rows; DELETE FROM snapshot_waterfall_meta; DELETE FROM snapshot_sequence;'
       )
       db.prepare("UPDATE meta SET value = '0' WHERE key = 'snapshot_seq'").run()
       db.exec('COMMIT')
