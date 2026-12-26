@@ -4,6 +4,7 @@ import type {
   TimelineDispatch,
   TimelineLane,
   TimelineNode,
+  TimelinePayload,
   TimelineRange,
   TimelineTask
 } from '../../../../plugin/src/protocol'
@@ -40,6 +41,8 @@ import {
   type Span
 } from '../../lib/timelineMath'
 import { Icon, statusIcon } from '../icons/Icon'
+import SelectionPanel from './SelectionPanel'
+import { SelectionCurveRow, SelectionMarkersRow } from './SelectionCurve'
 import WaterfallExpansion from './WaterfallExpansion'
 
 const RANGES: Array<[TimelineRange, string]> = [
@@ -53,15 +56,24 @@ function DispatchSegment({
   t,
   d,
   sp,
-  x
+  x,
+  sel
 }: {
   t: TimelineTask
   d: TimelineDispatch
   sp: Span
   x: (ts: number) => number
+  sel?: { start: number; end: number } | null
 }) {
   const left = x(sp.s)
   const width = Math.max(2, x(sp.e) - left)
+  const selOverlap = sel
+    ? (() => {
+        const s = Math.max(sp.s, sel.start)
+        const e = Math.min(sp.e, sel.end)
+        return e > s ? { s, e } : null
+      })()
+    : null
   const workload = d.workload || (d.isRework || t.isRework ? 'rework' : 'normal')
   const cat =
     workload === 'rework'
@@ -83,7 +95,8 @@ function DispatchSegment({
     `cat-${cat}`,
     dashed ? 'tl-dash' : '',
     d.status === 'failed' ? 'failed' : '',
-    d.ongoing ? 'ongoing' : ''
+    d.ongoing ? 'ongoing' : '',
+    sel ? (selOverlap ? 'tl-sel-hit' : 'tl-sel-out') : ''
   ]
     .filter(Boolean)
     .join(' ')
@@ -92,20 +105,35 @@ function DispatchSegment({
       className={cls}
       data-tl-seg="1"
       data-tl-workload={workload}
+      data-tl-sel-hit={selOverlap ? '1' : sel ? '0' : undefined}
       style={{ left: `${left.toFixed(1)}px`, width: `${width.toFixed(1)}px` }}
       title={dispatchTip(t, d)}
-    />
+    >
+      {sel && selOverlap ? (
+        <span
+          className="tl-seg-sel"
+          style={{
+            left: `${(x(selOverlap.s) - left).toFixed(1)}px`,
+            width: `${Math.max(1, x(selOverlap.e) - x(selOverlap.s)).toFixed(1)}px`
+          }}
+        />
+      ) : null}
+    </div>
   )
 }
 
 function TimelineToolbar({
   range,
   zoom,
-  onlyAnom
+  onlyAnom,
+  selectMode,
+  hasSelection
 }: {
   range: TimelineRange
   zoom: number
   onlyAnom: boolean
+  selectMode: boolean
+  hasSelection: boolean
 }) {
   return (
     <div className="tl-toolbar">
@@ -131,6 +159,28 @@ function TimelineToolbar({
       >
         <Icon name="filter" size={12} />
       </button>
+      <button
+        className={`icon-btn${selectMode ? ' active' : ''}`}
+        id="tl-select-mode"
+        data-tl-select-mode={selectMode ? '1' : '0'}
+        type="button"
+        title="框选时段：拖动选择时间范围（也可按住 Shift 拖拽）；放大到用量事件，缩小按桶汇总"
+        onClick={() => dashboardActions.setTimelineSelectMode(!selectMode)}
+      >
+        <Icon name="target" size={12} />
+      </button>
+      {hasSelection ? (
+        <button
+          className="icon-btn"
+          id="tl-clear-sel"
+          data-tl-clear-selection-toolbar="1"
+          type="button"
+          title="清除选区并还原视图"
+          onClick={() => dashboardActions.clearTimelineSelection()}
+        >
+          <Icon name="x-octagon" size={12} />
+        </button>
+      ) : null}
       <div className="tl-legend">
         <span className="tl-leg">
           <i className="tl-swatch cat-core_dev" />
@@ -186,7 +236,9 @@ function TimelineToolbar({
         >
           <Icon name="zoom-in" size={12} />
         </button>
-        <span className="tl-hint">捏合缩放 · 拖拽平移</span>
+        <span className="tl-hint">
+          {selectMode ? '拖动框选时段 · Esc 清除' : '捏合缩放 · 拖拽平移 · Shift 拖动框选'}
+        </span>
       </div>
     </div>
   )
@@ -200,14 +252,25 @@ export default function TimelineView() {
   const rootRef = useRef<HTMLDivElement>(null)
   const vpRef = useRef<HTMLDivElement>(null)
   const [paneW, setPaneW] = useState(0)
+  const [selDraft, setSelDraft] = useState<{ start: number; end: number } | null>(null)
 
   const dragRef = useRef({ active: false, startX: 0, startY: 0, startLeft: 0, startTop: 0 })
+  const selDragRef = useRef<{ active: boolean; startTs: number; currentTs: number; startClientX: number }>({
+    active: false,
+    startTs: 0,
+    currentTs: 0,
+    startClientX: 0
+  })
   const draggedRef = useRef(false)
   const dragResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const appliedFocusRef = useRef<number>(0)
   const restoredScrollRef = useRef(false)
   const scrollSaveRaf = useRef<number | null>(null)
   const focus = state.timelineFocus
+  const selection = state.timelineSelection
+  const selectionData = state.timelineSelectionData
+  const selectMode = state.timelineSelectMode
+  const lastPointerClientX = useRef<number | null>(null)
 
   useLayoutEffect(() => {
     const root = rootRef.current
@@ -229,6 +292,24 @@ export default function TimelineView() {
       if (scrollSaveRaf.current !== null) cancelAnimationFrame(scrollSaveRaf.current)
     }
   }, [])
+
+  useEffect(() => {
+    if (!selection && !selectMode) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (selection) dashboardActions.clearTimelineSelection()
+      else dashboardActions.setTimelineSelectMode(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selection, selectMode])
+
+  useEffect(() => {
+    if (!selection || !state.timelineSelectionSnapshot || state.timelineSelectionLoading) return
+    void dashboardActions.refreshTimelineSelectionGranularity()
+    // 缩放变化时只重算粒度（事件/桶），用量口径不变
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [zoom, selection?.nonce, state.timelineSelectionLoading, state.timelineSelectionSnapshot?.snapshotId])
 
   const onTimelineScroll = () => {
     if (scrollSaveRaf.current !== null) return
@@ -332,10 +413,35 @@ export default function TimelineView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focus?.nonce, validPay, paneW])
 
+  const selSpan =
+    validPay && validPay.startSec !== null && validPay.endSec !== null
+      ? validPay.endSec - validPay.startSec
+      : 1
+  const tsFromClientX = (clientX: number, vp: HTMLDivElement, pay: TimelinePayload, trackWidth: number): number => {
+    const rect = vp.getBoundingClientRect()
+    const trackX = clientX - rect.left + vp.scrollLeft - TL_LABEL_W
+    const ratio = Math.max(0, Math.min(1, trackX / Math.max(1, trackWidth)))
+    const start = pay.startSec as number
+    return start + ratio * selSpan
+  }
+
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || (e.target as Element).closest?.('button')) return
     const vp = vpRef.current
     if (!vp) return
+    if ((selectMode || e.shiftKey) && validPay) {
+      const ts = tsFromClientX(e.clientX, vp, validPay, trackW)
+      selDragRef.current = { active: true, startTs: ts, currentTs: ts, startClientX: e.clientX }
+      lastPointerClientX.current = e.clientX
+      dragRef.current.active = false
+      setSelDraft({ start: ts, end: ts })
+      try {
+        vp.setPointerCapture(e.pointerId)
+      } catch {
+        // ignore capture failure
+      }
+      return
+    }
     dragRef.current = {
       active: true,
       startX: e.clientX,
@@ -345,9 +451,19 @@ export default function TimelineView() {
     }
   }
   const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current.active) return
     const vp = vpRef.current
     if (!vp) return
+    if (selDragRef.current.active && validPay) {
+      const ts = tsFromClientX(e.clientX, vp, validPay, trackW)
+      selDragRef.current.currentTs = ts
+      lastPointerClientX.current = e.clientX
+      setSelDraft({
+        start: Math.min(selDragRef.current.startTs, ts),
+        end: Math.max(selDragRef.current.startTs, ts)
+      })
+      return
+    }
+    if (!dragRef.current.active) return
     const dx = e.clientX - dragRef.current.startX
     const dy = e.clientY - dragRef.current.startY
     if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
@@ -356,17 +472,48 @@ export default function TimelineView() {
       vp.scrollTop = dragRef.current.startTop - dy
     }
   }
-  const endDrag = () => {
+  const finishSelectionDrag = (commit: boolean) => {
+    if (!selDragRef.current.active) return
+    const { startTs, currentTs, startClientX } = selDragRef.current
+    const upClientX = lastPointerClientX.current
+    selDragRef.current.active = false
+    setSelDraft(null)
+    if (!commit) return
+    if (upClientX !== null && Math.abs(upClientX - startClientX) < 4) return
+    const lo = Math.min(startTs, currentTs)
+    const hi = Math.max(startTs, currentTs)
+    if (hi - lo < 1) return
+    draggedRef.current = true
+    clearTimeout(dragResetTimer.current ?? undefined)
+    dragResetTimer.current = setTimeout(() => {
+      draggedRef.current = false
+      dragResetTimer.current = null
+    }, 0)
+    void dashboardActions.applyTimelineSelection(lo, hi)
+  }
+  const endDrag = (commitSelection = false) => {
+    if (selDragRef.current.active) {
+      finishSelectionDrag(commitSelection)
+      return
+    }
     if (!dragRef.current.active) return
     dragRef.current.active = false
-    if (dragResetTimer.current) clearTimeout(dragResetTimer.current)
+    clearTimeout(dragResetTimer.current ?? undefined)
     dragResetTimer.current = setTimeout(() => {
       draggedRef.current = false
       dragResetTimer.current = null
     }, 0)
   }
 
-  const toolbar = <TimelineToolbar range={state.timelineRange} zoom={zoom} onlyAnom={state.onlyAnom} />
+  const toolbar = (
+    <TimelineToolbar
+      range={state.timelineRange}
+      zoom={zoom}
+      onlyAnom={state.onlyAnom}
+      selectMode={selectMode}
+      hasSelection={Boolean(selection)}
+    />
+  )
 
   if (!pay) {
     return (
@@ -580,9 +727,29 @@ export default function TimelineView() {
     }
   }
 
+  const selWindow =
+    selectionData !== null
+      ? { start: selectionData.window.start, end: selectionData.window.end }
+      : selection !== null
+        ? { start: selection.start, end: selection.end }
+        : null
+  const selectionBand = selection
+    ? {
+        left: x(Math.max(startSec, selection.start)),
+        right: x(Math.min(endSec, selection.end))
+      }
+    : null
+  const draftBand = selDraft
+    ? {
+        left: x(Math.max(startSec, Math.min(selDraft.start, selDraft.end))),
+        right: x(Math.min(endSec, Math.max(selDraft.start, selDraft.end)))
+      }
+    : null
+
   return (
     <div id="timeline-pane" className="timeline-pane" ref={rootRef}>
       {toolbar}
+      <SelectionPanel />
       {focus ? (
         <div className="tl-focus-chip" data-tl-focus-chip="1">
           <Icon name="target" size={11} />
@@ -614,11 +781,17 @@ export default function TimelineView() {
           onScroll={onTimelineScroll}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
-          onPointerLeave={endDrag}
+          onPointerUp={(e) => {
+            lastPointerClientX.current = e.clientX
+            endDrag(true)
+          }}
+          onPointerCancel={() => endDrag(false)}
+          onPointerLeave={() => endDrag(false)}
         >
-          <div className="tl-content" style={{ width: TL_LABEL_W + trackW }}>
+          <div
+            className={`tl-content${selWindow ? ' has-selection' : ''}${selectMode ? ' select-mode' : ''}`}
+            style={{ width: TL_LABEL_W + trackW }}
+          >
             <div className="tl-row tl-axis-row">
               <div className="tl-label tl-axis-label">Spec / 子任务 / 任务</div>
               <div className="tl-track" style={{ width: trackW }}>
@@ -639,6 +812,9 @@ export default function TimelineView() {
                 ) : null}
               </div>
             </div>
+
+            {selectionData ? <SelectionCurveRow data={selectionData} x={x} trackW={trackW} /> : null}
+            {selectionData ? <SelectionMarkersRow data={selectionData} x={x} trackW={trackW} /> : null}
 
             {renderedLanes.map(({ lane, visibleNodes, laneUnion, laneWait, laneTip, collapsed }) => (
               <div key={`lane-${lane.specKey}`}>
@@ -791,6 +967,7 @@ export default function TimelineView() {
                                 d={it.d}
                                 sp={it.sp}
                                 x={x}
+                                sel={selWindow}
                               />
                             ))}
                             {!hasBar ? (
@@ -877,6 +1054,7 @@ export default function TimelineView() {
                                         d={it.d}
                                         sp={it.sp}
                                         x={x}
+                                        sel={selWindow}
                                       />
                                     ))}
                                     {tItems.length === 0 ? (
@@ -941,7 +1119,7 @@ export default function TimelineView() {
                                           </div>
                                           <div className="tl-track" style={{ width: trackW }}>
                                             {sp ? (
-                                              <DispatchSegment t={t} d={d} sp={sp} x={x} />
+                                              <DispatchSegment t={t} d={d} sp={sp} x={x} sel={selWindow} />
                                             ) : (
                                               <span className="tl-noexec">
                                                 {d.invalid ? '时间戳缺失/不完整' : '窗口外'}
@@ -956,6 +1134,12 @@ export default function TimelineView() {
                                             entry={wfEntry}
                                             x={x}
                                             trackW={trackW}
+                                            selectionWindow={selWindow}
+                                            focusRow={
+                                              state.timelineSelectionFocusRow?.dispatchId === d.id
+                                                ? state.timelineSelectionFocusRow
+                                                : null
+                                            }
                                           />
                                         ) : null}
                                       </div>
@@ -1009,6 +1193,27 @@ export default function TimelineView() {
                 style={{
                   left: `${(TL_LABEL_W + focusBand.left).toFixed(1)}px`,
                   width: `${focusBand.width.toFixed(1)}px`
+                }}
+              />
+            ) : null}
+            {selectionBand ? (
+              <div
+                className="tl-selection-band"
+                data-tl-selection-band="1"
+                title={`时间选区：${fmtAbsTs(selection?.start)} → ${fmtAbsTs(selection?.end)}（左闭右开）`}
+                style={{
+                  left: `${(TL_LABEL_W + selectionBand.left).toFixed(1)}px`,
+                  width: `${Math.max(2, selectionBand.right - selectionBand.left).toFixed(1)}px`
+                }}
+              />
+            ) : null}
+            {draftBand ? (
+              <div
+                className="tl-selection-draft"
+                data-tl-selection-draft="1"
+                style={{
+                  left: `${(TL_LABEL_W + draftBand.left).toFixed(1)}px`,
+                  width: `${Math.max(1, draftBand.right - draftBand.left).toFixed(1)}px`
                 }}
               />
             ) : null}
