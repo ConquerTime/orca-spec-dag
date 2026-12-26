@@ -24,6 +24,7 @@ import type {
   OverviewHint,
   OverviewPayload,
   OverviewRankMetric,
+  PeerBenchmarkMetric,
   PendingFocus,
   PluginSettings,
   ProjectsListResponse,
@@ -151,6 +152,8 @@ export type DashboardState = {
   overviewFilter: OverviewFilter
   overviewSearch: string
   overviewRankMetric: OverviewRankMetric
+  overviewPeerMetric: PeerBenchmarkMetric
+  overviewPeerSampleKey: string | null
   overviewScrollY: number
 
   // Requirement detail (independent page opened from the overview list)
@@ -234,6 +237,8 @@ const initialState: DashboardState = {
   overviewFilter: 'all',
   overviewSearch: '',
   overviewRankMetric: 'duration',
+  overviewPeerMetric: 'absolute',
+  overviewPeerSampleKey: null,
   overviewScrollY: 0,
   detailSpecKey: null,
   detail: null,
@@ -1985,6 +1990,14 @@ export const dashboardActions = {
 
   setOverviewRankMetric(metric: OverviewRankMetric) {
     setState({ overviewRankMetric: metric })
+  },
+
+  setOverviewPeerMetric(metric: PeerBenchmarkMetric) {
+    setState({ overviewPeerMetric: metric })
+  },
+
+  toggleOverviewPeerSample(key: string) {
+    setState({ overviewPeerSampleKey: state.overviewPeerSampleKey === key ? null : key })
   },
 
   openSpecGraph,

@@ -103,6 +103,7 @@ export type AnalysisChatService = {
 export const ANALYSIS_LIMITATIONS = [
   '原生对话聚焦未实测：仅通过独立参数传递 --focus，实际聚焦结果待受控验收。',
   '原生对话按 ID 重开与回看未实测：当前仅保存会话关联与可复制 ID，不抓取终端屏幕。',
+  '空白原生对话限制：Orca 1.4.323 在首条消息（首个 turn）前不发布 agent show.places 与 agent list 行；插件保持未核验零发送、不自动重放，不凭空数组、工作区同名或启动回执放行。',
   '提示词无法限制 Agent 的其他工具权限；宿主无法隔离工具权限时，不承诺系统级只读保护。'
 ]
 
@@ -164,7 +165,20 @@ const STATUS_LABELS: Record<AnalysisChatStatus, string> = {
   unconfirmed: '结果未确认（无法核对完成）'
 }
 
-function fallbackHint(status: AnalysisChatStatus): string {
+function fallbackHint(status: AnalysisChatStatus, errorCode?: string | null): string {
+  if (status === 'launch_unconfirmed') {
+    switch (errorCode) {
+      case 'identity_places_unpublished':
+        return '对话已创建，但 Orca 1.4.323 在首条消息前不发布位置，无法独立确认；消息未发送，重试或等待不会解决，请勿重复创建对话；可复制脱敏摘要与提示词到人工核对后的新对话。'
+      case 'identity_place_conflict':
+        return '对话已创建但位置核对冲突；消息未发送，请勿重复创建对话；可复制脱敏摘要与提示词到人工核对后的新对话。'
+      case 'identity_not_chat':
+        return '返回的会话不是原生对话；消息未发送，不会自动重放或发送到终端；可复制脱敏摘要与提示词到人工核对后的新对话。'
+      case 'identity_missing':
+      case 'identity_mismatch':
+        return '会话身份信息缺失或不一致；消息未发送，请勿重复创建对话；可复制脱敏摘要与提示词到人工核对后的新对话。'
+    }
+  }
   switch (status) {
     case 'accepted':
     case 'running':
@@ -680,7 +694,7 @@ export function createAnalysisChatService(
       identityVerification: {
         method: SHOW_METHOD,
         available: null,
-        note: '先解析目标物理 worktreeId，再核对 launch.worktreeId 与 agent show places[].worktreeId/hostId；不使用显示名兜底；尚未在受控真实环境实测。'
+        note: '先解析目标物理 worktreeId，再核对 launch.worktreeId 与 agent show places[].worktreeId/hostId；不使用显示名兜底；Orca 1.4.323 空白 Chat 在首条消息前 places 为空，将保持未独立确认与零发送；尚未在受控真实环境实测。'
       },
       focus: {
         requested: false,
@@ -857,7 +871,7 @@ export function createAnalysisChatService(
     next.fallback = {
       available: true,
       reason: next.statusLabel,
-      hint: fallbackHint(status),
+      hint: fallbackHint(status, next.error?.code),
       copyText: next.copyText,
       sessionAddress: next.sessionAddress,
       requestId: next.requestId,
@@ -904,9 +918,23 @@ export function createAnalysisChatService(
     ws: AnalysisWorkspaceOption,
     address: string,
     expectedWorktreeId: string
-  ): Promise<{ verified: boolean; method: string; detail: string }> {
+  ): Promise<{
+    verified: boolean
+    method: string
+    detail: string
+    code: string | null
+    kindMatched: boolean | null
+    placeVerified: boolean
+  }> {
     if (!cli || !cli.available) {
-      return { verified: false, method: SHOW_METHOD, detail: 'Orca CLI 不可用，无法核对会话身份' }
+      return {
+        verified: false,
+        method: SHOW_METHOD,
+        detail: 'Orca CLI 不可用，无法核对会话身份；消息未发送',
+        code: 'identity_unverified',
+        kindMatched: null,
+        placeVerified: false
+      }
     }
     const attempts = Math.max(1, Math.min(5, options.showAttempts ?? 3))
     const sleepFn =
@@ -915,49 +943,110 @@ export function createAnalysisChatService(
         new Promise<void>((resolve) => {
           setTimeout(resolve, ms)
         }))
-    let lastDetail = '未取得 agent show 回执，无法确认会话身份'
+    let lastDetail = '未取得 agent show 回执，无法确认会话身份；消息未发送'
+    let lastCode = 'identity_unverified'
+    let lastKindMatched: boolean | null = null
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (attempt > 0) await sleepFn(SHOW_RETRY_BASE_MS * attempt)
       const res = await safeCliRun(cli, cliLocalArgs(['agent', 'show', address, '--json']))
       const env = parseEnvelope(res.stdout)
       if (!env || !env.ok || !isObject(env.result)) {
-        lastDetail = res.stderr ? `agent show 失败：${sanitizeText(res.stderr, 200)}` : 'agent show 未返回可解析的会话信息'
+        lastCode = 'identity_unverified'
+        lastDetail = res.stderr
+          ? `agent show 失败：${sanitizeText(res.stderr, 200)}；消息未发送`
+          : 'agent show 未返回可解析的会话信息；消息未发送'
         continue
       }
       const result = env.result
       const kind = asString(result.kind)
       const shownId = normalizeSessionId(result.orcaSessionId)
+      lastKindMatched = kind === 'chat' ? true : kind ? false : null
       if (kind === 'terminal') {
-        return { verified: false, method: SHOW_METHOD, detail: '目标会话是终端 Agent，不是原生对话；未提交消息' }
+        return {
+          verified: false,
+          method: SHOW_METHOD,
+          detail:
+            '目标会话是终端 Agent，不是原生对话；消息未发送；不会自动重放或向终端发送；可复制脱敏摘要与提示词到核对后的新对话。',
+          code: 'identity_not_chat',
+          kindMatched: false,
+          placeVerified: false
+        }
+      }
+      if (!kind) {
+        lastCode = 'identity_missing'
+        lastDetail =
+          'agent show 未返回完整的会话身份信息（缺少 kind）；消息未发送；请勿重复创建对话；可复制脱敏摘要与提示词到核对后的新对话。'
+        continue
       }
       if (kind !== 'chat') {
-        lastDetail = `agent show 返回的会话类型不是 chat（${kind ?? '未知'}）`
+        lastCode = 'identity_not_chat'
+        lastDetail = `agent show 返回的会话不是原生对话（kind=${kind}）；消息未发送；不会自动重放或向终端发送；可复制脱敏摘要与提示词到核对后的新对话。`
+        continue
+      }
+      if (!shownId) {
+        lastCode = 'identity_missing'
+        lastDetail =
+          'agent show 未返回完整的会话身份信息（缺少 orcaSessionId）；消息未发送；请勿重复创建对话；可复制脱敏摘要与提示词到核对后的新对话。'
         continue
       }
       if (shownId !== sessionId) {
-        lastDetail = 'agent show 返回的会话 ID 与启动回执不一致'
+        lastCode = 'identity_mismatch'
+        lastDetail =
+          'agent show 返回的会话 ID 与启动回执不一致；消息未发送；请勿重复创建对话；可复制脱敏摘要与提示词到核对后的新对话。'
         continue
       }
-      const places = Array.isArray(result.places) ? result.places : []
+      if (!Array.isArray(result.places)) {
+        lastCode = 'identity_missing'
+        lastDetail =
+          'agent show 未返回 places 位置列表，无法独立确认工作区；消息未发送；请勿重复创建对话；可复制脱敏摘要与提示词到核对后的新对话。'
+        continue
+      }
+      const places = result.places
+      if (places.length === 0) {
+        lastCode = 'identity_places_unpublished'
+        lastDetail =
+          `已创建原生对话（${address}），但 Orca 1.4.323 在首条消息（首个 turn）前不发布 agent show 的 places 与 agent list 行，` +
+          '无法独立确认实际工作区/标签页。消息未发送；重试或等待不会让位置出现，请勿重复创建对话；' +
+          '可复制脱敏摘要与提示词到人工核对后的新对话。'
+        continue
+      }
+      const chatPlaces = places.filter((place): place is Record<string, unknown> => isObject(place) && place.kind === 'chat')
+      if (chatPlaces.length === 0) {
+        lastCode = 'identity_not_chat'
+        lastDetail =
+          'agent show 返回的位置不是原生对话（place.kind 非 chat）；消息未发送；不会自动重放或向终端发送；可复制脱敏摘要与提示词到核对后的新对话。'
+        continue
+      }
       // 只用精确物理 worktreeId + hostId 配对；显示名 workspace 同名不作为通过条件。
-      const inWorkspace = places.some((place) => {
-        if (!isObject(place)) return false
-        if (place.kind !== 'chat') return false
+      const inWorkspace = chatPlaces.some((place) => {
         const placeWorktree = normalizeWorktreeId(place.worktreeId)
         const placeHost = asString(place.hostId)
         return placeWorktree === expectedWorktreeId && placeHost === ws.hostId
       })
       if (!inWorkspace) {
-        lastDetail = `agent show 未确认该原生对话位于目标工作区物理 ID ${expectedWorktreeId}（hostId=${ws.hostId}）`
+        lastCode = 'identity_place_conflict'
+        lastDetail =
+          `已创建原生对话（${address}），但 agent show 的位置与目标工作区物理 ID ${expectedWorktreeId}（hostId=${ws.hostId}）冲突；` +
+          '不会凭工作区同名或启动回执放行。消息未发送；请勿重复创建对话；可复制脱敏摘要与提示词到人工核对后的新对话。'
         continue
       }
       return {
         verified: true,
         method: SHOW_METHOD,
-        detail: `已确认 kind=chat、会话 ID 与目标工作区物理 ID ${expectedWorktreeId}（hostId=${ws.hostId}）一致`
+        detail: `已确认 kind=chat、会话 ID 与目标工作区物理 ID ${expectedWorktreeId}（hostId=${ws.hostId}）一致`,
+        code: null,
+        kindMatched: true,
+        placeVerified: true
       }
     }
-    return { verified: false, method: SHOW_METHOD, detail: lastDetail }
+    return {
+      verified: false,
+      method: SHOW_METHOD,
+      detail: lastDetail,
+      code: lastCode,
+      kindMatched: lastKindMatched,
+      placeVerified: false
+    }
   }
 
   function applySendResult(
@@ -1207,12 +1296,16 @@ export function createAnalysisChatService(
       )
     }
     const address = sessionAddressOf(sessionId)
-    record = withStep(record, {
-      at: nowIso(),
-      phase: 'launch',
-      result: 'structured',
-      detail: `已创建空原生对话 ${address}${operationId ? `，操作 ID ${operationId}` : ''}`
-    })
+    // 身份未核验前也保留启动已创建的会话标识，便于人工核对与复制；状态仍保持未核验零发送。
+    record = withStep(
+      { ...record, sessionId, sessionAddress: address },
+      {
+        at: nowIso(),
+        phase: 'launch',
+        result: 'structured',
+        detail: `已创建空原生对话 ${address}${operationId ? `，操作 ID ${operationId}` : ''}`
+      }
+    )
 
     const identity = await verifyIdentity(sessionId, ws, address, launchWorktreeId)
     if (!identity.verified) {
@@ -1220,7 +1313,7 @@ export function createAnalysisChatService(
         withStatus(withStep(record, { at: nowIso(), phase: 'identify', result: 'unverified', detail: identity.detail }), 'launch_unconfirmed', {
           operationId,
           identity,
-          error: { code: 'identity_unverified', message: identity.detail },
+          error: { code: identity.code ?? 'identity_unverified', message: identity.detail },
           retryKind: 'none',
           retrySafe: false
         })

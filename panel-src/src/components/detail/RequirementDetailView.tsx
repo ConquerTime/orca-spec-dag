@@ -653,6 +653,11 @@ export default function RequirementDetailView() {
                       ? ` · 分析用量 ${fmtExact(item.analysisUsage.total)} Token（独立）`
                       : ''}
                   </div>
+                  {item.error ? (
+                    <div className="rd-sub" data-rd-analysis-error={item.error.code}>
+                      {item.error.code}：{item.error.message}
+                    </div>
+                  ) : null}
                   <div className="rd-analysis-id">
                     <Icon name="bot" size={11} /> {item.sessionAddress || item.analysisId}
                   </div>

@@ -1457,6 +1457,7 @@ html, body {
   line-height: 1.5;
 }
 .analysis-alert.bad { color: var(--rose); background: var(--rose-bg); border: 1px solid rgba(244, 63, 94, 0.35); }
+.analysis-alert.warn { color: var(--amber); background: var(--amber-bg); border: 1px solid rgba(245, 158, 11, 0.36); }
 .analysis-steps { font-size: 10px; color: var(--text-dim); }
 .analysis-steps summary { cursor: pointer; font-weight: 700; color: var(--text-dim); }
 .analysis-steps ul { list-style: none; margin: 5px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -3004,3 +3005,26 @@ html.light .tl-wf-row { background: rgba(248, 250, 252, 0.75); }
   .detail-view { padding: 12px; }
   .rd-runtime-grid { grid-template-columns: 1fr; }
 }
+
+/* Same-project same-task-type peer baseline ranking */
+.ov-peer-item { display: flex; flex-direction: column; gap: 3px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); }
+.ov-peer-item:hover { border-color: var(--border-strong); }
+.ov-peer-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11px; }
+.ov-peer-title { font-weight: 700; color: var(--text-strong); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-peer-row .ov-rank-value.limited { color: var(--orange); }
+.ov-peer-row .ov-rank-value { margin-left: auto; }
+.ov-peer-spec { font-size: 10px; color: var(--text-muted); white-space: nowrap; }
+.ov-peer-stats { display: flex; flex-wrap: wrap; gap: 4px 9px; align-items: center; font-size: 10px; color: var(--text-muted); }
+.ov-peer-limits { margin: 2px 0 0; padding-left: 15px; font-size: 10px; color: var(--amber); display: flex; flex-direction: column; gap: 1px; }
+.ov-peer-item-note { font-size: 10px; color: var(--text-muted); }
+.ov-peer-pending-note { font-size: 10.5px; color: var(--amber); margin: 2px 0; }
+.ov-peer-rules { font-size: 10px; color: var(--text-muted); margin: 3px 0; }
+.ov-peer-rules summary { cursor: pointer; color: var(--text-dim); }
+.ov-peer-rules ul { margin: 3px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 1px; }
+.ov-peer-samples { margin-top: 4px; padding: 6px 8px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--bg-elev); display: flex; flex-direction: column; gap: 4px; }
+.ov-peer-samples-head { font-size: 10px; color: var(--text-dim); }
+.ov-peer-sample-list { display: flex; flex-direction: column; gap: 3px; max-height: 220px; overflow: auto; }
+.ov-peer-sample { display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 10px; color: var(--text-muted); padding: 3px 5px; border-radius: 4px; background: var(--bg-card); }
+.ov-peer-sample.excluded { border-left: 2px solid var(--orange); }
+.ov-peer-sample-title { font-weight: 700; color: var(--text-strong); }
+.ov-peer-sample-tokens { font-family: var(--font-mono); color: var(--cyan); }

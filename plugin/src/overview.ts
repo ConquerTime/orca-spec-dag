@@ -29,6 +29,7 @@ import type {
   OverviewTrendPoint,
   PluginSettings,
   SpecCounts,
+  StepCategory,
   TimelineRange,
   TimelineTokenUsage
 } from './protocol.ts'
@@ -36,6 +37,7 @@ import { projectTimeline } from './timeline.ts'
 import { mergeRanges, normalizeDispatchTime, toTimedDispatchInput, unionSeconds } from './timeStats.ts'
 import type { TokenCollectionResult } from './tokenTailer.ts'
 import { computeTimelineTokenUsage } from './tokenUsage.ts'
+import { buildPeerBenchmarks, type PeerBenchmarkTaskInput } from './peerBenchmark.ts'
 
 export type OverviewBuildInput = {
   dashboard: DashboardPayload
@@ -410,6 +412,7 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
   // Classify the full associated tasks once, then clip each confirmed rework dispatch to the window.
   const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
   const reworkDispatchIds = new Set<string>()
+  const taskTypeByKey = new Map<string, StepCategory>()
   for (const rid of scopeRunIds) {
     for (const task of opts.bundle.tasksByRun.get(rid) ?? []) {
       const ds = opts.bundle.dispatchesByTask.get(task.id) ?? []
@@ -430,6 +433,7 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
         reworkRegex,
         highTurnsThreshold: opts.settings.highTurnsThreshold
       })
+      taskTypeByKey.set(`${rid}::${task.id}`, cls.category)
       for (const c of cls.dispatchClasses) {
         if (c.isRework && c.dispatchId) reworkDispatchIds.add(c.dispatchId)
       }
@@ -698,6 +702,38 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     scopeNote: '仅统计当前项目关联需求及其当前/历史 Run；临时 Run 不单独纳入；未知项单独列在末尾，不按 0 计。'
   })
 
+  const peerTaskInputs: PeerBenchmarkTaskInput[] = []
+  const seenPeerTasks = new Set<string>()
+  for (const spec of dashboard.specs) {
+    for (const rid of specRunIds.get(spec.specKey) ?? []) {
+      for (const task of opts.bundle.tasksByRun.get(rid) ?? []) {
+        if (!task.id) continue
+        const key = `${rid}::${task.id}`
+        if (seenPeerTasks.has(key)) continue
+        seenPeerTasks.add(key)
+        peerTaskInputs.push({
+          specKey: spec.specKey,
+          specLabel: spec.shortLabel,
+          runId: rid,
+          task,
+          dispatches: opts.bundle.dispatchesByTask.get(task.id) ?? [],
+          taskType: taskTypeByKey.get(key) ?? 'unclassified'
+        })
+      }
+    }
+  }
+  const peerBenchmarks = buildPeerBenchmarks({
+    projectKey: dashboard.projectKey ?? null,
+    projectLabel: `${opts.entityKind === 'project' ? '项目' : 'Bot'} ${entityText}`,
+    rangeLabel: rangeText,
+    tasks: peerTaskInputs,
+    tokenResult: opts.tokenResult,
+    windowStart,
+    windowEnd,
+    nowSec,
+    pendingTokens: timeline.tokens?.pending.total ?? 0,
+    pendingEvents: timeline.tokens?.pendingEvents ?? 0
+  })
 
   // Rework tokens across the project: dedupe dispatches shared across specs.
   let reworkTokens = 0
@@ -873,6 +909,7 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     summary,
     requirements,
     rankings,
+    peerBenchmarks,
     attention,
     hints,
     trend,
