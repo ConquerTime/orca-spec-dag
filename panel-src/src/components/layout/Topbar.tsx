@@ -164,7 +164,7 @@ export default function Topbar() {
         </div>
         <select
           id="run-select"
-          className={`picker-select run-picker${state.mode === 'spec' || state.mode === 'overview' || state.mode === 'detail' ? ' hidden' : ''}`}
+          className={`picker-select run-picker${state.mode === 'spec' || overviewLike ? ' hidden' : ''}`}
           aria-label="选择底层 Run"
           value={runValue}
           onChange={(e) => dashboardActions.setRunSelect(e.target.value)}

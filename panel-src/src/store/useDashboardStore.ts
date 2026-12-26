@@ -1904,6 +1904,9 @@ export const dashboardActions = {
     // View switches keep the valid target, filters, zoom and scroll; only the
     // active view's transient focus is cleared.
     const patch: Partial<DashboardState> = { mode, timelineSelectMode: false }
+    if (mode === 'sequence' && state.mode !== 'timeline') {
+      patch.timelineRunId = state.mode === 'run' ? state.runId || state.dashboard?.selectedRunId || null : null
+    }
     if (mode === 'timeline') {
       patch.timeline = null
     }
@@ -1949,7 +1952,7 @@ export const dashboardActions = {
       detailLoading: false
     }
     if (state.mode === 'detail') patch.mode = 'overview'
-    if (state.mode === 'timeline') {
+    if (state.mode === 'timeline' || state.mode === 'sequence') {
       patch.timelineRunId = null
       patch.timeline = null
     }
@@ -1977,6 +1980,19 @@ export const dashboardActions = {
   setNarrowEntity(entityKind: EntityKind, key: string) {
     if (state.mode !== 'spec') setState({ mode: 'spec' })
     dashboardActions.setEntity(entityKind, key)
+  },
+
+  setSequenceScope(specKey: string | null, runId: string | null) {
+    setState({
+      timelineRunId: runId,
+      selectedKind: specKey ? 'spec' : null,
+      selectedSpecKey: specKey,
+      selectedNodeId: null,
+      selectedStepId: null,
+      stepPaneOpen: false,
+      targetNotice: null
+    })
+    persistPrefs()
   },
 
   setRunSelect(value: string) {
@@ -2370,7 +2386,7 @@ export const dashboardActions = {
       timelineFocus: next
     }
     if (!alreadyTimeline) {
-      patch.timelineRunId = null
+      patch.timelineRunId = state.mode === 'sequence' ? state.timelineRunId : null
       patch.timeline = null
     }
     setState(patch)

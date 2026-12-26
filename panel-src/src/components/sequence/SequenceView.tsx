@@ -1,34 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type {
   SnapshotQueryResponse,
   SnapshotScopeRequest,
   SnapshotSequenceData,
   SnapshotSequenceEvent,
-  SnapshotSequenceParticipant,
   SnapshotSequenceToolGroup
 } from '../../../../plugin/src/protocol'
 import { getPreviewData, rpc } from '../../bridge/orcaBridge'
 import { dashboardActions, useDashboardStore } from '../../store/useDashboardStore'
-import { fmtAbsTs, fmtDurLong } from '../../lib/format'
+import SequenceRow, { categoryLabel, type SequenceRowData } from './SequenceRow'
 import { Icon } from '../icons/Icon'
-
-const KIND_LABEL: Record<string, string> = {
-  dispatch: '派发',
-  ask: '提问',
-  reply: '回复',
-  delegate: '委派',
-  return: '返回',
-  tool: '工具',
-  error: '错误',
-  compaction: '压缩'
-}
-
-const STATUS_LABEL: Record<string, string> = {
-  ok: '成功',
-  error: '失败',
-  in_progress: '进行中',
-  missing: '缺失'
-}
 
 const PARTICIPANT_KIND_LABEL: Record<string, string> = {
   human: '人工',
@@ -36,20 +17,6 @@ const PARTICIPANT_KIND_LABEL: Record<string, string> = {
   worker: 'Worker',
   subagent: '子 Agent',
   unknown: '未知'
-}
-
-const TOOL_CATEGORY_LABEL: Record<string, string> = {
-  shell: 'Shell',
-  test: '测试',
-  file: '文件',
-  web: 'Web',
-  mcp: 'MCP',
-  other: '其他'
-}
-
-function categoryLabel(cat: string): string {
-  if (cat.startsWith('mcp:')) return `MCP · ${cat.slice(4)}`
-  return TOOL_CATEGORY_LABEL[cat] || cat
 }
 
 function parseLocalTime(value: string): number | null {
@@ -62,8 +29,11 @@ function eventTime(e: SnapshotSequenceEvent): number | null {
   return e.at ?? e.start ?? e.end
 }
 
-function sameId(a: string, b: string): boolean {
-  return a === b
+const RENDER_STEP = 120
+type View = 'events' | 'special' | 'parallel'
+
+function special(event: SnapshotSequenceEvent) {
+  return event.status !== 'ok' || event.kind === 'error' || event.kind === 'compaction'
 }
 
 export default function SequenceView() {
@@ -81,16 +51,36 @@ export default function SequenceView() {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({})
   const reqSeqRef = useRef(0)
+  const [view, setView] = useState<View>('events')
+  const [layout, setLayout] = useState<'lanes' | 'list' | null>(null)
+  const [compact, setCompact] = useState(() => window.innerWidth <= 760)
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  const [notesOpen, setNotesOpen] = useState(false)
+  const [limit, setLimit] = useState(RENDER_STEP)
+  const scroller = useRef<HTMLDivElement>(null)
+
+  function clearFilters() {
+    setParticipantFilter('all')
+    setSessionFilter('all')
+    setStartInput('')
+    setEndInput('')
+  }
 
   const dash = state.dashboard
-  const specKey = state.selectedSpecKey || dash?.specs?.[0]?.specKey || null
-  const runId =
-    state.timelineRunId || (state.mode === 'run' ? state.runId || dash?.selectedRunId || null : null)
+  const runId = state.timelineRunId
+  const specKey = runId ? null : state.selectedSpecKey || dash?.specs?.[0]?.specKey || null
+  const matchesEntity = !!dash && (state.entityKind === 'project'
+    ? dash.projectKey === state.projectKey
+    : !state.botName || dash.botName === state.botName)
+  const scopeName = runId
+    ? dash?.availableRuns?.find(r => r.id === runId)?.objective || runId
+    : dash?.specs.find(s => s.specKey === specKey)?.shortLabel || specKey
 
   async function loadSequence(append = false) {
     const previous = append && resp?.page?.nextCursor ? resp : null
     const seq = ++reqSeqRef.current
     setError(null)
+    if (!matchesEntity) return
     if (preview?.snapshot?.sequence) {
       setResp(preview.snapshot.sequence)
       setLoading(false)
@@ -122,6 +112,7 @@ export default function SequenceView() {
     setLoading(true)
     try {
       const meta = previous?.meta ?? (await rpc('snapshot.create', scope)).meta
+      if (seq !== reqSeqRef.current) return
       const page = (await rpc('snapshot.query', {
         snapshotId: meta.snapshotId,
         revision: meta.versions.revision,
@@ -147,9 +138,29 @@ export default function SequenceView() {
   }
 
   useEffect(() => {
+    const mq = window.matchMedia('(max-width: 760px)')
+    const resize = () => setCompact(mq.matches)
+    mq.addEventListener('change', resize)
+    return () => mq.removeEventListener('change', resize)
+  }, [])
+
+  useEffect(() => {
+    clearFilters()
+    setExpandedGroups({})
+    setExpandedCategories({})
+    setView('events')
+    setNotesOpen(false)
+    setResp(null)
+    setError(null)
+    setLoading(true)
     void loadSequence()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.entityKind, state.botName, state.projectKey, specKey, runId])
+    return () => { reqSeqRef.current++ }
+  }, [state.entityKind, state.botName, state.projectKey, matchesEntity, specKey, runId])
+
+  useEffect(() => {
+    setLimit(RENDER_STEP)
+    scroller.current?.scrollTo(0, 0)
+  }, [view, participantFilter, sessionFilter, startInput, endInput, specKey, runId, layout])
 
   const data = resp?.data ?? null
   const events = data?.events ?? []
@@ -157,12 +168,8 @@ export default function SequenceView() {
   const toolGroups = data?.toolGroups ?? []
   const parallelWindows = data?.parallelWindows ?? []
   const gaps = data?.gaps ?? []
-
-  const participantById = useMemo(() => {
-    const map = new Map<string, SnapshotSequenceParticipant>()
-    for (const p of participants) map.set(p.participantId, p)
-    return map
-  }, [participants])
+  const filtered = Boolean(startInput || endInput || participantFilter !== 'all' || sessionFilter !== 'all')
+  const hasMore = Boolean(resp?.page?.nextCursor && !preview?.snapshot?.sequence && view !== 'parallel')
 
   const sessionOptions = useMemo(() => {
     const set = new Set<string>()
@@ -180,8 +187,11 @@ export default function SequenceView() {
   const visibleEvents = useMemo(() => {
     return events.filter((e) => {
       if (participantFilter !== 'all') {
-        const ids = new Set([e.from.participantId, e.to.participantId, ...e.parallelWith])
-        if (!ids.has(participantFilter)) return false
+        if (
+          e.from.participantId !== participantFilter &&
+          e.to.participantId !== participantFilter &&
+          !e.parallelWith.includes(participantFilter)
+        ) return false
       }
       if (sessionFilter !== 'all') {
         const sessions = new Set(
@@ -199,7 +209,6 @@ export default function SequenceView() {
     })
   }, [events, participantFilter, sessionFilter, windowStart, windowEnd])
 
-  const visibleIds = useMemo(() => new Set(visibleEvents.map((e) => e.eventId)), [visibleEvents])
   const eventById = useMemo(() => {
     const map = new Map<string, SnapshotSequenceEvent>()
     for (const e of visibleEvents) map.set(e.eventId, e)
@@ -209,7 +218,7 @@ export default function SequenceView() {
   const visibleGroups = useMemo(() => {
     const out: SnapshotSequenceToolGroup[] = []
     for (const g of toolGroups) {
-      const ids = g.eventIds.filter((id) => visibleIds.has(id))
+      const ids = g.eventIds.filter((id) => eventById.has(id))
       if (ids.length === 0) continue
       const first = eventById.get(ids[0])
       const last = eventById.get(ids[ids.length - 1])
@@ -222,7 +231,7 @@ export default function SequenceView() {
       })
     }
     return out
-  }, [toolGroups, visibleIds, eventById])
+  }, [toolGroups, eventById])
 
   const groupOfEvent = useMemo(() => {
     const map = new Map<string, SnapshotSequenceToolGroup>()
@@ -241,31 +250,7 @@ export default function SequenceView() {
     return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))
   }, [visibleGroups])
 
-  const specialEvents = useMemo(
-    () =>
-      visibleEvents.filter(
-        (e) =>
-          (e.kind === 'tool' || e.kind === 'error' || e.kind === 'compaction') && !groupOfEvent.has(e.eventId)
-      ),
-    [visibleEvents, groupOfEvent]
-  )
-
-  const sequenceRows = useMemo(() => {
-    const rows: Array<
-      | { kind: 'event'; t: number; event: SnapshotSequenceEvent }
-      | { kind: 'group'; t: number; group: SnapshotSequenceToolGroup }
-    > = []
-    for (const e of visibleEvents) {
-      if (groupOfEvent.has(e.eventId)) continue
-      if (e.kind === 'tool' || e.kind === 'error' || e.kind === 'compaction') continue
-      rows.push({ kind: 'event', t: eventTime(e) ?? Number.POSITIVE_INFINITY, event: e })
-    }
-    for (const g of visibleGroups) {
-      rows.push({ kind: 'group', t: g.start ?? Number.POSITIVE_INFINITY, group: g })
-    }
-    rows.sort((a, b) => a.t - b.t)
-    return rows
-  }, [visibleEvents, visibleGroups, groupOfEvent])
+  const specialEvents = useMemo(() => visibleEvents.filter(special), [visibleEvents])
 
   const visibleParallel = useMemo(() => {
     return parallelWindows.filter((w) => {
@@ -277,9 +262,60 @@ export default function SequenceView() {
     })
   }, [parallelWindows, participantFilter, sessionFilter, windowStart, windowEnd])
 
-  function groupExpanded(group: SnapshotSequenceToolGroup): boolean {
-    return expandedCategories[group.toolCategory] === true || expandedGroups[group.groupId] === true
+  function groupExpanded(g: SnapshotSequenceToolGroup) {
+    return expandedGroups[g.groupId] ?? expandedCategories[g.toolCategory] ?? false
   }
+
+  function setCategory(category: string, expanded: boolean) {
+    setExpandedCategories(prev => ({ ...prev, [category]: expanded }))
+    setExpandedGroups(prev => {
+      const next = { ...prev }
+      for (const g of toolGroups) if (g.toolCategory === category) delete next[g.groupId]
+      return next
+    })
+  }
+
+  // 按原始时间顺序展示展开的调用，其他参与者的交互仍保留在相应时刻。
+  const rows = useMemo(() => {
+    const result: SequenceRowData[] = []
+    if (view === 'parallel') {
+      for (const window of visibleParallel) result.push({ kind: 'parallel', window })
+    } else {
+      for (const event of view === 'special' ? specialEvents : visibleEvents) {
+        const group = groupOfEvent.get(event.eventId)
+        if (group && view === 'events') {
+          if (event.eventId === group.eventIds[0]) result.push({ kind: 'group', group })
+          if (!groupExpanded(group)) continue
+        }
+        result.push({ kind: 'event', event })
+      }
+    }
+    return result
+  }, [view, visibleParallel, visibleEvents, specialEvents, groupOfEvent, expandedCategories, expandedGroups])
+
+  // 聚焦后只保留实际出现的端点，避免在大量空泳道间横向查找。
+  const columns = useMemo(() => {
+    if (!filtered) return participants
+    const active = new Set<string>([participantFilter])
+    if (view === 'parallel') {
+      for (const w of visibleParallel) for (const id of w.participantIds) active.add(id)
+    } else {
+      for (const e of view === 'special' ? specialEvents : visibleEvents) {
+        active.add(e.from.participantId)
+        active.add(e.to.participantId)
+      }
+    }
+    return participants.filter(p => active.has(p.participantId))
+  }, [participants, filtered, view, participantFilter, visibleEvents, specialEvents, visibleParallel])
+  const lanes = useMemo(() => new Map(columns.map((p, index) => [p.participantId, index])), [columns])
+  const mode = layout ?? (compact || columns.length > 6 ? 'list' : 'lanes')
+
+  const invalidRange = windowStart !== null && windowEnd !== null && windowEnd <= windowStart
+  const tabs: [View, string, number][] = [
+    ['events', '全部事件', visibleEvents.length],
+    ['special', '异常与压缩', specialEvents.length],
+    ['parallel', '并行区间', visibleParallel.length]
+  ]
 
   function locateAnchor(anchor: SnapshotSequenceEvent['timelineAnchor']): void {
     void dashboardActions.focusTimelineWindow({
@@ -293,490 +329,209 @@ export default function SequenceView() {
   }
 
   function locateWindow(): void {
-    const basisEvents = visibleEvents.length > 0 ? visibleEvents : events
-    let start = windowStart
-    let end = windowEnd
-    if (start === null || end === null) {
-      const times = basisEvents
-        .map(eventTime)
-        .filter((t): t is number => t !== null && Number.isFinite(t))
-      if (times.length > 0) {
-        if (start === null) start = Math.min(...times)
-        if (end === null) end = Math.max(...times)
-      }
+    const anchors = view === 'parallel' ? visibleParallel.map(w => w.timelineAnchor)
+      : (view === 'special' ? specialEvents : visibleEvents).map(e => e.timelineAnchor)
+    if (!anchors.length || invalidRange) return
+    let start: number | null = null
+    let end: number | null = null
+    for (const a of anchors) {
+      const lo = a.start ?? a.end
+      const hi = a.end ?? a.start
+      if (lo !== null && (start === null || lo < start)) start = lo
+      if (hi !== null && (end === null || hi > end)) end = hi
     }
+    start = windowStart ?? start
+    end = windowEnd ?? end
     if (start !== null && end !== null && end <= start) end = start + 1
-    const dispatchIds = [...new Set(basisEvents.flatMap((e) => e.timelineAnchor.dispatchIds))]
-    const participantIds = [...new Set(basisEvents.flatMap((e) => e.timelineAnchor.participantIds))]
-    const sessionIds = [...new Set(basisEvents.flatMap((e) => e.timelineAnchor.sessionIds))]
-    const runIds = [...new Set(basisEvents.flatMap((e) => e.timelineAnchor.runIds))]
-    void dashboardActions.focusTimelineWindow({ start, end, participantIds, dispatchIds, sessionIds, runIds })
-  }
-
-  function ParticipantChip({ p }: { p: SnapshotSequenceParticipant }) {
-    return (
-      <button
-        className={`seq-pchip seq-pkind-${p.kind}${participantFilter === p.participantId ? ' active' : ''}`}
-        data-seq-participant={p.participantId}
-        type="button"
-        title={`${PARTICIPANT_KIND_LABEL[p.kind] || p.kind} · ${p.basis}${p.sessionId ? ` · 会话 ${p.sessionId}` : ''}`}
-        onClick={() =>
-          setParticipantFilter((cur) => (cur === p.participantId ? 'all' : p.participantId))
-        }
-      >
-        <span className={`seq-pkind-dot kind-${p.kind}`} />
-        <span>{p.label}</span>
-      </button>
-    )
-  }
-
-  function locateButton(event: SnapshotSequenceEvent) {
-    return (
-      <button
-        className="seq-locate icon-btn"
-        data-seq-locate-event={event.eventId}
-        type="button"
-        title="在时间轴定位同一时段"
-        onClick={() => locateAnchor(event.timelineAnchor)}
-      >
-        <Icon name="clock" size={11} />
-        <span>时间轴</span>
-      </button>
-    )
-  }
-
-  function eventMeta(event: SnapshotSequenceEvent) {
-    const fromLabel = event.from.label
-    const same = sameId(event.from.participantId, event.to.participantId)
-    return (
-      <div className="seq-row-meta">
-        <span className={`seq-kind seq-kind-${event.kind}`}>{KIND_LABEL[event.kind] || event.kind}</span>
-        <span className={`seq-status seq-status-${event.status}`}>{STATUS_LABEL[event.status] || event.status}</span>
-        <span className="seq-route" title={`依据：${event.basis}`}>
-          {same ? `${fromLabel} · 自执行` : `${fromLabel} → ${event.to.label}`}
-        </span>
-        {!event.from.confirmed || !event.to.confirmed ? (
-          <span className="seq-tag seq-tag-unknown" title="无法从编排记录、消息 ID 或明确的子 Agent 标识确认对端">
-            对端未知
-          </span>
-        ) : null}
-        {event.retry ? (
-          <span
-            className="seq-tag seq-tag-retry"
-            title={`明确重试依据：${event.retryBasis || 'retry_of_dispatch_id'}${event.retryOf ? `（原派发 ${event.retryOf}）` : ''}`}
-          >
-            重试
-          </span>
-        ) : null}
-        {event.replyDelaySec !== null ? (
-          <span className="seq-tag seq-tag-gap" title="仅显示实测回复间隔，不据此推断 Agent 停工或将等待计为交付延误">
-            回复间隔 {fmtDurLong(event.replyDelaySec)} · 非停工依据
-          </span>
-        ) : null}
-        {event.toolName ? <span className="seq-tag seq-tag-tool">{event.toolName}</span> : null}
-        {event.durationSec !== null && event.durationSec > 0 ? (
-          <span className="seq-tag seq-tag-dur">{fmtDurLong(event.durationSec)}</span>
-        ) : null}
-      </div>
-    )
+    const ids = (field: 'participantIds' | 'dispatchIds' | 'sessionIds' | 'runIds') =>
+      [...new Set(anchors.flatMap(a => a[field]))]
+    locateAnchor({ start, end, participantIds: ids('participantIds'), dispatchIds: ids('dispatchIds'),
+      sessionIds: ids('sessionIds'), runIds: ids('runIds') })
   }
 
   return (
     <div id="sequence-pane" className="sequence-pane" data-seq-access={data?.access || 'none'}>
-      <div className="seq-toolbar">
+      <header className="seq-toolbar">
         <div className="seq-title">
-          <span className="seq-title-main">协作时序图</span>
-          <span className="seq-subtitle" title="一列一个参与者，一行一条交互，行距不代表耗时">
-            按参与者核对派发、提问、回复、委派、返回与并行依据
-          </span>
+          <h1>协作时序</h1>
+          <select className="seq-select seq-scope" aria-label="时序范围" title={scopeName ?? '选择需求或 Run'}
+            value={runId ? 'run:' + runId : specKey ? 'spec:' + specKey : ''}
+            onChange={({ target: { value } }) => value.startsWith('run:')
+              ? dashboardActions.setSequenceScope(null, value.slice(4))
+              : dashboardActions.setSequenceScope(value.slice(5), null)}>
+            {!specKey && !runId && <option value="" disabled>选择需求或 Run</option>}
+            {specKey && !dash?.specs.some(s => s.specKey === specKey) && <option value={'spec:' + specKey}>{specKey}</option>}
+            {runId && !dash?.availableRuns?.some(r => r.id === runId) && <option value={'run:' + runId}>{runId}</option>}
+            <optgroup label="需求">
+              {dash?.specs.map(s => <option value={'spec:' + s.specKey} key={s.specKey}>{s.shortLabel}</option>)}
+            </optgroup>
+            <optgroup label="Run">
+              {dash?.availableRuns?.map(r => <option value={'run:' + r.id} key={r.id}>{r.id.slice(0, 12)} · {r.objective}</option>)}
+            </optgroup>
+          </select>
         </div>
-        <div className="seq-toolbar-right">
-          <span className="seq-counts">
-            {visibleEvents.length}/{resp?.page?.total ?? events.length} 事件 · {visibleGroups.length} 组工具 · {visibleParallel.length} 并行区间
-          </span>
-          {resp?.page?.nextCursor && !preview?.snapshot?.sequence ? (
-            <button type="button" className="seq-clear-btn" disabled={loading} onClick={() => void loadSequence(true)}>
-              {loading ? '读取中…' : `加载更多（已读 ${events.length} 条）`}
-            </button>
-          ) : null}
-          <button
-            className="icon-btn"
-            data-seq-refresh="1"
-            type="button"
-            disabled={loading}
-            title="重新固定范围并读取通信时序"
-            onClick={() => void loadSequence()}
-          >
-            <Icon name="refresh" size={12} />
+        <div className="seq-actions">
+          {data?.access === 'verified' && <span className="seq-muted">
+            {participants.length} 位参与者 · {events.length} / {resp?.page?.total ?? events.length} 条已读
+          </span>}
+          <button className="icon-btn" data-seq-refresh="1" type="button" disabled={loading || !matchesEntity}
+            title="重新固定范围并读取时序" onClick={() => void loadSequence()}>
+            <Icon name="refresh" size={13} /> {loading ? '读取中…' : '刷新'}
           </button>
-          <button
-            className="icon-btn seq-locate-window"
-            data-seq-locate-window="1"
-            type="button"
-            title="按当前参与者与时段在时间轴定位"
-            onClick={locateWindow}
-          >
-            <Icon name="clock" size={12} />
-            <span>定位时段到时间轴</span>
+          <button className="seq-primary" data-seq-locate-window="1" type="button"
+            title="在时间轴查看当前筛选范围" disabled={loading || invalidRange || !rows.length || data?.access !== 'verified'} onClick={locateWindow}>
+            <Icon name="clock" size={14} /> 定位到时间轴
           </button>
         </div>
-      </div>
+      </header>
 
-      {data ? (
-        <>
-          <div className="seq-filters" aria-label="时序筛选">
-            <div className="seq-filter-group">
-              <span className="seq-filter-label">参与者</span>
-              <button
-                className={`seq-pchip${participantFilter === 'all' ? ' active' : ''}`}
-                data-seq-participant="all"
-                type="button"
-                onClick={() => setParticipantFilter('all')}
-              >
-                全部
-              </button>
-              {participants.map((p) => (
-                <ParticipantChip key={p.participantId} p={p} />
-              ))}
-            </div>
-            <div className="seq-filter-group">
-              <span className="seq-filter-label">聚焦会话</span>
-              <select
-                className="seq-select"
-                data-seq-session-focus="1"
-                aria-label="聚焦会话"
-                value={sessionFilter}
-                onChange={(e) => setSessionFilter(e.target.value)}
-              >
-                <option value="all">全部会话</option>
-                {sessionOptions.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="seq-filter-group">
-              <span className="seq-filter-label">时段</span>
-              <input
-                className="seq-time-input"
-                data-seq-window-start="1"
-                type="datetime-local"
-                value={startInput}
-                onChange={(e) => setStartInput(e.target.value)}
-                aria-label="时段开始"
-              />
-              <span className="seq-time-sep">→</span>
-              <input
-                className="seq-time-input"
-                data-seq-window-end="1"
-                type="datetime-local"
-                value={endInput}
-                onChange={(e) => setEndInput(e.target.value)}
-                aria-label="时段结束"
-              />
-              {(startInput || endInput || participantFilter !== 'all' || sessionFilter !== 'all') && (
-                <button
-                  className="seq-clear-btn"
-                  data-seq-clear-filters="1"
-                  type="button"
-                  onClick={() => {
-                    setParticipantFilter('all')
-                    setSessionFilter('all')
-                    setStartInput('')
-                    setEndInput('')
-                  }}
-                >
-                  清除筛选
-                </button>
-              )}
-            </div>
-            {categoryStats.length > 0 ? (
-              <div className="seq-filter-group seq-tool-cats" data-seq-tool-categories="1">
-                <span className="seq-filter-label">工具类别</span>
-                <button
-                  className="seq-clear-btn"
-                  data-seq-tools-expand-all="1"
-                  type="button"
-                  onClick={() =>
-                    setExpandedCategories(
-                      Object.fromEntries(categoryStats.map(([cat]) => [cat, true]))
-                    )
-                  }
-                >
-                  按类别展开
-                </button>
-                <button
-                  className="seq-clear-btn"
-                  data-seq-tools-collapse-all="1"
-                  type="button"
-                  onClick={() => {
-                    setExpandedCategories({})
-                    setExpandedGroups({})
-                  }}
-                >
-                  全部折叠
-                </button>
-                {categoryStats.map(([cat, stat]) => (
-                  <button
-                    key={cat}
-                    className={`seq-ccat${expandedCategories[cat] ? ' active' : ''}`}
-                    data-seq-tool-category={cat}
-                    type="button"
-                    title={`${categoryLabel(cat)}：展开/折叠连续成功记录`}
-                    aria-pressed={expandedCategories[cat] === true}
-                    onClick={() =>
-                      setExpandedCategories((prev) => ({ ...prev, [cat]: !prev[cat] }))
-                    }
-                  >
-                    {categoryLabel(cat)} · {stat.groups} 组/{stat.calls} 条{' '}
-                    {expandedCategories[cat] ? '已展开' : '已折叠'}
-                  </button>
-                ))}
-              </div>
-            ) : null}
+      {error && <div className="seq-notice warning" role="alert" data-seq-error="1">
+        {error} <button type="button" className="seq-clear" onClick={() => void loadSequence()}>重新读取</button>
+      </div>}
+      {!matchesEntity && state.bootError && <div className="seq-notice warning" role="alert">{state.bootError}</div>}
+      {loading && !data && (matchesEntity || !state.bootError) && <div className="seq-empty" role="status"><span className="spinner small" />正在读取协作记录…</div>}
+      {data?.access === 'unverified' && (
+        <div className="seq-empty" data-seq-unverified="1">
+          <Icon name="lock" size={22} />
+          <b>无法核验当前面板的访问范围</b>
+          <span>请刷新并重新创建快照。摘要、任务和逐轮用量仍可查看。</span>
+          {gaps.map((g, i) => <span key={i} data-seq-gap={g.code}>{g.message}</span>)}
+        </div>
+      )}
+      {data?.access === 'verified' && <>
+        <div className="seq-controls">
+          <div className="seq-tabs" role="group" aria-label="事件视图">
+            {tabs.map(([key, label, count]) => (
+              <button key={key} type="button" title={key === 'special' ? '失败、进行中、缺失与压缩事件' : label} data-seq-view={key} aria-pressed={view === key}
+                onClick={() => setView(key)}>{label}<span>{count}</span></button>
+            ))}
           </div>
-
-          {gaps.length > 0 ? (
-            <div className="seq-gaps" data-seq-gaps="1">
-              {gaps.map((g, idx) => (
-                <div key={`${g.code}-${idx}`} className="seq-gap-row" data-seq-gap={g.code}>
-                  <Icon name="alert-triangle" size={11} />
-                  <span>{g.message}</span>
-                  <span className="seq-gap-code">{g.code}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {data.notes.length > 0 ? (
-            <div className="seq-notes" data-seq-notes="1">
-              {data.notes.map((n, idx) => (
-                <span key={idx} className="seq-note">
-                  <Icon name="help" size={11} /> {n}
-                </span>
-              ))}
-            </div>
-          ) : null}
-
-          {data.access === 'unverified' ? (
-            <div className="empty-state seq-unverified" data-seq-unverified="1">
-              当前宿主无法核验调用方会话与授权范围，通信时序与工具明细保持不可见；已固定范围的摘要、任务与逐轮用量仍可用。
-            </div>
-          ) : (
-            <>
-              <div className="seq-scroll" data-seq-scroll="1">
-              <div className="seq-diagram" data-seq-diagram="1">
-                <div className="seq-columns" style={{ minWidth: `${Math.max(680, 170 + participants.length * 150)}px` }}>
-                  <div className="seq-col seq-col-spacer" />
-                  {participants.map((p) => (
-                    <div
-                      key={p.participantId}
-                      className={`seq-col seq-col-head kind-${p.kind}${
-                        participantFilter === p.participantId ? ' active' : ''
-                      }${participantFilter !== 'all' && participantFilter !== p.participantId ? ' dim' : ''}`}
-                      data-seq-col={p.participantId}
-                      title={`${PARTICIPANT_KIND_LABEL[p.kind] || p.kind} · 依据 ${p.basis}${
-                        p.sessionId ? ` · 会话 ${p.sessionId}` : ''
-                      }`}
-                    >
-                      <span className={`seq-pkind-dot kind-${p.kind}`} />
-                      <span className="seq-col-name">{p.label}</span>
-                      <span className="seq-col-kind">{PARTICIPANT_KIND_LABEL[p.kind] || p.kind}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {sequenceRows.length === 0 ? (
-                  <div className="empty-state" style={{ padding: 28 }}>
-                    当前筛选下无通信交互事件
-                  </div>
-                ) : (
-                  <div className="seq-rows">
-                    {sequenceRows.map((row) => {
-                      if (row.kind === 'group') {
-                        const g = row.group
-                        const expanded = groupExpanded(g)
-                        const groupEvents = g.eventIds.map((id) => eventById.get(id)).filter(Boolean) as SnapshotSequenceEvent[]
-                        return (
-                          <div key={`group-${g.groupId}`} className="seq-group-block">
-                            <div
-                              className={`seq-row seq-tool-group${expanded ? ' expanded' : ''}`}
-                              data-seq-tool-group={g.groupId}
-                              data-seq-tool-category={g.toolCategory}
-                              data-seq-expanded={expanded ? '1' : '0'}
-                            >
-                              <button
-                                className="seq-collapse-btn"
-                                type="button"
-                                aria-expanded={expanded}
-                                title={expanded ? '折叠连续成功工具记录' : '展开连续成功工具记录'}
-                                onClick={() =>
-                                  setExpandedGroups((prev) => ({ ...prev, [g.groupId]: !prev[g.groupId] }))
-                                }
-                              >
-                                <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={11} />
-                              </button>
-                              <span className="seq-row-time">{fmtAbsTs(g.start)}</span>
-                              <div className="seq-row-body">
-                                <div className="seq-row-meta">
-                                  <span className="seq-kind seq-kind-tool">工具 · 连续成功</span>
-                                  <span className="seq-route">
-                                    {participantById.get(g.participantId)?.label || g.participantId}
-                                  </span>
-                                  <span className="seq-tag seq-tag-tool">{categoryLabel(g.toolCategory)}</span>
-                                  <span className="seq-tag seq-tag-dur">
-                                    {expanded ? '已展开' : '默认隐藏明细'} · {g.count} 条
-                                  </span>
-                                </div>
-                                {g.end !== null && g.start !== null && g.end > g.start ? (
-                                  <div className="seq-group-span">
-                                    {fmtAbsTs(g.start)} → {fmtAbsTs(g.end)}
-                                  </div>
-                                ) : null}
-                              </div>
-                              <button
-                                className="seq-locate icon-btn"
-                                type="button"
-                                data-seq-locate-group={g.groupId}
-                                title="在时间轴定位这组工具时段"
-                                onClick={() =>
-                                  locateAnchor({
-                                    start: g.start,
-                                    end: g.end,
-                                    participantIds: [g.participantId],
-                                    sessionIds: [],
-                                    dispatchIds: [],
-                                    runIds: []
-                                  })
-                                }
-                              >
-                                <Icon name="clock" size={11} />
-                                <span>时间轴</span>
-                              </button>
-                            </div>
-                            {expanded
-                              ? groupEvents.map((e) => (
-                                  <div key={e.eventId} className="seq-row seq-row-tool-detail" data-seq-event={e.eventId} data-seq-kind="tool" data-seq-status={e.status}>
-                                    <span className="seq-row-indent" />
-                                    <span className="seq-row-time">{fmtAbsTs(e.at ?? e.start)}</span>
-                                    <div className="seq-row-body">
-                                      {eventMeta(e)}
-                                      <div className="seq-basis">依据：{e.basis}</div>
-                                    </div>
-                                    {locateButton(e)}
-                                  </div>
-                                ))
-                              : null}
-                          </div>
-                        )
-                      }
-                      const e = row.event
-                      return (
-                        <div
-                          key={e.eventId}
-                          className={`seq-row seq-kind-row-${e.kind}`}
-                          data-seq-event={e.eventId}
-                          data-seq-kind={e.kind}
-                          data-seq-status={e.status}
-                        >
-                          <span className="seq-row-time">{fmtAbsTs(e.at ?? e.start)}</span>
-                          <div className="seq-row-body">
-                            {eventMeta(e)}
-                            <div className="seq-basis" title={e.basis}>
-                              依据：{e.basis}
-                              {e.dispatchId ? ` · 派发 ${e.dispatchId}` : ''}
-                              {e.messageId ? ` · 消息 ${e.messageId}` : ''}
-                            </div>
-                          </div>
-                          {locateButton(e)}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {specialEvents.length > 0 ? (
-                <div className="seq-special" data-seq-special="1">
-                  <div className="seq-section-title">
-                    <Icon name="alert-triangle" size={12} />
-                    <span>失败与进行中（单列，不折叠）</span>
-                    <span className="seq-counts">{specialEvents.length}</span>
-                  </div>
-                  {specialEvents.map((e) => (
-                    <div
-                      key={e.eventId}
-                      className={`seq-row seq-row-special seq-status-${e.status}`}
-                      data-seq-event={e.eventId}
-                      data-seq-kind={e.kind}
-                      data-seq-status={e.status}
-                      data-seq-standalone="1"
-                    >
-                      <span className="seq-row-time">{fmtAbsTs(e.at ?? e.start ?? e.end)}</span>
-                      <div className="seq-row-body">
-                        {eventMeta(e)}
-                        <div className="seq-basis">依据：{e.basis}</div>
-                      </div>
-                      {locateButton(e)}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              {visibleParallel.length > 0 ? (
-                <div className="seq-parallel" data-seq-parallel="1">
-                  <div className="seq-section-title">
-                    <Icon name="layers" size={12} />
-                    <span>并行区间与依据</span>
-                    <span className="seq-counts">{visibleParallel.length}</span>
-                  </div>
-                  {visibleParallel.map((w) => (
-                    <div key={w.parallelId} className="seq-row seq-parallel-row" data-seq-parallel-window={w.parallelId} data-seq-parallel-basis={w.basis}>
-                      <span className="seq-row-time">{fmtAbsTs(w.start)}</span>
-                      <div className="seq-row-body">
-                        <div className="seq-row-meta">
-                          <span className="seq-kind seq-kind-parallel">并行</span>
-                          <span className="seq-route">
-                            {w.participantIds
-                              .map((id) => participantById.get(id)?.label || id)
-                              .join(' ∥ ')}
-                          </span>
-                          <span className="seq-tag seq-tag-dur">{fmtDurLong(w.durationSec)}</span>
-                          <span className="seq-tag seq-tag-tool">{w.basis}</span>
-                        </div>
-                        <div className="seq-basis">{w.detail}</div>
-                      </div>
-                      <button
-                        className="seq-locate icon-btn"
-                        type="button"
-                        data-seq-locate-parallel={w.parallelId}
-                        title="在时间轴定位并行时段"
-                        onClick={() => locateAnchor(w.timelineAnchor)}
-                      >
-                        <Icon name="clock" size={11} />
-                        <span>时间轴</span>
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              </div>
-            </>
-          )}
-        </>
-      ) : null}
-
-      {loading && !data ? (
-        <div className="empty-state" style={{ padding: 28 }}>
-          正在固定范围并读取通信时序…
+          <div className="seg-switch seq-layout" role="group" aria-label="显示方式">
+            {(['lanes', 'list'] as const).map(key =>
+              <button type="button" className={'seg-btn' + (mode === key ? ' active' : '')} key={key}
+                aria-pressed={mode === key} onClick={() => setLayout(key)}>
+                <Icon name={key === 'lanes' ? 'split' : 'list'} size={13} />{key === 'lanes' ? '泳道' : '列表'}
+              </button>)}
+          </div>
         </div>
-      ) : null}
-      {error ? (
-        <div className="empty-state seq-error" data-seq-error="1" style={{ padding: 28 }}>
-          {error}
+        <div className="seq-filters" aria-label="时序筛选">
+          <select className="seq-select" value={participantFilter} aria-label="筛选参与者"
+            onChange={e => setParticipantFilter(e.target.value)}>
+            <option value="all" data-seq-participant="all">全部参与者</option>
+            {participants.map(p => <option key={p.participantId} value={p.participantId}>{p.label}</option>)}
+          </select>
+          <select className="seq-select" data-seq-session-focus="1" aria-label="聚焦会话" value={sessionFilter}
+            onChange={e => setSessionFilter(e.target.value)}>
+            <option value="all">全部会话</option>
+            {sessionOptions.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <button className="seq-btn" type="button" aria-expanded={optionsOpen} onClick={() => { setOptionsOpen(!optionsOpen); setNotesOpen(false) }}>
+            <Icon name="filter" size={13} />{startInput || endInput ? '已选时段' : '时段与工具'}
+            <Icon name={optionsOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+          </button>
+          {filtered && <button className="seq-clear" type="button" data-seq-clear-filters="1" onClick={clearFilters}>清除筛选</button>}
+          <span className="seq-caption">时间按本地时区显示，行距不代表耗时</span>
+          {(gaps.length > 0 || data.notes.length > 0) &&
+            <button className={'seq-clear' + (gaps.length ? ' warning' : '')} type="button"
+              aria-expanded={notesOpen} onClick={() => { setNotesOpen(!notesOpen); setOptionsOpen(false) }}>
+              <Icon name={gaps.length ? 'alert-triangle' : 'help'} size={13} />
+              {gaps.length ? gaps.length + ' 条数据缺口' : '统计说明'}
+            </button>}
         </div>
-      ) : null}
+        {optionsOpen && <div className="seq-options">
+          <div className="seq-line">
+            <b>时间范围</b>
+            <input type="datetime-local" step="1" data-seq-window-start="1" aria-label="时段开始"
+              value={startInput} onChange={e => setStartInput(e.target.value)} />
+            至
+            <input type="datetime-local" step="1" data-seq-window-end="1" aria-label="时段结束"
+              value={endInput} onChange={e => setEndInput(e.target.value)} />
+          </div>
+          {categoryStats.length > 0 && view === 'events' &&
+            <div className="seq-line" data-seq-tool-categories="1">
+              <b>成功调用</b>
+              {categoryStats.map(([cat, stat]) => (
+                <button className="seq-btn" key={cat} data-seq-tool-category={cat} type="button"
+                  title={stat.groups + ' 组，点击展开或折叠此类调用'}
+                  aria-pressed={Boolean(expandedCategories[cat])}
+                  onClick={() => setCategory(cat, !expandedCategories[cat])}>
+                  {categoryLabel(cat)} · {stat.calls} 次
+                </button>
+              ))}
+              <button className="seq-clear" data-seq-tools-expand-all="1" type="button" onClick={() => {
+                setExpandedGroups({})
+                setExpandedCategories(Object.fromEntries(categoryStats.map(([cat]) => [cat, true])))
+              }}>全部展开</button>
+              <button className="seq-clear" data-seq-tools-collapse-all="1" type="button" onClick={() => {
+                setExpandedCategories({})
+                setExpandedGroups({})
+              }}>全部折叠</button>
+            </div>}
+        </div>}
+        {notesOpen && <div className="seq-options">
+          <div data-seq-notes="1">{data.notes.map((n, i) => <div key={i}>{n}</div>)}</div>
+          {gaps.length > 0 && <div data-seq-gaps="1" className="warning">
+            {gaps.map((g, i) => <div key={i} data-seq-gap={g.code}>{g.message} · {g.code}</div>)}
+          </div>}
+        </div>}
+
+        {invalidRange ? <div className="seq-empty warning" role="alert">结束时间需要晚于开始时间，请调整时段。</div> :
+          <div ref={scroller} className="seq-scroll" data-seq-scroll="1" aria-busy={loading}>
+            {!rows.length ? (
+              <div className="seq-empty">
+                <Icon name="layers" size={22} />
+                {filtered ? '当前筛选下没有匹配的记录' : view === 'parallel' ? '没有可确认的并行区间' :
+                  view === 'special' ? '已读事件中没有异常、未完成调用或压缩记录' : '当前范围暂无协作记录'}
+                {filtered && <button className="seq-btn" type="button" onClick={clearFilters}>清除筛选</button>}
+              </div>
+            ) : (
+              <section className={'seq-diagram ' + mode} data-seq-diagram="1"
+                data-seq-special={view === 'special' ? '1' : undefined}
+                data-seq-parallel={view === 'parallel' ? '1' : undefined}
+                style={{ '--lanes': Math.max(1, columns.length) } as CSSProperties}>
+                <div className="seq-grid seq-columns">
+                  <span className="seq-time-head">发生时间</span>
+                  {mode === 'lanes' ? (
+                    <div className="seq-people">
+                      {columns.map(p => (
+                        <button type="button" key={p.participantId} className={'seq-person kind-' + p.kind}
+                          data-seq-col={p.participantId} data-seq-participant={p.participantId}
+                          aria-pressed={p.participantId === participantFilter}
+                          title={p.label + (p.sessionId ? ' · 会话 ' + p.sessionId : '') + ' · 点击筛选'}
+                          onClick={() => setParticipantFilter(p.participantId === participantFilter ? 'all' : p.participantId)}>
+                          <span><i />{PARTICIPANT_KIND_LABEL[p.kind] || p.kind}</span>
+                          <b>{p.label.replace(/^(Worker|协调者|子 Agent) · /, '')}</b>
+                        </button>
+                      ))}
+                    </div>
+                  ) : <span>事件与参与者</span>}
+                  <span title="间隔仅表示回复等待时间，跨度包含同组调用间的空隙">状态 / 耗时</span><span>定位</span>
+                </div>
+                {rows.slice(0, limit).map(row => (
+                  <SequenceRow key={row.kind === 'event' ? row.event.eventId : row.kind === 'group' ? row.group.groupId : row.window.parallelId}
+                    row={row} lanes={lanes} participants={columns} locate={locateAnchor}
+                    expanded={row.kind === 'group' && groupExpanded(row.group)}
+                    toggle={g => setExpandedGroups(prev => ({ ...prev, [g.groupId]: !groupExpanded(g) }))} />
+                ))}
+              </section>
+            )}
+            {rows.length > limit && (
+              <button className="seq-btn seq-more" type="button" onClick={() => setLimit(limit + RENDER_STEP)}>
+                显示更多（{limit} / {rows.length} 行）
+              </button>
+            )}
+          </div>
+        }
+        <footer className="seq-footer">
+          <span>{view === 'parallel' ? '并行区间按派发时间交叠计算' : '点击事件查看依据，连续成功的工具调用默认折叠'}</span>
+          {hasMore && rows.length <= limit && !invalidRange && <button type="button" className="seq-btn" disabled={loading} onClick={() => {
+            setLimit(current => current + RENDER_STEP)
+            void loadSequence(true)
+          }}>
+            {loading ? '正在读取…' : '加载更多事件'}
+          </button>}
+        </footer>
+      </>}
     </div>
   )
 }
