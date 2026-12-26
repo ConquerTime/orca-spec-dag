@@ -197,3 +197,24 @@ test('snapshot Run scope keeps only that Run and its coordinator window', () => 
   assert.equal(built.turns.filter((t) => t.kind === 'worker').length, 2)
   assert.equal(built.turns.filter((t) => t.kind === 'coordinator').length, 1)
 })
+
+test('需求快照仅请求范围内的 Worker 与协调者日志，跨 Run 共用会话只读一次', () => {
+  const fx = sampleFixture()
+  fx.tokenResult.byDispatch.set('outside', {
+    ...fx.tokenResult.byDispatch.get('ctx_a')!, dispatchId: 'outside', sessionId: 'sid-outside'
+  })
+  fx.tokenResult.coordinatorWindows!.push({
+    ...fx.tokenResult.coordinatorWindows![0], runId: 'outside', sessionId: 'coord-outside'
+  })
+  const reads: string[][] = []
+  const snapshot = buildSnapshotData({
+    ...fx, settings: DEFAULT_SETTINGS, ghGraph: null,
+    scope: { kind: 'requirement', specKey: 'acme/alpha#100' },
+    readTraceSources(ids) {
+      reads.push(ids.sort())
+      return new Map()
+    }
+  })
+  assert.deepEqual(reads, [['sess-coord', 'sid-ctx_a', 'sid-ctx_b', 'sid-ctx_c', 'sid-ctx_d']])
+  assert.equal(snapshot.summary.tokens.combinedTotal, 200000)
+})

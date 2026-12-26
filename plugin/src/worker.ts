@@ -1723,17 +1723,6 @@ export function createWorkerRuntime(
   disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
   disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
 
-  function collectTraceSources(tokenResult: TokenCollectionResult) {
-    const sessionIds = new Set<string>()
-    for (const metric of tokenResult.byDispatch.values()) {
-      if (metric.sessionId) sessionIds.add(metric.sessionId)
-    }
-    for (const metric of tokenResult.byCoordinatorSessionRun.values()) {
-      if (metric.sessionId) sessionIds.add(metric.sessionId)
-    }
-    return tailer.readTraceSources([...sessionIds])
-  }
-
   async function resolveSnapshotContext(input: SnapshotCreateInput) {
     const timezone = input.timezone ?? null
     if (input.kind === 'selection') {
@@ -1780,7 +1769,7 @@ export function createWorkerRuntime(
         ghGraph: ctx.ghGraph,
         settings,
         nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
-        traceSources: collectTraceSources(ctx.tokenResult)
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
       })
     }
     if (input.kind === 'requirement' || input.kind === 'project') {
@@ -1812,7 +1801,7 @@ export function createWorkerRuntime(
         ghGraph: ctx.ghGraph,
         settings,
         nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
-        traceSources: collectTraceSources(ctx.tokenResult)
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
       })
     }
     let runId = input.runId ?? null
@@ -1854,7 +1843,7 @@ export function createWorkerRuntime(
       ghGraph: ctx.ghGraph,
       settings,
       nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
-      traceSources: collectTraceSources(ctx.tokenResult)
+      readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
     })
   }
 

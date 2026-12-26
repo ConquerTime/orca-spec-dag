@@ -502,8 +502,8 @@ type BuildContext = {
   settings: PluginSettings
   nowSec: number
   timezone?: string | null
-  /** In-memory raw session sources used to build the restricted trace index; never persisted raw. */
-  traceSources?: Map<string, SessionTraceSource>
+  /** 解析范围后才读取关联的会话，避免把整个项目混入单个需求的时序。 */
+  readTraceSources?: (sessionIds: string[]) => Map<string, SessionTraceSource>
 }
 
 /** Build the complete fixed-scope snapshot payload without touching SQLite. */
@@ -1167,12 +1167,18 @@ export function buildSnapshotData(opts: BuildContext): {
     ...summaryCore,
     versions
   }
-  const traceBuilt = opts.traceSources
+  const traceSessionIds = new Set(sessionsInScope)
+  const scopedRuns = new Set(runIds)
+  for (const window of opts.tokenResult.coordinatorWindows ?? []) {
+    if (scopedRuns.has(window.runId) && window.sessionId) traceSessionIds.add(window.sessionId)
+  }
+  const traceSources = opts.readTraceSources?.([...traceSessionIds])
+  const traceBuilt = traceSources
     ? buildTraceIndex({
         scope,
         dispatches,
         tokenResult: opts.tokenResult,
-        traceSources: opts.traceSources,
+        traceSources,
         windowStart,
         windowEnd,
         nowSec
@@ -1210,7 +1216,7 @@ export function buildSnapshotData(opts: BuildContext): {
       id,
       coordinatorSessionId: opts.bundle.runs.get(id)?.coordinatorSessionId ?? null
     })),
-    traceSources: opts.traceSources ?? new Map(),
+    traceSources: traceSources ?? new Map(),
     traceGaps: traceBuilt.gaps,
     traceCoverage: traceBuilt.coverage,
     windowStart,

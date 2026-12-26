@@ -545,3 +545,25 @@ test('大量并行窗口不能挤占首条时序事件的响应预算', async ()
     rmSync(env.root, { recursive: true, force: true })
   }
 })
+
+test('派发时序仅包含所选派发的会话，不能混入同一 Run 的其他 Worker', async () => {
+  const env = sequenceFixture()
+  if (!env) return
+  const { worker } = await mountSequenceWorker(env)
+  const caller = { panel: 'spec-dag' }
+  try {
+    const { meta } = await worker.request('snapshot.create', {
+      kind: 'dispatch', runId: 'run_r1', dispatchId: 'ctx_a'
+    }, caller)
+    const result = await worker.request('snapshot.query', {
+      snapshotId: meta.snapshotId, revision: meta.versions.revision, kind: 'sequence'
+    }, caller) as SnapshotQueryResponse<SnapshotSequenceData>
+    assert.equal(result.data.access, 'verified')
+    assert.ok(result.data.events.some(e => e.sessionId === 'sid-a' && e.kind === 'tool'))
+    assert.equal(result.data.events.filter(e => e.sessionId === 'sid-b').length, 0)
+    assert.ok(!result.data.participants.some(p => p.sessionId === 'sid-b'))
+  } finally {
+    await worker.deactivate()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
