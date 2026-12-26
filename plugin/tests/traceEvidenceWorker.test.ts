@@ -227,8 +227,17 @@ test('evidence refs bind identity, scope, selection and source version; snippets
     })) as SnapshotQueryResponse<SnapshotTurnsData>
     // Four-provider basic stats remain available: Claude + Codex + Antigravity + OMP.
     assert.equal(summaryBefore.data.tokens.workerTotal, 4800 + 1070 + 420 + 265)
-    assert.ok(trace.data.gaps.some((g) => g.code === 'provider_trace_unsupported' && g.provider === 'antigravity'))
-    assert.ok(trace.data.gaps.some((g) => g.code === 'provider_trace_unsupported' && g.provider === 'omp'))
+    // Usage-only Antigravity/OMP sources stay explicitly partial: deep capabilities are missing, not empty activity.
+    assert.ok(trace.data.gaps.some((g) => g.code === 'provider_trace_partial' && g.provider === 'antigravity' && g.knownTokens === 420))
+    assert.ok(trace.data.gaps.some((g) => g.code === 'provider_trace_partial' && g.provider === 'omp' && g.knownTokens === 265))
+    const agyCov = (trace.data.coverage ?? []).find((c) => c.provider === 'antigravity')
+    const ompCov = (trace.data.coverage ?? []).find((c) => c.provider === 'omp')
+    assert.ok(agyCov && ompCov)
+    assert.equal(agyCov.versionBasis, 'inferred')
+    assert.equal(agyCov.capabilities.find((c) => c.capability === 'usage')!.status, 'covered')
+    assert.equal(agyCov.capabilities.find((c) => c.capability === 'tool')!.reason, 'not_observed_in_source')
+    assert.equal(ompCov.capabilities.find((c) => c.capability === 'compaction')!.status, 'missing')
+    assert.equal(ompCov.capabilities.find((c) => c.capability === 'model_activity')!.reason, 'no_reliable_request_boundary')
 
     // Authorized read with matching selection returns a clipped and redacted snippet.
     const okClaude = (await mounted.worker.request('snapshot.query', {
