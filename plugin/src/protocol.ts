@@ -1430,6 +1430,8 @@ export type AnalysisChatRecord = {
     workspaceId: string | null
     workspaceName: string | null
     worktreeSelector: string | null
+    /** launch/show 精确核对用的物理工作区 ID；旧记录可能为 null。 */
+    physicalWorktreeId: string | null
     scopeLabel: string | null
     questionType: string | null
     question: string | null

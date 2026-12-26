@@ -155,7 +155,10 @@ test('analysis chat capabilities expose host version, CLI, Skill, private index,
         caps.workspaces.map((w) => ({ id: w.id, selector: w.selector, hostId: w.hostId })),
         [{ id: 'wt-safe', selector: 'id:wt-safe', hostId: 'local' }]
       )
-      assert.equal(caps.identityVerification.method, 'orca agent show --json + kind=chat + 工作区匹配')
+      assert.equal(
+        caps.identityVerification.method,
+        'orca worktree show + launch.worktreeId + agent show places[].worktreeId + hostId 精确匹配'
+      )
       assert.equal(caps.focus.tested, false)
       assert.equal(caps.focus.supported, null)
       assert.equal(caps.review.tested, false)
@@ -202,6 +205,8 @@ function forbiddenCalls(
 }
 
 type CliOverrides = {
+  worktreeShow?: CliHandler
+  agentList?: CliHandler
   launch?: CliHandler
   show?: CliHandler
   send?: CliHandler
@@ -213,6 +218,14 @@ function defaultCliRoute(overrides?: CliOverrides) {
     if (args.length === 1 && args[0] === '--version') return { exitCode: 0, stdout: '1.4.323-mock\n', stderr: '' }
     if (args[0] === 'agent' && args[1] === 'launch' && args.includes('--help')) {
       return { exitCode: 0, stdout: 'Usage: orca agent launch ... [--surface chat|terminal] [--focus] ...\n', stderr: '' }
+    }
+    if (args[0] === 'worktree' && args[1] === 'show') {
+      if (overrides?.worktreeShow) return overrides.worktreeShow(args)
+      return jsonResult({ worktreeId: 'wt-safe' })
+    }
+    if (args[0] === 'agent' && args[1] === 'list') {
+      if (overrides?.agentList) return overrides.agentList(args)
+      return jsonResult({ agents: [] })
     }
     if (args[0] === 'agent' && args[1] === 'launch') {
       if (overrides?.launch) return overrides.launch(args)
@@ -567,7 +580,7 @@ test('waiting for a receipt distinguishes accepted, unconfirmed and actual succe
       assert.equal(cli.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'wait').length, waitsBefore)
       assert.equal(cli.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'send').length, 1)
       const waitCall = cli.calls.find((c) => c.args[0] === 'agent' && c.args[1] === 'wait')
-      assert.deepEqual(waitCall?.args, ['agent', 'wait', 'req-send-1', '--timeout', '3', '--json'])
+      assert.deepEqual(waitCall?.args, ['agent', 'wait', 'req-send-1', '--timeout', '3', '--environment', 'local', '--json'])
       forbiddenCalls(cli.calls, mounted.host.calls, 'worker-sid-1', ['orca_session_id:chat-session-1'])
     } finally {
       await mounted.worker.deactivate()
@@ -683,7 +696,7 @@ test('explicit recovery replays only the original operation or request ID and ne
         assert.equal(replayed.sessionAddress, 'orca_session_id:chat-session-1')
         assert.equal(sendCount, 2)
         const retryCall = cli.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'send')[1]
-        assert.deepEqual(retryCall.args.slice(4), ['--json', '--retry-request', 'req-lost-1'])
+        assert.deepEqual(retryCall.args.slice(4), ['--environment', 'local', '--json', '--retry-request', 'req-lost-1'])
 
         const again = await mounted.worker.request('analysis.chat.replay', { analysisId: 'analysis-replay-send' })
         assert.equal(again.status, 'accepted')
@@ -793,6 +806,10 @@ test('launch receipt pointing at a pre-existing worker session is rejected witho
           outcome: { kind: 'structured', handle: 'term-existing', sessionId: 'worker-chat-1' },
           receipt: { detail: 'buggy host returned existing chat' },
           worktreeId: 'wt-safe'
+        }),
+      agentList: () =>
+        jsonResult({
+          agents: [{ orcaSessionId: 'orca_session_id:worker-chat-1', worktreeId: 'wt-safe', kind: 'chat' }]
         })
     })
     const mounted = await mountAnalysisWorker({
