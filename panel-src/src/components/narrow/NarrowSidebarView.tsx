@@ -2,6 +2,7 @@ import {
   dashboardActions,
   getActiveRunId,
   getDashboardMode,
+  getEntityParams,
   useDashboardStore
 } from '../../store/useDashboardStore'
 import { fmtTok } from '../../lib/format'
@@ -14,11 +15,17 @@ export default function NarrowSidebarView() {
 
   const s = dash.summary
   const bots = state.projects?.bots
-    ? state.projects.bots.map((b) => ({ name: b.name }))
+    ? state.projects.bots
     : dash.botName
       ? [{ name: dash.botName }]
       : []
-  const selectedBot = state.botName || dash.botName || ''
+  const projects = state.projects?.projects || []
+  const entityKind = state.entityKind
+  const selectedEntity =
+    entityKind === 'project'
+      ? `project:${state.projectKey || dash.projectKey || ''}`
+      : `bot:${state.botName || dash.botName || ''}`
+  const commSessions = dash.communicationSessions || []
 
   return (
     <section id="narrow-shell" className="narrow-view" aria-label="侧栏聚焦视图">
@@ -28,18 +35,42 @@ export default function NarrowSidebarView() {
             <span className="brand-mark">
               <Icon name="layers" size={13} />
             </span>
+            <span className="entity-kind-tag">{entityKind === 'project' ? '项目' : 'Bot'}</span>
             <select
               id="narrow-bot-select"
               className="picker-select"
               style={{ maxWidth: 160 }}
-              value={selectedBot}
-              onChange={(e) => dashboardActions.setNarrowBotName(e.target.value)}
+              aria-label="选择 Bot 或项目"
+              value={selectedEntity}
+              onChange={(e) => {
+                const v = e.target.value
+                const idx = v.indexOf(':')
+                if (idx <= 0) return
+                const kind = v.slice(0, idx)
+                const key = v.slice(idx + 1)
+                if ((kind === 'bot' || kind === 'project') && key) dashboardActions.setNarrowEntity(kind, key)
+              }}
             >
-              {bots.map((b) => (
-                <option key={b.name} value={b.name}>
-                  {b.name}
-                </option>
-              ))}
+              <optgroup label="Bot（优先）">
+                {bots.map((b) => (
+                  <option key={`bot:${b.name}`} value={`bot:${b.name}`}>
+                    {b.name}
+                  </option>
+                ))}
+              </optgroup>
+              {projects.length > 0 ? (
+                <optgroup label="项目（可选）">
+                  {projects.map((pr) => {
+                    const key = pr.projectKey || pr.botId
+                    const suffix = pr.repo && pr.repo !== pr.name ? ` · ${pr.repo}` : ''
+                    return (
+                      <option key={`project:${key}`} value={`project:${key}`}>
+                        {pr.name + suffix}
+                      </option>
+                    )
+                  })}
+                </optgroup>
+              ) : null}
             </select>
           </div>
           <span className="narrow-pct">{s.progressPct}%</span>
@@ -90,7 +121,7 @@ export default function NarrowSidebarView() {
           onClick={() =>
             void dashboardActions.openFullTab({
               mode: getDashboardMode(state),
-              botName: state.botName || undefined,
+              ...getEntityParams(),
               runId: getActiveRunId(state) || undefined
             })
           }
@@ -99,6 +130,26 @@ export default function NarrowSidebarView() {
           <span>在主标签页展开</span>
         </button>
       </div>
+
+      {commSessions.length > 0 ? (
+        <div className="narrow-card comm-card">
+          <div className="section-title">
+            <span>会话（沟通中）</span>
+            <span>{commSessions.length}</span>
+          </div>
+          {commSessions.slice(0, 8).map((cs) => (
+            <div
+              key={cs.sessionId}
+              className="comm-item"
+              title={`${cs.title}${cs.branch ? ` · ${cs.branch}` : ''}`}
+              onClick={() => void dashboardActions.navOpenTarget({ kind: 'workspace', branch: cs.branch })}
+            >
+              <span className={`comm-state comm-state-${cs.state}`} />
+              <span className="comm-title">{cs.title}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       <div className="narrow-card">
         <div className="section-title">
@@ -115,7 +166,7 @@ export default function NarrowSidebarView() {
               onClick={() =>
                 void dashboardActions.openFullTab({
                   mode: 'spec',
-                  botName: state.botName || undefined,
+                  ...getEntityParams(),
                   specKey: sp.specKey
                 })
               }
@@ -173,7 +224,7 @@ export default function NarrowSidebarView() {
                 onClick={() =>
                   void dashboardActions.openFullTab({
                     mode: getDashboardMode(state),
-                    botName: state.botName || undefined,
+                    ...getEntityParams(),
                     runId: getActiveRunId(state) || undefined,
                     specKey: a.specKey
                   })

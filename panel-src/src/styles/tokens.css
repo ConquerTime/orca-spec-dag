@@ -1395,3 +1395,106 @@ html, body {
   border-radius: 2px 2px 0 0;
   opacity: 0.85;
 }
+
+/* Bot / Project entity selector distinction */
+.entity-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--cyan);
+  background: var(--cyan-bg);
+  border: 1px solid rgba(6, 182, 212, 0.35);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Communication sessions (project worktree sessions without a Spec/Run) */
+.comm-sessions {
+  border-bottom: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  padding: 4px 10px 6px;
+  flex-shrink: 0;
+}
+.comm-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.comm-header:hover { color: var(--text-strong); }
+.comm-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.comm-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  max-height: 112px;
+  overflow-y: auto;
+}
+.comm-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 320px;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  font-size: 11px;
+  cursor: pointer;
+}
+.comm-item:hover { border-color: var(--cyan); }
+.comm-title {
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 170px;
+}
+.comm-meta {
+  color: var(--text-muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.comm-branch {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.comm-state {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--slate);
+}
+.comm-state-working { background: var(--blue); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.18); }
+.comm-state-blocked { background: var(--rose); }
+.comm-state-waiting { background: var(--amber); }
+.comm-state-done { background: var(--emerald); }
+.narrow-card .comm-item {
+  display: flex;
+  width: 100%;
+  max-width: none;
+  margin-bottom: 4px;
+}
+.narrow-card .comm-title { max-width: none; flex: 1; }

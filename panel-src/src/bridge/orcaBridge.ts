@@ -20,6 +20,9 @@ export type UiPrefs = {
   theme?: 'dark' | 'light'
   leftCollapsed?: boolean
   rightCollapsed?: boolean
+  entityKind?: 'bot' | 'project'
+  botName?: string
+  projectKey?: string
 }
 
 export type PreviewData = {
@@ -133,7 +136,10 @@ export async function loadPrefs(): Promise<UiPrefs> {
       return {
         theme: obj.theme === 'light' ? 'light' : obj.theme === 'dark' ? 'dark' : undefined,
         leftCollapsed: typeof obj.leftCollapsed === 'boolean' ? obj.leftCollapsed : undefined,
-        rightCollapsed: typeof obj.rightCollapsed === 'boolean' ? obj.rightCollapsed : undefined
+        rightCollapsed: typeof obj.rightCollapsed === 'boolean' ? obj.rightCollapsed : undefined,
+        entityKind: obj.entityKind === 'project' ? 'project' : obj.entityKind === 'bot' ? 'bot' : undefined,
+        botName: typeof obj.botName === 'string' && obj.botName.trim() ? obj.botName : undefined,
+        projectKey: typeof obj.projectKey === 'string' && obj.projectKey.trim() ? obj.projectKey : undefined
       }
     }
   } catch {

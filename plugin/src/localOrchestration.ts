@@ -4,9 +4,10 @@
 import { execFile } from 'node:child_process'
 import { existsSync, watch, type FSWatcher } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { RunOption } from './protocol.ts'
+import type { SessionLocation } from './discovery.ts'
 
 export type SqliteRow = Record<string, unknown>
 export type SqliteStatement = {
@@ -237,13 +238,34 @@ export function getDbFingerprint(dbPath: string): string | null {
   }
 }
 
+function tableHasColumn(conn: SqliteDatabase, table: string, column: string): boolean {
+  try {
+    const rows = conn.prepare(`PRAGMA table_info(${table})`).all()
+    return rows.some((r) => String(r.name ?? '') === column)
+  } catch {
+    return false
+  }
+}
+
+function validCoordinatorExpr(hasGeneration: boolean): string {
+  if (!hasGeneration) return 'r.coordinator_orca_session_id'
+  return `CASE WHEN r.coordinator_orca_session_id IS NOT NULL AND (
+            r.coordinator_orca_session_id_generation IS NULL OR r.consumer_generation IS NULL OR
+            r.coordinator_orca_session_id_generation = r.consumer_generation)
+          THEN r.coordinator_orca_session_id ELSE NULL END`
+}
+
 export function listRunsSummary(dbPath: string): RunOption[] {
   const conn = openReadOnlyDb(dbPath)
   if (!conn) return []
   try {
+    const hasGen =
+      tableHasColumn(conn, 'runs', 'coordinator_orca_session_id_generation') &&
+      tableHasColumn(conn, 'runs', 'consumer_generation')
+    const coordExpr = validCoordinatorExpr(hasGen)
     const rows = conn
       .prepare(
-        `SELECT r.id, r.objective, r.coordinator_orca_session_id, r.created_at, r.updated_at,
+        `SELECT r.id, r.objective, ${coordExpr} AS coordinator_orca_session_id, r.created_at, r.updated_at,
                 (SELECT COUNT(*) FROM tasks t WHERE t.run_id = r.id) AS task_count,
                 (SELECT COUNT(*) FROM dispatch_contexts dc WHERE dc.run_id = r.id) AS dispatch_count
          FROM runs r
@@ -347,10 +369,14 @@ export function loadRunsBundle(dbPath: string, runIds: string[]): LocalRunsBundl
       const chunk = uniqueIds.slice(i, i + 100)
       const ph = chunk.map(() => '?').join(',')
 
+      const hasGen =
+        tableHasColumn(conn, 'runs', 'coordinator_orca_session_id_generation') &&
+        tableHasColumn(conn, 'runs', 'consumer_generation')
+      const coordExpr = validCoordinatorExpr(hasGen)
       const runRows = conn
         .prepare(
-          `SELECT id, objective, coordinator_orca_session_id, created_at, updated_at
-           FROM runs WHERE id IN (${ph})`
+          `SELECT r.id, r.objective, ${coordExpr} AS coordinator_orca_session_id, r.created_at, r.updated_at
+           FROM runs r WHERE r.id IN (${ph})`
         )
         .all(...chunk)
       for (const r of runRows) {
@@ -622,6 +648,120 @@ export async function readLocalHeadShas(
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker()))
   return result
+}
+
+export type RunSpecSignals = {
+  runId: string
+  objective: string
+  taskCount: number
+  taskTexts: string[]
+  taskStatuses: string[]
+  dispatchWorktreeIds: string[]
+  dispatchRepoIds: string[]
+}
+
+export function loadRunSpecSignals(dbPath: string, runIds: string[]): Map<string, RunSpecSignals> {
+  const out = new Map<string, RunSpecSignals>()
+  const unique = [...new Set(runIds.filter(Boolean))]
+  const conn = openReadOnlyDb(dbPath)
+  if (!conn) return out
+  try {
+    for (let i = 0; i < unique.length; i += 100) {
+      const chunk = unique.slice(i, i + 100)
+      const ph = chunk.map(() => '?').join(',')
+      const runRows = conn.prepare(`SELECT id, objective FROM runs WHERE id IN (${ph})`).all(...chunk)
+      for (const r of runRows) {
+        const id = String(r.id)
+        out.set(id, {
+          runId: id,
+          objective: String(r.objective ?? ''),
+          taskCount: 0,
+          taskTexts: [],
+          taskStatuses: [],
+          dispatchWorktreeIds: [],
+          dispatchRepoIds: []
+        })
+      }
+      const taskRows = conn
+        .prepare(
+          `SELECT run_id, task_title, display_name, substr(spec, 1, 4000) AS spec_hint,
+                  substr(result, 1, 1200) AS result_hint, status
+           FROM tasks WHERE run_id IN (${ph}) ORDER BY created_at ASC`
+        )
+        .all(...chunk)
+      for (const t of taskRows) {
+        const rec = out.get(String(t.run_id))
+        if (!rec) continue
+        rec.taskCount++
+        const title = String(t.task_title ?? t.display_name ?? '')
+        rec.taskTexts.push(`${title}\n${String(t.spec_hint ?? '')}\n${String(t.result_hint ?? '')}`)
+        rec.taskStatuses.push(String(t.status ?? 'pending'))
+      }
+      const dispRows = conn
+        .prepare(
+          `SELECT DISTINCT dc.run_id, wd.worktree_id
+           FROM dispatch_contexts dc
+           LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+           WHERE dc.run_id IN (${ph}) AND wd.worktree_id IS NOT NULL`
+        )
+        .all(...chunk)
+      for (const d of dispRows) {
+        const rec = out.get(String(d.run_id))
+        const wid = typeof d.worktree_id === 'string' ? d.worktree_id : ''
+        if (!rec || !wid) continue
+        if (!rec.dispatchWorktreeIds.includes(wid)) rec.dispatchWorktreeIds.push(wid)
+        const repoId = !wid.startsWith('folder:') && wid.includes('::') ? wid.slice(0, wid.indexOf('::')) : ''
+        if (repoId && !rec.dispatchRepoIds.includes(repoId)) rec.dispatchRepoIds.push(repoId)
+      }
+    }
+  } catch {
+    // tolerate partial/legacy schemas
+  } finally {
+    conn.close()
+  }
+  return out
+}
+
+export function lookupSessionLocations(
+  orchDbPath: string,
+  sessionIds: string[]
+): Map<string, SessionLocation> {
+  const out = new Map<string, SessionLocation>()
+  const unique = [...new Set(sessionIds.filter(Boolean))]
+  if (unique.length === 0) return out
+  const sessionDbPath = join(dirname(orchDbPath), 'agent-session-domain.db')
+  const conn = openReadOnlyDb(sessionDbPath)
+  if (!conn) return out
+  try {
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200)
+      const ph = chunk.map(() => '?').join(',')
+      const rows = conn
+        .prepare(`SELECT session_id, record_json FROM agent_session_records WHERE session_id IN (${ph})`)
+        .all(...chunk)
+      for (const r of rows) {
+        const sid = String(r.session_id ?? '')
+        if (!sid || typeof r.record_json !== 'string') continue
+        try {
+          const rec = JSON.parse(r.record_json) as Record<string, unknown>
+          const loc = rec.location && typeof rec.location === 'object' ? (rec.location as Record<string, unknown>) : {}
+          out.set(sid, {
+            workspaceId: typeof loc.workspaceId === 'string' ? loc.workspaceId : null,
+            workspaceKind: typeof loc.workspaceKind === 'string' ? loc.workspaceKind : null,
+            launchDirectory: typeof rec.launchDirectory === 'string' ? rec.launchDirectory : null,
+            provider: typeof rec.provider === 'string' ? rec.provider : null
+          })
+        } catch {
+          // ignore malformed record
+        }
+      }
+    }
+  } catch {
+    // ignore
+  } finally {
+    conn.close()
+  }
+  return out
 }
 
 const WATCHED_FILES = new Set(['orchestration.db', 'orchestration.db-wal', 'orchestration.db-shm'])

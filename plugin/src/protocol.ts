@@ -414,8 +414,22 @@ export type RunOption = {
   coordinatorSessionId: string | null
 }
 
+export type EntityKind = 'bot' | 'project'
+
+export type CommunicationSession = {
+  sessionId: string
+  title: string
+  agent: string | null
+  state: 'working' | 'blocked' | 'waiting' | 'done'
+  updatedAt: string | null
+  worktreeName: string | null
+  branch: string | null
+}
+
 export type DashboardPayload = {
   mode: ViewMode
+  entityKind?: EntityKind
+  projectKey?: string | null
   botName: string | null
   repo: string | null
   selectedRunId: string | null
@@ -427,29 +441,38 @@ export type DashboardPayload = {
   alerts: AlertItem[]
   freshness: SyncFreshness
   emptyMessage: string | null
+  communicationSessions?: CommunicationSession[]
 }
 
 export type ProjectEntry = {
+  kind?: EntityKind
   botId: string
+  projectKey?: string | null
   name: string
   repo: string | null
   githubMode: 'repo' | 'none'
-  repoSource: 'settings' | 'item_links' | 'text' | 'none'
+  repoSource: 'settings' | 'item_links' | 'text' | 'project' | 'none'
   paused: boolean
   activeRunCount: number
   activeItemCount: number
+  activeSessionCount?: number
+  latestActivityAt?: string | null
 }
 
 export type ProjectsListResponse = {
   bots: ProjectEntry[]
+  projects?: ProjectEntry[]
   defaultBotName: string | null
+  defaultProjectKey?: string | null
   runsCount: number
   recentRuns: RunOption[]
 }
 
 export type PendingFocus = {
   mode?: ViewMode
+  entityKind?: EntityKind
   botName?: string
+  projectKey?: string
   runId?: string
   specKey?: string
   issueNumber?: number
@@ -469,7 +492,9 @@ export type PanelHelloOutput = {
 
 export type DashboardLoadInput = {
   mode: ViewMode
+  entityKind?: EntityKind
   botName?: string
+  projectKey?: string
   runId?: string
   forceRefresh?: boolean
 }
@@ -479,7 +504,9 @@ export type SpecStepsInput = {
   scope: 'current' | 'history'
   issueNumber?: number | null
   historyRunId?: string | null
+  entityKind?: EntityKind
   botName?: string | null
+  projectKey?: string | null
   mode?: ViewMode
   runId?: string | null
 }
@@ -491,7 +518,9 @@ export type TaskDetailInput = {
 
 export type SyncRefreshInput = {
   scope: 'local' | 'github' | 'all'
+  entityKind?: EntityKind
   botName?: string
+  projectKey?: string
   mode?: ViewMode
   runId?: string
 }
@@ -625,7 +654,9 @@ export type TimelinePayload = {
 }
 
 export type TimelineLoadInput = {
+  entityKind?: EntityKind
   botName?: string
+  projectKey?: string
   runId?: string | null
   range: TimelineRange
 }

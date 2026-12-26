@@ -3,6 +3,7 @@ import { Icon } from '../icons/Icon'
 import SpecSwimlanes from './SpecSwimlanes'
 import SpecFlowCanvas from './SpecFlowCanvas'
 import StepFlowPane from './StepFlowPane'
+import CommunicationSessions from './CommunicationSessions'
 
 export default function CenterDagView() {
   const state = useDashboardStore()
@@ -86,6 +87,7 @@ export default function CenterDagView() {
           </button>
         </div>
       </div>
+      <CommunicationSessions />
       <div className="center-split">
         {state.centerView === 'swimlane' ? <SpecSwimlanes /> : <SpecFlowCanvas />}
         <StepFlowPane />

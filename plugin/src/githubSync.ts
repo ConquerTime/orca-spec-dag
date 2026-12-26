@@ -427,6 +427,79 @@ export async function fetchRepoGraph(
   return graph
 }
 
+export type ResolvedIssueCandidate = {
+  repo: string
+  number: number
+  exists: boolean
+  title: string | null
+  state: string | null
+  url: string | null
+  parentRepo: string | null
+  parentNumber: number | null
+}
+
+export async function resolveIssueCandidates(
+  repo: string,
+  numbers: number[],
+  gh: GhCliRunner
+): Promise<Map<number, ResolvedIssueCandidate>> {
+  const out = new Map<number, ResolvedIssueCandidate>()
+  const [owner, name] = repo.split('/')
+  if (!owner || !name) return out
+  const unique = [...new Set(numbers.filter((n) => Number.isInteger(n) && n > 0))]
+  for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+    const slice = unique.slice(i, i + BATCH_SIZE)
+    const aliases = slice
+      .map(
+        (num) => `i_${num}: issue(number: ${num}) {
+          number title state url
+          parent { number repository { nameWithOwner } }
+        }`
+      )
+      .join('\n')
+    const query = `query { repository(owner: ${escapeGqlString(owner)}, name: ${escapeGqlString(name)}) { ${aliases} } }`
+    const data = (await gh.graphql(query)) as { repository?: Record<string, Record<string, unknown> | null> }
+    const repoObj = data?.repository ?? {}
+    for (const num of slice) {
+      const raw = repoObj[`i_${num}`]
+      if (!raw || typeof raw !== 'object') {
+        out.set(num, {
+          repo,
+          number: num,
+          exists: false,
+          title: null,
+          state: null,
+          url: null,
+          parentRepo: null,
+          parentNumber: null
+        })
+        continue
+      }
+      const parentRaw = raw.parent && typeof raw.parent === 'object' ? (raw.parent as Record<string, unknown>) : null
+      const parentRepoObj =
+        parentRaw?.repository && typeof parentRaw.repository === 'object'
+          ? (parentRaw.repository as Record<string, unknown>)
+          : null
+      const parentNum = Number(parentRaw?.number)
+      const parentRepoName =
+        typeof parentRepoObj?.nameWithOwner === 'string' && parentRepoObj.nameWithOwner.includes('/')
+          ? parentRepoObj.nameWithOwner
+          : null
+      out.set(num, {
+        repo,
+        number: Number(raw.number ?? num),
+        exists: true,
+        title: typeof raw.title === 'string' ? raw.title : null,
+        state: typeof raw.state === 'string' ? raw.state.toUpperCase() : null,
+        url: typeof raw.url === 'string' ? raw.url : null,
+        parentNumber: Number.isInteger(parentNum) && parentNum > 0 ? parentNum : null,
+        parentRepo: parentRepoName
+      })
+    }
+  }
+  return out
+}
+
 function isCacheEntry(v: unknown): v is GhGraphCacheEntry {
   if (!v || typeof v !== 'object') return false
   const e = v as Partial<GhGraphCacheEntry>

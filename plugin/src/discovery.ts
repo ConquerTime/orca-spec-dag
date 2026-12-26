@@ -16,6 +16,49 @@ export type RawBot = {
   chats?: { count?: number; home?: boolean }
 }
 
+export type RawAgent = {
+  orcaSessionId: string
+  kind?: string
+  agent?: string | null
+  state?: string
+  worktreeId?: string | null
+  workspace?: string | null
+  repo?: string | null
+  title?: string | null
+  updatedAt?: number | string | null
+  lastAssistantMessage?: string | null
+}
+
+export type RawRepo = {
+  id: string
+  displayName?: string
+  path?: string
+  hidden?: boolean
+  gitRemoteIdentity?: {
+    canonicalKey?: string | null
+    remoteName?: string | null
+    remoteUrl?: string | null
+  } | null
+}
+
+export type RawWorktree = {
+  id: string
+  repoId?: string
+  projectId?: string
+  displayName?: string | null
+  branch?: string | null
+  linkedIssue?: number | null
+  linkedPR?: number | null
+  isArchived?: boolean
+}
+
+export type SessionLocation = {
+  workspaceId: string | null
+  workspaceKind: string | null
+  launchDirectory: string | null
+  provider: string | null
+}
+
 export type RawBotItemLink = {
   kind: string
   ref?: string
@@ -69,6 +112,7 @@ export type DiscoveredSpec = {
   currentRunId: string | null
   historicalRunIds: string[]
   source: 'github_parent' | 'local_run'
+  origin?: 'bot_item' | 'bot_session' | 'project_session' | 'project_fallback'
 }
 
 export type BotDiscoveryResult = {
@@ -163,6 +207,192 @@ export async function listBotItems(botName: string, cli: OrcaCliRunner): Promise
   if (!botName.trim()) return []
   const res = await cli.runJson<{ items?: RawBotItem[] }>(['bot', 'item', 'list', '--bot', botName])
   return Array.isArray(res?.items) ? res!.items : []
+}
+
+export async function listAgents(cli: OrcaCliRunner): Promise<RawAgent[]> {
+  const res = await cli.runJson<{ agents?: RawAgent[] }>(['agent', 'list'])
+  return Array.isArray(res?.agents) ? res!.agents : []
+}
+
+export async function listRepos(cli: OrcaCliRunner): Promise<RawRepo[]> {
+  const res = await cli.runJson<{ repos?: RawRepo[] }>(['repo', 'list'])
+  return Array.isArray(res?.repos) ? res!.repos : []
+}
+
+export async function listWorktrees(cli: OrcaCliRunner): Promise<RawWorktree[]> {
+  const res = await cli.runJson<{ worktrees?: RawWorktree[] }>(['worktree', 'list'])
+  return Array.isArray(res?.worktrees) ? res!.worktrees : []
+}
+
+export function repoSlugFromRawRepo(repo: RawRepo | null | undefined): string | null {
+  const ck = repo?.gitRemoteIdentity?.canonicalKey ?? ''
+  const m = /^github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/i.exec(ck.trim())
+  if (!m) return null
+  return isPlausibleRepoSlug(m[1]) ? m[1] : null
+}
+
+export function repoIdFromWorktreeId(wid: string | null | undefined): string | null {
+  if (!wid || wid.startsWith('folder:')) return null
+  const idx = wid.indexOf('::')
+  return idx > 0 ? wid.slice(0, idx) : null
+}
+
+export type IssueCandidate = {
+  repo: string | null
+  number: number
+  marker: boolean
+  fromSlug: boolean
+  source: 'linked_issue' | 'dispatch_linked' | 'objective' | 'task'
+  order: number
+}
+
+export function extractIssueCandidatesFromText(
+  rawText: string,
+  opts: { defaultRepo: string | null; source: 'objective' | 'task'; startOrder?: number }
+): IssueCandidate[] {
+  const text = String(rawText || '').replace(/https?:\/\/\S+/g, ' ')
+  const out: IssueCandidate[] = []
+  let order = opts.startOrder ?? 0
+  const push = (repo: string | null, numStr: string, marker: boolean, fromSlug: boolean) => {
+    const number = Number(numStr)
+    if (!Number.isInteger(number) || number <= 0) return
+    const cleanRepo = repo && isPlausibleRepoSlug(repo) ? repo : null
+    if (repo && !cleanRepo) return
+    out.push({ repo: cleanRepo ?? opts.defaultRepo, number, marker, fromSlug, source: opts.source, order: order++ })
+  }
+
+  // 1) Explicit markers: 母票/父 Spec + Spec #N / Issue #N
+  for (const m of text.matchAll(/(?:母票|父\s*Spec)\s*[:：]?\s*([A-Za-z][A-Za-z0-9_.-]*\/[A-Za-z][A-Za-z0-9_.-]+)?\s*#?(\d+)/gu)) {
+    push(m[1] ?? null, m[2], true, Boolean(m[1]))
+  }
+  for (const m of text.matchAll(/(?:Spec|Issue)\s*#\s*(\d+)/gi)) {
+    push(null, m[1], true, false)
+  }
+  // 2) Full slug: owner/repo#N
+  for (const m of text.matchAll(/([A-Za-z][A-Za-z0-9_.-]*\/[A-Za-z][A-Za-z0-9_.-]{1,})#(\d+)/g)) {
+    push(m[1], m[2], false, true)
+  }
+  // 3) Bare #N (not preceded by PR / merge request wording)
+  for (const m of text.matchAll(/(?:^|[\s(（\[,，;；:：])#(\d+)/g)) {
+    const idx = m.index ?? 0
+    const before = text.slice(Math.max(0, idx - 24), idx).toLowerCase()
+    if (/(?:pull\s*request|merge\s*request|\bpr|\bmr)\s*$/i.test(before)) continue
+    push(null, m[1], false, false)
+  }
+
+  // Keep highest priority per repo#number
+  const seen = new Map<string, IssueCandidate>()
+  for (const c of out) {
+    const key = `${(c.repo ?? '').toLowerCase()}#${c.number}`
+    const prev = seen.get(key)
+    if (!prev) {
+      seen.set(key, c)
+      continue
+    }
+    const rank = (x: IssueCandidate) => (x.marker ? 0 : x.fromSlug ? 1 : 2) * 1000 + x.order
+    if (rank(c) < rank(prev)) seen.set(key, c)
+  }
+  return [...seen.values()]
+}
+
+export type SessionClassification = {
+  kind: 'bot' | 'project' | 'unassigned' | 'unknown'
+  botName: string | null
+  repoId: string | null
+  repoSlug: string | null
+  worktreeId: string | null
+  session: RawAgent | null
+}
+
+export function buildBotFolderMap(agents: RawAgent[], botNames: Set<string>): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const a of agents) {
+    const wid = a.worktreeId || ''
+    const ws = a.workspace || ''
+    if (wid.startsWith('folder:') && botNames.has(ws)) map.set(wid, ws)
+  }
+  return map
+}
+
+export function classifyCoordinatorSession(params: {
+  sessionId: string | null
+  botItemChats: Map<string, string>
+  botNames: Set<string>
+  botFolderMap: Map<string, string>
+  agentsBySession: Map<string, RawAgent>
+  reposById: Map<string, RawRepo>
+  location?: SessionLocation | null
+}): SessionClassification {
+  const sessionId = params.sessionId
+  if (!sessionId) {
+    return { kind: 'unknown', botName: null, repoId: null, repoSlug: null, worktreeId: null, session: null }
+  }
+  const botFromItem = params.botItemChats.get(sessionId)
+  if (botFromItem) {
+    const agent = params.agentsBySession.get(sessionId) ?? null
+    return {
+      kind: 'bot',
+      botName: botFromItem,
+      repoId: null,
+      repoSlug: null,
+      worktreeId: agent?.worktreeId ?? null,
+      session: agent
+    }
+  }
+  const agent = params.agentsBySession.get(sessionId) ?? null
+  if (agent) {
+    const wid = agent.worktreeId || ''
+    if (wid.startsWith('folder:')) {
+      const botName = agent.workspace && params.botNames.has(agent.workspace)
+        ? agent.workspace
+        : (params.botFolderMap.get(wid) ?? null)
+      if (botName) {
+        return { kind: 'bot', botName, repoId: null, repoSlug: null, worktreeId: wid, session: agent }
+      }
+      return { kind: 'unassigned', botName: null, repoId: null, repoSlug: null, worktreeId: wid, session: agent }
+    }
+    const repoId = repoIdFromWorktreeId(wid)
+    const repo = repoId ? params.reposById.get(repoId) : undefined
+    if (repoId && repo) {
+      return {
+        kind: 'project',
+        botName: null,
+        repoId,
+        repoSlug: repoSlugFromRawRepo(repo),
+        worktreeId: wid,
+        session: agent
+      }
+    }
+    return { kind: 'unassigned', botName: null, repoId, repoSlug: null, worktreeId: wid, session: agent }
+  }
+
+  const loc = params.location
+  if (loc) {
+    const wid = loc.workspaceId || ''
+    if (wid.startsWith('folder:')) {
+      const botName = params.botFolderMap.get(wid) ?? null
+      if (botName) {
+        return { kind: 'bot', botName, repoId: null, repoSlug: null, worktreeId: wid, session: null }
+      }
+      return { kind: 'unassigned', botName: null, repoId: null, repoSlug: null, worktreeId: wid, session: null }
+    }
+    const repoId = repoIdFromWorktreeId(wid)
+    const repo = repoId ? params.reposById.get(repoId) : undefined
+    if (repoId && repo) {
+      return {
+        kind: 'project',
+        botName: null,
+        repoId,
+        repoSlug: repoSlugFromRawRepo(repo),
+        worktreeId: wid,
+        session: null
+      }
+    }
+    if (loc.launchDirectory && loc.launchDirectory.includes('/.orca/bots/')) {
+      return { kind: 'unassigned', botName: null, repoId: null, repoSlug: null, worktreeId: wid || null, session: null }
+    }
+  }
+  return { kind: 'unknown', botName: null, repoId: null, repoSlug: null, worktreeId: null, session: null }
 }
 
 function isPlausibleRepoSlug(candidate: string): boolean {

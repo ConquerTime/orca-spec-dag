@@ -1,8 +1,9 @@
 # 需求交付图（`orca-spec-dag`）
 
-通用 Orca 只读插件：面向多 Agent 并行研发场景下的管理者，自动联接 **Orca Bot & Items**、**GitHub 原生图（Sub-issues / `blockedBy` / PR）** 与 **本机只读 SQLite / 四端会话日志**，提供双层拓扑 DAG 可视化与精确 Token 归因工作台。
+通用 Orca 只读插件：面向多 Agent 并行研发场景下的管理者，自动联接 **Orca Bot & Items / 项目 worktree 会话**、**GitHub 原生图（Sub-issues / `blockedBy` / PR）** 与 **本机只读 SQLite / 四端会话日志**，提供双层拓扑 DAG 可视化与精确 Token 归因工作台。
 
-- **零项目硬编码、零手工快照**：不依赖任何交接 JSON 文件，自动从任意 Bot 推导 GitHub 仓库与 Spec 泳道；无 GitHub 仓库时自动降级为纯本地 Run/Task 视图。
+- **Bot 优先、项目可选**：顶栏分组选择 Bot 与 Orca 项目；支持项目 worktree 普通会话作为协调者，按「会话 → Run → Spec → 拆任务 → 执行」自动发现，并展示「沟通中」会话。
+- **零项目硬编码、零手工快照**：不依赖任何交接 JSON 文件，自动从任意 Bot / 项目推导 GitHub 仓库与 Spec 泳道；无 GitHub 仓库时自动降级为纯本地 Run/Task 视图。
 - **业务状态零写入**：所有 SQLite 连接严格使用 `{ readOnly: true }`；不提供启动、停止、重跑、改依赖、发消息或合并/关闭等任何写操作。
 - **双形态视口**：
   - **主标签页（`.specdag` Custom Editor）**：复刻高密度深色三栏分屏 DAG（支持浅色主题切换、左右两栏 `[` / `]` 一键收起全画布浏览、大 Spec 头尾自动折叠、触控板双指捏合缩放/平移、上下游高亮与只读宿主跳转）；顶栏另有 `时间轴` 第三视角，提供项目级执行耗时总览（Spec 分组甘特、活跃/等待/返工着色、汇总指标与每日完成带，懒加载 `timeline.load`）。
