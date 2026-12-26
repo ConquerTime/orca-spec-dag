@@ -6,6 +6,8 @@ import type {
   OverviewRankMetric,
   OverviewRanking,
   OverviewRequirement,
+  PeerBenchmarkMetric,
+  PeerBenchmarkRanking,
   OverviewState,
   TimelineRange
 } from '../../../../plugin/src/protocol'
@@ -36,6 +38,16 @@ const RANK_METRICS: Array<[OverviewRankMetric, string]> = [
   ['coordinator', '协调开销'],
   ['repeated', '重复调用']
 ]
+
+const PEER_MODES: Array<[PeerBenchmarkMetric, string]> = [
+  ['absolute', '绝对消耗'],
+  ['deviation', '同类偏离']
+]
+
+function fmtSignedPct(v: number | null): string {
+  if (v === null) return '—'
+  return `${v > 0 ? '+' : ''}${v}%`
+}
 
 function fmtRankValue(ranking: OverviewRanking, value: number | null): string {
   if (value === null) return '未知'
@@ -281,6 +293,179 @@ function OverviewRankingSection({ ov }: { ov: OverviewPayload }) {
               {item.note ? <span className="ov-rank-item-note">{item.note}</span> : null}
             </button>
           ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+function OverviewPeerBenchmarkSection({ ov }: { ov: OverviewPayload }) {
+  const state = useDashboardStore()
+  const pb = ov.peerBenchmarks
+  if (!pb) return null
+  const mode = state.overviewPeerMetric
+  const ranking: PeerBenchmarkRanking = mode === 'deviation' ? pb.deviation : pb.absolute
+  const groupByKey = new Map(pb.groups.map((g) => [g.key, g]))
+  return (
+    <section id="ov-peer-benchmark" className="ov-section" aria-label="同类基准排行">
+      <div className="ov-section-head">
+        <h2 className="ov-section-title">
+          <Icon name="target" size={13} /> 同类基准排行
+        </h2>
+        <div className="seg-switch" role="group" aria-label="基准排行口径">
+          {PEER_MODES.map(([m, label]) => (
+            <button
+              key={m}
+              className={`seg-btn${mode === m ? ' active' : ''}`}
+              data-ov-peer-metric={m}
+              type="button"
+              onClick={() => dashboardActions.setOverviewPeerMetric(m)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="ov-rank-meta">
+        <span data-ov-peer-scope="1">{pb.scopeLabel}</span>
+        <span>{ranking.scopeNote}</span>
+        <span>{ranking.note}</span>
+        <span className="tag tag-neutral" data-ov-peer-version={pb.statsVersion}>
+          统计版本 {pb.statsVersion}
+        </span>
+        <span className="tag tag-neutral" data-ov-peer-min-samples={pb.minSamples}>
+          最低样本 {pb.minSamples}
+        </span>
+        <span className="tag tag-orange" data-ov-peer-pending={pb.pendingEvents}>
+          待定 {fmtTok(pb.pendingTokens)} · {pb.pendingEvents} 条（未计入）
+        </span>
+        <span className={`tag ${ranking.unknownCount > 0 ? 'tag-orange' : 'tag-neutral'}`} data-ov-peer-unknown={ranking.unknownCount}>
+          未知 {ranking.unknownCount}
+        </span>
+        {mode === 'deviation' ? (
+          <span className="tag tag-orange" data-ov-peer-limited={ranking.limitedCount}>
+            受限 {ranking.limitedCount}
+          </span>
+        ) : null}
+        {ranking.partialCount > 0 ? (
+          <span className="tag tag-orange" data-ov-peer-partial={ranking.partialCount}>
+            部分 {ranking.partialCount}
+          </span>
+        ) : null}
+      </div>
+      <details className="ov-peer-rules" data-ov-peer-rules="1">
+        <summary>筛选规则与统计版本（{pb.filterRules.length} 条）</summary>
+        <ul>
+          {pb.filterRules.map((rule, idx) => (
+            <li key={idx}>{rule}</li>
+          ))}
+        </ul>
+      </details>
+      {pb.pendingEvents > 0 ? (
+        <div className="ov-peer-pending-note" data-ov-peer-pending-note="1">
+          归属待定用量 {fmtTok(pb.pendingTokens)} Token（{pb.pendingEvents} 条事件）未计入任何任务的已确认数字、中位数与 P90。
+        </div>
+      ) : null}
+      {ranking.items.length === 0 ? (
+        <div className="ov-empty-inline">当前窗口暂无任务可对照同类基准</div>
+      ) : (
+        <div className="ov-rank-list" role="list" aria-label={`${ranking.label}排行`}>
+          {ranking.items.map((item) => {
+            const key = `${item.runId}::${item.taskId}`
+            const group = groupByKey.get(item.groupKey) ?? null
+            const expanded = state.overviewPeerSampleKey === key && Boolean(group)
+            const valueText = item.unknown
+              ? '未知'
+              : mode === 'deviation'
+                ? item.deviationPct === null
+                  ? '受限'
+                  : fmtSignedPct(item.deviationPct)
+                : fmtTok(item.tokens)
+            return (
+              <div key={key} className="ov-peer-item" data-ov-peer-item={item.taskId} data-ov-peer-type={item.taskType}>
+                <div className="ov-peer-row">
+                  <span className="ov-rank-pos">{item.rank !== null ? `#${item.rank}` : '—'}</span>
+                  <span className="ov-peer-title" title={item.title}>
+                    {item.title}
+                  </span>
+                  <span className="tag tag-neutral" data-ov-peer-item-type={item.taskType}>
+                    {item.taskTypeLabel}
+                  </span>
+                  <span className={`ov-rank-value${item.unknown || item.limited ? ' limited' : ''}`} data-ov-peer-value={item.taskId}>
+                    {valueText}
+                  </span>
+                  {item.specLabel ? <span className="ov-peer-spec">{item.specLabel}</span> : null}
+                </div>
+                <div className="ov-peer-stats" data-ov-peer-stats={item.taskId}>
+                  <span>中位数 {item.median !== null ? fmtTok(item.median) : '—'}</span>
+                  <span>P90 {item.p90 !== null ? fmtTok(item.p90) : '—'}</span>
+                  <span>样本 {item.sampleCount}</span>
+                  <span>缺失 {item.missingCount}</span>
+                  {item.tokensPartial ? <span className="tag tag-orange">部分</span> : null}
+                  {item.unknown ? <span className="tag tag-orange">未知</span> : null}
+                  {mode === 'deviation' && item.limited ? <span className="tag tag-orange">受限 · 不计算百分比</span> : null}
+                  {mode === 'deviation' && item.aboveP90 ? (
+                    <span className="tag tag-orange" title="仅描述高于同类型 P90，不构成异常判定">
+                      高于 P90（线索）
+                    </span>
+                  ) : null}
+                  {group ? (
+                    <button
+                      className="ov-btn subtle"
+                      type="button"
+                      data-ov-peer-sample-toggle={item.taskId}
+                      onClick={() => dashboardActions.toggleOverviewPeerSample(key)}
+                    >
+                      {expanded ? '收起样本' : `核查样本 (${group.samples.length})`}
+                    </button>
+                  ) : null}
+                </div>
+                {mode === 'deviation' && item.limits.length > 0 && (item.limited || item.unknown) ? (
+                  <ul className="ov-peer-limits" data-ov-peer-limits={item.taskId}>
+                    {item.limits.map((limit, idx) => (
+                      <li key={idx}>{limit}</li>
+                    ))}
+                  </ul>
+                ) : null}
+                {mode === 'deviation' && item.note ? <div className="ov-peer-item-note">{item.note}</div> : null}
+                {expanded && group ? (
+                  <div className="ov-peer-samples" data-ov-peer-samples={item.taskId}>
+                    <div className="ov-peer-samples-head">
+                      基线样本 · {group.scopeLabel} · n={group.sampleCount} · 缺失 {group.missingCount} · 模型{' '}
+                      {group.models.length > 0 ? group.models.join('、') : '未知'}
+                    </div>
+                    {group.limits.length > 0 ? (
+                      <ul className="ov-peer-limits">
+                        {group.limits.map((limit, idx) => (
+                          <li key={idx}>{limit}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                    <div className="ov-peer-sample-list">
+                      {group.samples.map((s) => (
+                        <div
+                          key={`${s.runId}::${s.taskId}`}
+                          className={`ov-peer-sample${s.included ? '' : ' excluded'}`}
+                          data-ov-peer-sample={s.taskId}
+                          data-ov-peer-included={s.included ? '1' : '0'}
+                        >
+                          <span className="ov-peer-sample-title">{s.title}</span>
+                          <span>
+                            {s.specLabel || s.specKey || '—'} · {s.runId} · {s.taskId}
+                          </span>
+                          <span className="ov-peer-sample-tokens">{s.tokens !== null ? fmtTok(s.tokens) : '未知'}</span>
+                          <span>{s.included ? '纳入基线' : `已排除：${s.exclusionNote || s.exclusionReason || '不可比'}`}</span>
+                          <span>
+                            完成条件 {s.completionCondition} · 模型 {s.model || '未知'} · 版本 {s.statsVersion}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )
+          })}
         </div>
       )}
     </section>
@@ -770,6 +955,7 @@ export default function OverviewView() {
               </section>
 
               {ov.rankings ? <OverviewRankingSection ov={ov} /> : null}
+              {ov.peerBenchmarks ? <OverviewPeerBenchmarkSection ov={ov} /> : null}
 
               <section id="ov-requirements" className="ov-section" aria-label="需求列表">
                 <div className="ov-section-head">
