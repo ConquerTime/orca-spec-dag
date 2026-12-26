@@ -20,11 +20,11 @@ const TRACE_KINDS = ['tool', 'error', 'compaction', 'model_activity']
 const HOST_VERIFICATION_MESSAGE =
   '当前宿主无法核验调用方会话与授权范围；仅提供已脱敏摘要、任务与逐轮用量，不开放追踪与证据正文'
 
-const USAGE = `用法: specdag-query <summary|tasks|turns|trace|evidence> --snapshot <id> --revision <n> [选项]
+const USAGE = `用法: specdag-query <summary|tasks|turns|trace|waterfall|evidence> --snapshot <id> --revision <n> [选项]
 
 说明:
   summary/tasks/turns 仅返回已脱敏的结构与数值查询，始终可用。
-  独立 CLI 没有可核验的宿主调用身份，trace 返回未核验空集合与缺口，evidence 拒绝正文；
+  独立 CLI 没有可核验的宿主调用身份，trace/waterfall 返回未核验空集合与缺口，evidence 拒绝正文；
   --requester、--analysis、--orca-dir、--claude-root、--codex-root 仅为兼容/诊断保留，
   不建立信任，也不读取任意日志根。
 
@@ -35,7 +35,8 @@ const USAGE = `用法: specdag-query <summary|tasks|turns|trace|evidence> --snap
   --revision <n>      固定版本号；版本不一致或过期会明确失败，不会静默改用新数据
   --limit <n>         分页大小（默认 200，最大 5000；响应超过 500 KiB 时自动分页）
   --cursor <cursor>   上一页返回的 nextCursor
-  --dispatch <id>     turns/trace 筛选单个派发；evidence 作为对象选区
+  --dispatch <id>     turns/trace/waterfall 筛选单个派发；evidence 作为对象选区
+  --agent <id>        waterfall：聚焦 Agent（含其后代）
   --session <id>      trace：筛选目标会话
   --turn <id>         trace：锚定可疑轮次；evidence：轮次选区
   --kind <k[,k]>      trace：筛选 tool、error、compaction、model_activity
@@ -70,6 +71,7 @@ function parseArgs(argv) {
     'limit',
     'cursor',
     'dispatch',
+    'agent',
     'requester',
     'analysis',
     'session',
@@ -321,6 +323,67 @@ function unverifiedTraceResponse(meta, flags) {
   return response
 }
 
+function emptyWaterfallSummary() {
+  return {
+    activeSec: 0,
+    selfActiveSec: 0,
+    delegationWaitSec: 0,
+    idleWaitSec: 0,
+    waitSec: 0,
+    tokens: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 0,
+      nonCache: 0,
+      turns: 0,
+      cacheHitRate: 0,
+      primaryModel: null
+    },
+    agentCount: 0,
+    intervalCount: 0,
+    pointCount: 0,
+    headerCount: 0,
+    openCount: 0,
+    unknownCount: 0,
+    estimatedCount: 0,
+    rowCount: 0
+  }
+}
+
+function normalizeWaterfallFilters(flags) {
+  return {
+    dispatchId: strFlag(flags.dispatch),
+    agentId: strFlag(flags.agent)
+  }
+}
+
+function unverifiedWaterfallResponse(meta, flags) {
+  const filters = normalizeWaterfallFilters(flags)
+  const limit = normalizeLimit(flags.limit)
+  const offset = parseCursor(flags.cursor)
+  const page = buildPage('waterfall', limit, offset, 0, 0)
+  const response = finalizeBytes({
+    meta,
+    kind: 'waterfall',
+    page,
+    data: {
+      access: 'unverified',
+      focus: null,
+      agents: [],
+      rows: [],
+      summary: emptyWaterfallSummary(),
+      gaps: [{ code: 'host_verification_unavailable', message: HOST_VERIFICATION_MESSAGE }],
+      filters
+    }
+  })
+  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+    fail('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
+  }
+  return response
+}
+
 function deniedEvidenceResponse(meta, flags) {
   const maxChars = normalizeMaxChars(flags['max-chars'])
   const ref = typeof flags.ref === 'string' ? flags.ref.trim() : ''
@@ -354,8 +417,8 @@ if (!opts.command) {
   process.exit(1)
 }
 const command = opts.command === 'usage' ? 'turns' : opts.command
-if (command !== 'summary' && command !== 'tasks' && command !== 'turns' && command !== 'trace' && command !== 'evidence') {
-  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、evidence）`)
+if (command !== 'summary' && command !== 'tasks' && command !== 'turns' && command !== 'trace' && command !== 'waterfall' && command !== 'evidence') {
+  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、waterfall、evidence）`)
 }
 const snapshotId = (opts.flags.snapshot || '').trim()
 if (!snapshotId) fail('invalid_params', '缺少 --snapshot <id>')
@@ -365,8 +428,12 @@ if (!Number.isInteger(revision) || revision < 1) {
   fail('invalid_params', '缺少固定版本 --revision <n>：旧版本不会被静默替换为最新数据，请重新固定范围。')
 }
 const dispatchId = opts.flags.dispatch !== undefined && String(opts.flags.dispatch).trim() ? String(opts.flags.dispatch).trim() : null
-if (dispatchId && command !== 'turns' && command !== 'trace' && command !== 'evidence') {
-  fail('invalid_params', '--dispatch 仅适用于 turns、trace 或 evidence 查询')
+if (dispatchId && command !== 'turns' && command !== 'trace' && command !== 'waterfall' && command !== 'evidence') {
+  fail('invalid_params', '--dispatch 仅适用于 turns、trace、waterfall 或 evidence 查询')
+}
+const agentId = opts.flags.agent !== undefined && String(opts.flags.agent).trim() ? String(opts.flags.agent).trim() : null
+if (agentId && command !== 'waterfall') {
+  fail('invalid_params', '--agent 仅适用于 waterfall 查询')
 }
 const db = openIndex(resolveDbPath(opts.flags))
 let response
@@ -388,6 +455,8 @@ try {
   const meta = JSON.parse(String(row.meta_json))
   if (command === 'trace') {
     response = unverifiedTraceResponse(meta, opts.flags)
+  } else if (command === 'waterfall') {
+    response = unverifiedWaterfallResponse(meta, opts.flags)
   } else if (command === 'evidence') {
     response = deniedEvidenceResponse(meta, opts.flags)
   } else if (command === 'summary') {

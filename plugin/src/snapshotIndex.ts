@@ -31,7 +31,12 @@ import {
   type SnapshotTraceFilters,
   type SnapshotTraceGap,
   type SnapshotTraceSessionRecord,
-  type SnapshotTurnItem
+  type SnapshotTurnItem,
+  type SnapshotWaterfallAgent,
+  type SnapshotWaterfallData,
+  type SnapshotWaterfallFilters,
+  type SnapshotWaterfallRow,
+  type SnapshotWaterfallSummary
 } from './protocol.ts'
 import type { SessionTraceSource } from './tokenTailer.ts'
 import {
@@ -43,6 +48,7 @@ import {
   normalizeTraceFilters,
   selectionMatchesBinding
 } from './traceEvidence.ts'
+import { emptyWaterfallSummary, focusFromAgent, type WaterfallBuildResult } from './waterfall.ts'
 
 const INDEX_FILENAME = 'specdag-index.sqlite'
 const INDEX_LOCATION_LABEL = 'plugins-data/<pluginKey>/specdag-index.sqlite'
@@ -193,6 +199,32 @@ const TRACE_SCHEMA_SQL = `
     reason TEXT,
     PRIMARY KEY (snapshot_id, revision, ord)
   );
+  CREATE TABLE IF NOT EXISTS snapshot_waterfall_agents (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    parent_agent_id TEXT,
+    dispatch_id TEXT,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision, ord)
+  );
+  CREATE TABLE IF NOT EXISTS snapshot_waterfall_rows (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    row_id TEXT NOT NULL,
+    dispatch_id TEXT,
+    agent_id TEXT,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision, ord)
+  );
+  CREATE TABLE IF NOT EXISTS snapshot_waterfall_meta (
+    snapshot_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, revision)
+  );
 `
 
 function ensureTraceSchema(db: SqliteDatabase): void {
@@ -314,7 +346,7 @@ export function initializeSnapshotIndex(indexDir: string): SnapshotIndexStatus {
   const db = openSqlite(dbPath)
   try {
     db.exec(
-      'DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS snapshot_grants; DROP TABLE IF EXISTS snapshot_trace; DROP TABLE IF EXISTS snapshot_trace_gaps; DROP TABLE IF EXISTS snapshot_evidence; DROP TABLE IF EXISTS snapshot_trace_sessions;'
+      'DROP TABLE IF EXISTS snapshot_turns; DROP TABLE IF EXISTS snapshot_tasks; DROP TABLE IF EXISTS snapshots; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS snapshot_grants; DROP TABLE IF EXISTS snapshot_trace; DROP TABLE IF EXISTS snapshot_trace_gaps; DROP TABLE IF EXISTS snapshot_evidence; DROP TABLE IF EXISTS snapshot_trace_sessions; DROP TABLE IF EXISTS snapshot_waterfall_agents; DROP TABLE IF EXISTS snapshot_waterfall_rows; DROP TABLE IF EXISTS snapshot_waterfall_meta;'
     )
     createSchema(db)
     setMeta(db, 'schema_version', String(SNAPSHOT_SCHEMA_VERSION))
@@ -343,6 +375,7 @@ export function persistSnapshot(
     traceGaps?: SnapshotTraceGap[]
     evidence?: SnapshotEvidenceBindingRow[]
     traceSessions?: SnapshotTraceSessionRecord[]
+    waterfall?: WaterfallBuildResult
   }
 ): SnapshotCreateResponse {
   const db = openWritable(indexDir)
@@ -454,6 +487,30 @@ export function persistSnapshot(
           session.reason
         )
       })
+      const wf = built.waterfall
+      const insertWfAgent = db.prepare(
+        `INSERT INTO snapshot_waterfall_agents (snapshot_id, revision, ord, agent_id, parent_agent_id, dispatch_id, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      ;(wf?.agents ?? []).forEach((agent, ord) => {
+        insertWfAgent.run(snapshotId, revision, ord, agent.agentId, agent.parentAgentId, agent.dispatchId, JSON.stringify(agent))
+      })
+      const insertWfRow = db.prepare(
+        `INSERT INTO snapshot_waterfall_rows (snapshot_id, revision, ord, row_id, dispatch_id, agent_id, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      ;(wf?.rows ?? []).forEach((row, ord) => {
+        insertWfRow.run(snapshotId, revision, ord, row.rowId, row.dispatchId, row.agentId, JSON.stringify(row))
+      })
+      db.prepare('INSERT INTO snapshot_waterfall_meta (snapshot_id, revision, payload_json) VALUES (?, ?, ?)').run(
+        snapshotId,
+        revision,
+        JSON.stringify({
+          summary: wf?.summary ?? emptyWaterfallSummary(),
+          dispatchSummaries: wf?.dispatchSummaries ?? {},
+          gaps: wf?.gaps ?? []
+        })
+      )
       db.exec('COMMIT')
       return { meta, index: snapshotIndexStatus(indexDir) }
     } catch (error) {
@@ -729,6 +786,130 @@ function readStoredEvidenceBinding(
   }
 }
 
+type StoredWaterfallMeta = {
+  summary: SnapshotWaterfallSummary
+  dispatchSummaries: Record<string, SnapshotWaterfallSummary>
+  gaps: SnapshotTraceGap[]
+}
+
+function readStoredWaterfallMeta(db: SqliteDatabase, snapshotId: string, revision: number): StoredWaterfallMeta | null {
+  try {
+    const row = db
+      .prepare('SELECT payload_json FROM snapshot_waterfall_meta WHERE snapshot_id = ? AND revision = ?')
+      .get(snapshotId, revision)
+    if (!row) return null
+    const parsed = JSON.parse(String(row.payload_json)) as Partial<StoredWaterfallMeta>
+    return {
+      summary: parsed.summary ?? emptyWaterfallSummary(),
+      dispatchSummaries: parsed.dispatchSummaries ?? {},
+      gaps: Array.isArray(parsed.gaps) ? parsed.gaps : []
+    }
+  } catch {
+    return null
+  }
+}
+
+function readStoredWaterfallAgents(db: SqliteDatabase, snapshotId: string, revision: number): SnapshotWaterfallAgent[] {
+  try {
+    const rows = db
+      .prepare('SELECT payload_json FROM snapshot_waterfall_agents WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, revision)
+    return rows.map((r) => JSON.parse(String(r.payload_json)) as SnapshotWaterfallAgent)
+  } catch {
+    return []
+  }
+}
+
+function readStoredWaterfallRows(
+  db: SqliteDatabase,
+  snapshotId: string,
+  revision: number,
+  dispatchId: string | null,
+  agentIds: string[] | null
+): SnapshotWaterfallRow[] {
+  try {
+    const clauses = ['snapshot_id = ?', 'revision = ?']
+    const args: unknown[] = [snapshotId, revision]
+    if (dispatchId !== null) {
+      clauses.push('dispatch_id = ?')
+      args.push(dispatchId)
+    }
+    if (agentIds !== null) {
+      if (agentIds.length === 0) return []
+      clauses.push(`agent_id IN (${agentIds.map(() => '?').join(',')})`)
+      args.push(...agentIds)
+    }
+    const rows = db
+      .prepare(`SELECT payload_json FROM snapshot_waterfall_rows WHERE ${clauses.join(' AND ')} ORDER BY ord ASC`)
+      .all(...args)
+    return rows.map((r) => JSON.parse(String(r.payload_json)) as SnapshotWaterfallRow)
+  } catch {
+    return []
+  }
+}
+
+function paginateWaterfall(opts: {
+  meta: SnapshotMeta
+  rows: SnapshotWaterfallRow[]
+  agents: SnapshotWaterfallAgent[]
+  focus: SnapshotWaterfallData['focus']
+  summary: SnapshotWaterfallSummary
+  gaps: SnapshotTraceGap[]
+  filters: SnapshotWaterfallFilters
+  access: 'verified' | 'unverified'
+  input: SnapshotQueryInput
+}): SnapshotQueryResponse {
+  const limit = normalizeLimit(opts.input.limit)
+  const offset = parseCursor(opts.input.cursor)
+  const total = opts.rows.length
+  const capped = opts.rows.slice(offset, offset + limit)
+  const emptyData: SnapshotWaterfallData = {
+    access: opts.access,
+    focus: opts.focus,
+    agents: opts.agents,
+    rows: [],
+    summary: opts.summary,
+    gaps: opts.gaps,
+    filters: opts.filters
+  }
+  const basePage = buildPage('waterfall', limit, offset, 0, total)
+  const baseBytes = jsonBytes({ meta: opts.meta, kind: 'waterfall', page: basePage, data: emptyData })
+  const chosen: SnapshotWaterfallRow[] = []
+  let extra = 0
+  for (const row of capped) {
+    const itemBytes = jsonBytes(row)
+    const nextExtra = extra + (chosen.length > 0 ? 1 : 0) + itemBytes
+    if (chosen.length > 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) break
+    if (chosen.length === 0 && baseBytes + nextExtra + PAGE_BYTES_RESERVE > PANEL_RESPONSE_BUDGET_BYTES) {
+      throw snapshotError(
+        'response_too_large',
+        '单条记录超过 500 KiB 响应预算，无法分页返回；请缩小范围或升级索引格式。'
+      )
+    }
+    chosen.push(row)
+    extra = nextExtra
+  }
+  const page = buildPage('waterfall', limit, offset, chosen.length, total)
+  const response = finalizeBytes({
+    meta: opts.meta,
+    kind: 'waterfall',
+    page,
+    data: {
+      access: opts.access,
+      focus: opts.focus,
+      agents: opts.agents,
+      rows: chosen,
+      summary: opts.summary,
+      gaps: opts.gaps,
+      filters: opts.filters
+    } satisfies SnapshotWaterfallData
+  } as SnapshotQueryResponse)
+  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+    throw snapshotError('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
+  }
+  return response
+}
+
 function singleEvidenceResponse(meta: SnapshotMeta, data: SnapshotEvidenceData): SnapshotQueryResponse {
   const page = buildPage('evidence', 1, 0, 1, 1)
   const response = finalizeBytes({ meta, kind: 'evidence', page, data } as SnapshotQueryResponse)
@@ -746,8 +927,8 @@ export async function querySnapshot(
   const snapshotId = typeof input?.snapshotId === 'string' ? input.snapshotId.trim() : ''
   if (!snapshotId) throw snapshotError('invalid_params', '缺少快照标识 snapshotId')
   const kind = input?.kind
-  if (kind !== 'summary' && kind !== 'tasks' && kind !== 'turns' && kind !== 'trace' && kind !== 'evidence') {
-    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks、turns、trace 或 evidence')
+  if (kind !== 'summary' && kind !== 'tasks' && kind !== 'turns' && kind !== 'trace' && kind !== 'waterfall' && kind !== 'evidence') {
+    throw snapshotError('invalid_params', '查询类型必须为 summary、tasks、turns、trace、waterfall 或 evidence')
   }
   const revision = input?.revision
   if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) {
@@ -862,6 +1043,89 @@ export async function querySnapshot(
         events: filtered,
         gaps: [...storedGaps, ...extraGaps],
         filters: { ...filters, sessionId: effectiveSession },
+        access: 'verified',
+        input
+      })
+    }
+    if (kind === 'waterfall') {
+      const filters: SnapshotWaterfallFilters = {
+        dispatchId: typeof input.dispatchId === 'string' && input.dispatchId.trim() ? input.dispatchId.trim() : null,
+        agentId: typeof input.agentId === 'string' && input.agentId.trim() ? input.agentId.trim() : null
+      }
+      const trust = await verifySnapshotAccess(options, meta, snapshotId, storedRevision, { kind: 'waterfall', filters })
+      if (!trust.verified) {
+        return paginateWaterfall({
+          meta,
+          rows: [],
+          agents: [],
+          focus: null,
+          summary: emptyWaterfallSummary(),
+          gaps: [{ code: trust.reason, message: trust.message }],
+          filters,
+          access: 'unverified',
+          input
+        })
+      }
+      const stored = readStoredWaterfallMeta(db, snapshotId, storedRevision)
+      if (!stored) {
+        return paginateWaterfall({
+          meta,
+          rows: [],
+          agents: [],
+          focus: null,
+          summary: emptyWaterfallSummary(),
+          gaps: [{ code: 'waterfall_not_indexed', message: '该快照版本未包含执行瀑布索引，请重新固定范围生成' }],
+          filters,
+          access: 'verified',
+          input
+        })
+      }
+      const allAgents = readStoredWaterfallAgents(db, snapshotId, storedRevision)
+      const dispatchAgents =
+        filters.dispatchId !== null ? allAgents.filter((a) => a.dispatchId === filters.dispatchId) : allAgents
+      const gaps = [...stored.gaps]
+      if (filters.dispatchId !== null && !(filters.dispatchId in stored.dispatchSummaries)) {
+        gaps.push({
+          code: 'waterfall_dispatch_not_found',
+          message: '固定快照范围内未找到该派发，不返回范围外瀑布明细'
+        })
+        return paginateWaterfall({
+          meta,
+          rows: [],
+          agents: [],
+          focus: null,
+          summary: emptyWaterfallSummary(),
+          gaps,
+          filters,
+          access: 'verified',
+          input
+        })
+      }
+      const summary =
+        filters.dispatchId !== null
+          ? stored.dispatchSummaries[filters.dispatchId] ?? emptyWaterfallSummary()
+          : stored.summary
+      let focus: SnapshotWaterfallData['focus'] = null
+      let agentFilter: string[] | null = null
+      if (filters.agentId !== null) {
+        const hit = allAgents.find((a) => a.agentId === filters.agentId)
+        if (!hit || (filters.dispatchId !== null && hit.dispatchId !== filters.dispatchId)) {
+          gaps.push({ code: 'waterfall_agent_not_found', message: '固定快照范围内未找到该 Agent' })
+          agentFilter = []
+        } else {
+          focus = focusFromAgent(hit)
+          agentFilter = [hit.agentId, ...hit.descendants]
+        }
+      }
+      const rows = readStoredWaterfallRows(db, snapshotId, storedRevision, filters.dispatchId, agentFilter)
+      return paginateWaterfall({
+        meta,
+        rows,
+        agents: dispatchAgents,
+        focus,
+        summary,
+        gaps,
+        filters,
         access: 'verified',
         input
       })
@@ -1027,7 +1291,7 @@ export function rebuildSnapshotIndex(indexDir: string): SnapshotRebuildOutput {
     db.exec('BEGIN IMMEDIATE')
     try {
       db.exec(
-        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions;'
+        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions; DELETE FROM snapshot_waterfall_agents; DELETE FROM snapshot_waterfall_rows; DELETE FROM snapshot_waterfall_meta;'
       )
       db.prepare("UPDATE meta SET value = '0' WHERE key = 'snapshot_seq'").run()
       db.exec('COMMIT')

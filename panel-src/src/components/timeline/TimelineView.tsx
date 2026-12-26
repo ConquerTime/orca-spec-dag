@@ -40,6 +40,7 @@ import {
   type Span
 } from '../../lib/timelineMath'
 import { Icon, statusIcon } from '../icons/Icon'
+import WaterfallExpansion from './WaterfallExpansion'
 
 const RANGES: Array<[TimelineRange, string]> = [
   ['1h', '1小时'],
@@ -780,43 +781,70 @@ export default function TimelineView() {
                                       d.start !== null && d.end !== null
                                         ? Math.max(0, d.end - d.start)
                                         : null
+                                    const dExpanded = Boolean(state.timelineExpandedDispatches[d.id])
+                                    const wfEntry = state.timelineWaterfall[d.id]
                                     return (
-                                      <div
-                                        key={`disp-${tkey}-${d.id}-${di}`}
-                                        className="tl-row tl-disp-row"
-                                        data-tl-node={n.id}
-                                        data-tl-spec={lane.specKey}
-                                        title={dispatchTip(t, d)}
-                                        onClick={(e) => {
-                                          if (draggedRef.current || (e.target as Element).closest?.('button'))
-                                            return
-                                          dashboardActions.selectTimelineNode(lane.specKey, n.id)
-                                        }}
-                                      >
-                                        <div className="tl-label tl-label-disp">
-                                          <span className="tl-disp-model">{d.model || '—'}</span>
-                                          <span className="tl-row-name">
-                                            {d.workload ? `${workloadTip(d.workload)} · ` : ''}
-                                            {d.status}
-                                            {d.ongoing ? ' · 进行中' : ''}
-                                          </span>
-                                          <span className="tl-row-metrics">
-                                            {fmtDurLong(dur)}
-                                            {d.tokens && d.tokens.coverage.dispatchTotal > 0
-                                              ? ` · ${d.tokens.status === 'unknown' ? 'Token未知' : fmtTok(d.tokens.bucket.total)}`
-                                              : ''}
-                                            {d.turns ? ` · ${d.turns}r` : ''}
-                                          </span>
-                                        </div>
-                                        <div className="tl-track" style={{ width: trackW }}>
-                                          {sp ? (
-                                            <DispatchSegment t={t} d={d} sp={sp} x={x} />
-                                          ) : (
-                                            <span className="tl-noexec">
-                                              {d.invalid ? '时间戳缺失/不完整' : '窗口外'}
+                                      <div key={`disp-${tkey}-${d.id}-${di}`} className="tl-disp-wrap">
+                                        <div
+                                          className="tl-row tl-disp-row"
+                                          data-tl-node={n.id}
+                                          data-tl-spec={lane.specKey}
+                                          title={dispatchTip(t, d)}
+                                          onClick={(e) => {
+                                            if (draggedRef.current || (e.target as Element).closest?.('button'))
+                                              return
+                                            dashboardActions.selectTimelineNode(lane.specKey, n.id)
+                                          }}
+                                        >
+                                          <div className="tl-label tl-label-disp">
+                                            <button
+                                              className="tl-caret"
+                                              data-tl-toggle-dispatch={d.id}
+                                              type="button"
+                                              title={dExpanded ? '收起执行瀑布' : '展开执行瀑布'}
+                                              onClick={(e) => {
+                                                e.stopPropagation()
+                                                dashboardActions.toggleTimelineDispatch(d.id, t.runId)
+                                              }}
+                                            >
+                                              <Icon
+                                                name={dExpanded ? 'chevron-down' : 'chevron-right'}
+                                                size={10}
+                                              />
+                                            </button>
+                                            <span className="tl-disp-model">{d.model || '—'}</span>
+                                            <span className="tl-row-name">
+                                              {d.workload ? `${workloadTip(d.workload)} · ` : ''}
+                                              {d.status}
+                                              {d.ongoing ? ' · 进行中' : ''}
                                             </span>
-                                          )}
+                                            <span className="tl-row-metrics">
+                                              {fmtDurLong(dur)}
+                                              {d.tokens && d.tokens.coverage.dispatchTotal > 0
+                                                ? ` · ${d.tokens.status === 'unknown' ? 'Token未知' : fmtTok(d.tokens.bucket.total)}`
+                                                : ''}
+                                              {d.turns ? ` · ${d.turns}r` : ''}
+                                            </span>
+                                          </div>
+                                          <div className="tl-track" style={{ width: trackW }}>
+                                            {sp ? (
+                                              <DispatchSegment t={t} d={d} sp={sp} x={x} />
+                                            ) : (
+                                              <span className="tl-noexec">
+                                                {d.invalid ? '时间戳缺失/不完整' : '窗口外'}
+                                              </span>
+                                            )}
+                                          </div>
                                         </div>
+                                        {dExpanded ? (
+                                          <WaterfallExpansion
+                                            dispatchId={d.id}
+                                            dispatch={d}
+                                            entry={wfEntry}
+                                            x={x}
+                                            trackW={trackW}
+                                          />
+                                        ) : null}
                                       </div>
                                     )
                                   })}

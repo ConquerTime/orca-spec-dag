@@ -1563,6 +1563,9 @@ export type SnapshotTraceEvent = {
   missing: boolean
   reason: string | null
   sourceVersion: string | null
+  /** Raw agent identity inside the session when the source marks a sub-agent; null/absent means root. */
+  agentId?: string | null
+  parentAgentId?: string | null
 }
 
 export type SnapshotTraceGap = {
@@ -1591,6 +1594,150 @@ export type SnapshotTraceData = {
   gaps: SnapshotTraceGap[]
   filters: SnapshotTraceFilters
   access: 'verified' | 'unverified'
+}
+
+/** Structural usage record extracted from raw trace sources for waterfall agent attribution (no raw text). */
+export type SnapshotTraceUsageRecord = {
+  usageId: string
+  sessionId: string
+  dispatchId: string | null
+  agentId: string | null
+  parentAgentId: string | null
+  turnId: string | null
+  at: number | null
+  model: string | null
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+}
+
+export type SnapshotWaterfallRowKind =
+  | 'session'
+  | 'agent'
+  | 'model'
+  | 'tool'
+  | 'test'
+  | 'wait'
+  | 'delegation'
+  | 'error'
+  | 'compaction'
+
+export type SnapshotWaterfallRowState = 'header' | 'interval' | 'point' | 'open' | 'unknown'
+
+export type SnapshotWaterfallTokens = {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  turns: number
+}
+
+export type SnapshotWaterfallRow = {
+  rowId: string
+  dispatchId: string | null
+  sessionId: string | null
+  agentId: string | null
+  parentAgentId: string | null
+  kind: SnapshotWaterfallRowKind
+  label: string
+  toolFamily: string | null
+  toolName: string | null
+  model: string | null
+  state: SnapshotWaterfallRowState
+  start: number | null
+  end: number | null
+  at: number | null
+  durationSec: number | null
+  /** 0-based lane within the agent's tool/test pool; overlapping intervals never share a lane. */
+  lane: number
+  confidence: SnapshotTraceConfidence
+  outcome: 'ok' | 'error' | 'unknown' | null
+  eventId: string | null
+  evidenceRef: string | null
+  usageTurnId: string | null
+  tokens: SnapshotWaterfallTokens | null
+  reason: string | null
+  missing: boolean
+}
+
+export type SnapshotWaterfallAgent = {
+  agentId: string
+  parentAgentId: string | null
+  depth: number
+  kind: 'root' | 'subagent'
+  label: string
+  provider: string
+  sessionId: string
+  dispatchId: string | null
+  model: string | null
+  /** 自身用量：只计该 Agent 自身、去重后的用量事件。 */
+  selfTokens: TokenBucket
+  /** 自身活动：模型活动/直接工具/测试区间并集，不含纯委派等待。 */
+  selfActiveSec: number
+  selfEventCount: number
+  /** 委派等待：该 Agent 发起委派调用到返回的区间并集。 */
+  delegationWaitSec: number
+  idleWaitSec: number
+  /** 子树汇总：自身与全部后代去重并集；多个节点引用同一事件只算一次。 */
+  subtreeTokens: TokenBucket
+  /** 子树累计活跃：各 Agent 自身活动并集求和（按 METRICS「累计 Agent 时长」口径）。 */
+  subtreeActiveSec: number
+  subtreeEventCount: number
+  subtreeAgentCount: number
+  descendants: string[]
+  hasEstimatedActivity: boolean
+}
+
+export type SnapshotWaterfallFocus = {
+  agentId: string
+  label: string
+  selfTokens: TokenBucket
+  selfActiveSec: number
+  selfEventCount: number
+  delegationWaitSec: number
+  idleWaitSec: number
+  subtreeTokens: TokenBucket
+  subtreeActiveSec: number
+  subtreeEventCount: number
+  subtreeAgentCount: number
+  descendants: string[]
+  hasEstimatedActivity: boolean
+}
+
+export type SnapshotWaterfallSummary = {
+  /** 全部 Agent 非等待区间并集长度；测试与工具重叠只计一次。 */
+  activeSec: number
+  /** 各 Agent 自身活动并集求和（累计 Agent 时长）。 */
+  selfActiveSec: number
+  delegationWaitSec: number
+  idleWaitSec: number
+  waitSec: number
+  tokens: TokenBucket
+  agentCount: number
+  intervalCount: number
+  pointCount: number
+  headerCount: number
+  openCount: number
+  unknownCount: number
+  estimatedCount: number
+  rowCount: number
+}
+
+export type SnapshotWaterfallFilters = {
+  dispatchId: string | null
+  agentId: string | null
+}
+
+export type SnapshotWaterfallData = {
+  access: 'verified' | 'unverified'
+  focus: SnapshotWaterfallFocus | null
+  agents: SnapshotWaterfallAgent[]
+  rows: SnapshotWaterfallRow[]
+  summary: SnapshotWaterfallSummary
+  gaps: SnapshotTraceGap[]
+  filters: SnapshotWaterfallFilters
 }
 
 export type SnapshotEvidenceSelectionInput = {
@@ -1650,6 +1797,7 @@ export type SnapshotAccessCaller = {
 
 export type SnapshotEvidenceTrustTarget =
   | { kind: 'trace'; filters: SnapshotTraceFilters }
+  | { kind: 'waterfall'; filters: SnapshotWaterfallFilters }
   | { kind: 'evidence'; ref: string; selection: SnapshotEvidenceSelectionInput }
 
 /**
@@ -1658,7 +1806,7 @@ export type SnapshotEvidenceTrustTarget =
  * index contents are never authority; when no trusted port is available the Worker denies body.
  */
 export type SnapshotEvidenceTrustRequest = {
-  operation: 'trace' | 'evidence'
+  operation: 'trace' | 'waterfall' | 'evidence'
   caller: SnapshotAccessCaller
   snapshot: {
     snapshotId: string
@@ -1712,7 +1860,7 @@ export type SnapshotTraceSessionRecord = {
   reason: string | null
 }
 
-export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns' | 'trace' | 'evidence'
+export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns' | 'trace' | 'waterfall' | 'evidence'
 
 export type SnapshotPageInfo = {
   kind: SnapshotQueryKind
@@ -1736,6 +1884,8 @@ export type SnapshotQueryInput = {
   cursor?: string | null
   dispatchId?: string | null
   sessionId?: string | null
+  /** waterfall：聚焦 Agent（含其后代）；其他查询忽略。 */
+  agentId?: string | null
   turnId?: string | null
   kinds?: SnapshotTraceKind[] | null
   aroundTs?: number | null
@@ -1752,6 +1902,7 @@ export type SnapshotQueryData =
   | SnapshotTasksData
   | SnapshotTurnsData
   | SnapshotTraceData
+  | SnapshotWaterfallData
   | SnapshotEvidenceData
 
 export type SnapshotQueryResponse<T extends SnapshotQueryData = SnapshotQueryData> = {

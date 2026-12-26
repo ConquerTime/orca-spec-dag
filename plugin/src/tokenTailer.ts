@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto'
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import type { StoragePort } from './githubSync.ts'
 import { openReadOnlyDb, parseTsSec, resolveOrcaAppDir, type LocalDispatchRecord } from './localOrchestration.ts'
 import type { TokenBucket, TokenProvenance } from './protocol.ts'
@@ -131,6 +131,9 @@ export type SessionTraceSourceFile = {
   /** Content fingerprint; raw text stays in memory only and is never written to the index. */
   version: string
   content: string
+  /** Set for sidecar sub-agent transcripts so records inherit the child agent identity. */
+  agentId?: string | null
+  parentAgentId?: string | null
 }
 
 export type SessionTraceSource = {
@@ -685,7 +688,36 @@ export class TokenTailer {
         continue
       }
       const resolved = this.resolveSessionFiles(rec, true)
-      const paths = resolved.paths.slice().sort()
+      const sourcePaths: Array<{ path: string; agentId: string | null; parentAgentId: string | null }> = resolved.paths.map(
+        (path) => ({ path, agentId: null, parentAgentId: null })
+      )
+      // Claude Code stores sub-agent transcripts beside the main session file:
+      // <project>/<sessionId>/subagents/agent-<agentId>.jsonl. Read them for waterfall attribution only.
+      if (provider === 'claude') {
+        const seenPaths = new Set(sourcePaths.map((s) => s.path))
+        for (const mainPath of resolved.paths) {
+          const sessionDir = join(dirname(mainPath), basename(mainPath).slice(0, -6))
+          for (const subDir of [join(sessionDir, 'subagents'), join(sessionDir, 'subagents', 'agents')]) {
+            if (!existsSync(subDir)) continue
+            let entries: Array<{ name: string; isFile(): boolean }> = []
+            try {
+              entries = readdirSync(subDir, { withFileTypes: true })
+            } catch {
+              continue
+            }
+            for (const ent of entries) {
+              if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue
+              const subPath = join(subDir, ent.name)
+              if (seenPaths.has(subPath)) continue
+              seenPaths.add(subPath)
+              const rawId = ent.name.slice(0, -6).replace(/^agent-/, '')
+              sourcePaths.push({ path: subPath, agentId: rawId || null, parentAgentId: null })
+            }
+          }
+        }
+      }
+      sourcePaths.sort((a, b) => a.path.localeCompare(b.path))
+      const paths = sourcePaths.map((s) => s.path)
       if (paths.length === 0) {
         out.set(sessionId, {
           sessionId,
@@ -699,11 +731,15 @@ export class TokenTailer {
       }
       const files: SessionTraceSourceFile[] = []
       let readFailed = false
-      for (const p of paths) {
+      for (const src of sourcePaths) {
         try {
-          const content = readFileSync(p, 'utf8')
+          const content = readFileSync(src.path, 'utf8')
           const version = createHash('sha256').update(content).digest('hex').slice(0, 16)
-          files.push({ version, content })
+          files.push({
+            version,
+            content,
+            ...(src.agentId ? { agentId: src.agentId, parentAgentId: src.parentAgentId } : {})
+          })
         } catch {
           readFailed = true
           break

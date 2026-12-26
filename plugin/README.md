@@ -44,23 +44,35 @@
 - 追踪明细优先覆盖 Claude 与 Codex；Antigravity 与 OMP 仅保留基础用量统计，并在 `trace.gaps` 中标注 `provider_trace_unsupported`（含已知 Token 小计），不编造工具或压缩事件。
 - 只读 CLI 提供同结构的 `trace` 与 `evidence` 命令，支持 `--dispatch`、`--session`、`--turn`、`--kind`、`--around`、`--radius`、`--window-start`、`--window-end`、`--ref`、`--max-chars`；`--requester`、`--analysis`、`--orca-dir`、`--claude-root`、`--codex-root` 仅为兼容保留，不建立信任也不读取来源日志。独立 CLI 与未注入信任端口的 Worker 返回一致的未核验/拒绝结构；受控可信模拟绑定下（测试注入 `evidenceTrust` 端口并由宿主测试调用者绑定面板）Worker 正例仍返回脱敏片段，其他面板被拒绝为 `caller_not_attested`。
 
+### 执行瀑布图与自身/子树用量（#18）
+
+- 时间轴展开到 Dispatch 后新增「执行瀑布」展开：在固定快照范围内通过 `snapshot.query` 的 `kind: "waterfall"` 返回会话、Agent、模型、工具、测试、委派等待、错误与压缩行；面板通过 `snapshot.create` 固定单个派发后按页读取，未核验宿主时仅展示派发安全用量与 `host_verification_unavailable` 缺口，不展示工具/模型明细。
+- **时间几何**：`interval` 行的 `start/end` 决定像素宽度，`durationSec = end - start`；`point` 单点（错误、压缩、逐轮用量）只有 `at`，`durationSec` 为 `null`，界面画固定尺寸圆点；`open` 未闭合调用保留已知起点、不补造结束时间。`model_activity` 保持 `confidence: "estimated"` 与 `basis` 标记。
+- **并行与去重**：同一 Agent 的工具/测试区间按半开区间 `[start, end)` 贪心分配 `lane`，重叠区间永不同 lane；汇总 `activeSec` 取所有非等待区间并集，测试与工具重叠只计一次。同一事件被多处引用时按 `eventId` / `turnId` 去重，活跃时间取并集，用量按事件 ID 只计一次。
+- **自身 / 委派等待 / 子树**：`agents[]` 中 `selfTokens`/`selfActiveSec` 只计该 Agent 自身去重事件，`delegationWaitSec` 单列委派调用往返等待（不计入自身活跃），`subtreeTokens`/`subtreeActiveSec` 对自身与所有后代事件取并集并按 Agent 自身活跃并集求和（与 `METRICS.md` 累计 Agent 时长口径一致）。模型活动区间保持 `confidence: "estimated"` 标记，不与观测区间混淆。面板聚焦任一 Agent 会重新查询其自身与子树口径并只显示该子树行。
+- **分页与缩放**：`waterfall` 查询复用统一 `limit/cursor` 分页与 500 KiB 响应预算，分页只切 `rows`，`summary`、`agents`、`focus` 始终按完整筛选集合计算，因此翻页与缩放不改变用量；前端缩放只改变像素几何，不重算数值。
+- **子 Agent 来源**：Claude 同文件 `isSidechain`/`agentId` 记录与主会话旁的独立子 Agent 日志（`<sessionId>/subagents/agent-*.jsonl`）在瀑布中归入对应子 Agent；独立文件用量只进入瀑布自身/子树汇总，不回写会话基础保单，避免重复记账。
+- **只读 CLI**：`specdag-query waterfall --snapshot <id> --revision <n> [--dispatch <id>] [--agent <id>] [--limit <n>] [--cursor <o:n>]`；独立 CLI 无宿主信任，返回 `access: "unverified"` 的空行与 `host_verification_unavailable` 缺口，结构与 Worker 无信任端口时一致。
+- **典型长会话样本记录**（`plugin/tests/waterfallWorker.test.ts` 的 `waterfall-long-session`，本机 Node 25 / macOS 实测，运行时与内存为单次样本非硬门槛）：120 对工具往返、382 行瀑布、分页大小 20。索引文件 1,003,520 字节；完整分页遍历 20 页累计传输 272,160 字节，单页最大 14,143 字节（均低于 500 KiB 预算）；分页遍历耗时 43 ms，堆内存增量约 628 KiB（643,328 字节；以 `NODE_OPTIONS=--expose-gc` 在分页前后显式 gc 的单次样本，未 gc 时波动更大）。耗时与内存随机器和会话长度变化，索引大小、传输预算与分页无重复/遗漏由测试守住。
+
 ### 可复用范围与接口边界（供 #11 / #12 / #18 执行瀑布图 / #20 通信时序图）
 
 - **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览（#13）、历史回看（#23）与报告 Skill 可以直接复用，不应为它们扩大证据权限；未核验宿主时也只有这三类查询可用。
-- **受限追踪/证据**：统一通过 `snapshot.query` 的 `trace` / `evidence` 读取；范围先由快照固定（需求/Run/任务/派发 + 时间窗），再在范围内按派发、轮次、时间半径或选区收窄。证据引用不携带访问凭证，只绑定定位与版本；每次读取都重新校验宿主信任、快照版本、范围、选区与来源版本。
+- **受限追踪/证据**：统一通过 `snapshot.query` 的 `trace` / `waterfall` / `evidence` 读取；范围先由快照固定（需求/Run/任务/派发 + 时间窗），再在范围内按派发、轮次、时间半径或选区收窄。证据引用不携带访问凭证，只绑定定位与版本；每次读取都重新校验宿主信任、快照版本、范围、选区与来源版本。
 - **宿主信任端口**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口，由 `WorkerRuntimeDeps.evidenceTrust` 在 Worker/宿主侧注入；面板载荷、`--requester`、`--analysis`、索引明文或日志根不得成为授权依据。真实 Orca 宿主尚无法证明调用方会话身份时保持未注入状态：`trace` 返回 `access: "unverified"` 的空集合与 `host_verification_unavailable` 缺口，`evidence` 拒绝正文并展示缺口，不新增自造密码协议。
 - **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 执行瀑布图在宿主核验通过的快照范围内使用受限 `trace` / `evidence` 取证，未核验时仅展示安全数值查询与缺口；#20 通信时序图遵循同一范围与版本校验，同样不通过可读索引导出证据正文。
 
 ```bash
-# 只读查询固定快照（summary / tasks / turns / trace / evidence；usage 为 turns 别名）
+# 只读查询固定快照（summary / tasks / turns / trace / waterfall / evidence；usage 为 turns 别名）
 node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --limit 100
 node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId>
 node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --turn <turnId> --radius 60 --kind tool,error,compaction
+node plugin/bin/specdag-query.mjs waterfall --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId> --agent <agentId> --limit 100
 node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400
 ```
 
-CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` 返回未核验空集合与缺口、`evidence` 拒绝正文；摘要、任务、逐轮用量保持可用。
+CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` / `waterfall` 返回未核验空集合与缺口、`evidence` 拒绝正文；摘要、任务、逐轮用量保持可用。
 
 ## 本地校验命令
 
