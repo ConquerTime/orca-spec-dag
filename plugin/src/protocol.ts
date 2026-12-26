@@ -1651,6 +1651,9 @@ export type AnalysisFrozenScope = {
   runId: string | null
   taskId: string | null
   dispatchId: string | null
+  entityKind?: EntityKind | null
+  botName?: string | null
+  projectKey?: string | null
   windowStart?: number | null
   windowEnd?: number | null
   snapshotId: string | null
@@ -1941,6 +1944,8 @@ export type AnalysisReplyReadResult = {
 export type AnalysisChatReadInput = {
   analysisId: string
   limit?: number | null
+  /** 用户明确触发按需读取；缺失时 Worker 在调用 agent read 前拒绝并只保留关联。 */
+  onDemand?: boolean
 }
 
 export type AnalysisCommonIssueKind =
@@ -1999,8 +2004,16 @@ export type AnalysisReflectionDraft = {
   requiresHumanReview: true
 }
 
+export type AnalysisHistoryScope = {
+  entityKind: EntityKind
+  botName: string | null
+  projectKey: string | null
+}
+
 export type AnalysisHistorySynthesizeInput = {
-  analysisIds?: string[] | null
+  /** 用户显式选定或明确确认的当前项目分析 ID 清单；不再省略遍历全部历史。 */
+  analysisIds: string[]
+  scope: AnalysisHistoryScope
 }
 
 export type AnalysisHistorySynthesizeResult = {

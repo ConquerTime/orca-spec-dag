@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type {
+  AnalysisChatRecord,
   AnalysisHistorySynthesizeResult,
   AnalysisReplyReadResult,
   DeliveryUnitQuality,
@@ -167,8 +168,20 @@ export default function RequirementDetailView() {
   const [readingId, setReadingId] = useState<string | null>(null)
   const [readErrors, setReadErrors] = useState<Record<string, string>>({})
   const [synthesis, setSynthesis] = useState<AnalysisHistorySynthesizeResult | null>(null)
+  const [synthesisLoading, setSynthesisLoading] = useState(false)
   const [synthesizing, setSynthesizing] = useState(false)
   const [synthesisError, setSynthesisError] = useState<string | null>(null)
+  const [synthesisCandidates, setSynthesisCandidates] = useState<
+    Array<{
+      analysisId: string
+      requirementLabel: string
+      questionType: string | null
+      updatedAt: string
+      sessionAddress: string | null
+      statusLabel: string
+    }> | null
+  >(null)
+  const [synthesisSelected, setSynthesisSelected] = useState<Record<string, boolean>>({})
 
   if (!detail) {
     return (
@@ -234,7 +247,7 @@ export default function RequirementDetailView() {
       return next
     })
     try {
-      const result = await rpc('analysis.chat.read', { analysisId })
+      const result = await rpc('analysis.chat.read', { analysisId, onDemand: true })
       setReadings((prev) => ({ ...prev, [analysisId]: result }))
     } catch (err) {
       setReadErrors((prev) => ({
@@ -246,12 +259,81 @@ export default function RequirementDetailView() {
     }
   }
 
-  async function loadHistorySynthesis() {
+  async function openSynthesisPicker() {
+    if (!detail) return
+    setSynthesisLoading(true)
+    setSynthesisError(null)
+    setSynthesis(null)
+    try {
+      const listed = await rpc('analysis.chat.list', undefined)
+      const projectSpecKeys = new Set((state.dashboard?.specs || []).map((spec) => spec.specKey))
+      const seen = new Set<string>()
+      const candidates: Array<{
+        analysisId: string
+        requirementLabel: string
+        questionType: string | null
+        updatedAt: string
+        sessionAddress: string | null
+        statusLabel: string
+      }> = []
+      for (const rec of listed.records || []) {
+        const recScope = rec.scope as AnalysisChatRecord['scope'] | undefined
+        if (!recScope || seen.has(rec.analysisId)) continue
+        const inProject =
+          recScope.entityKind === 'bot' || recScope.entityKind === 'project'
+            ? recScope.entityKind === detail.entityKind &&
+              (detail.entityKind === 'bot'
+                ? (recScope.botName ?? null) === (detail.botName ?? null)
+                : (recScope.projectKey ?? null) === (detail.projectKey ?? null))
+            : Boolean(
+                recScope.specKey &&
+                  (recScope.specKey === detail.specKey || projectSpecKeys.has(recScope.specKey))
+              )
+        if (!inProject) continue
+        seen.add(rec.analysisId)
+        candidates.push({
+          analysisId: rec.analysisId,
+          requirementLabel: recScope.label || rec.target?.scopeLabel || recScope.specKey || rec.analysisId,
+          questionType: rec.target?.questionType ?? null,
+          updatedAt: rec.updatedAt,
+          sessionAddress: rec.sessionAddress ?? rec.fallback?.sessionAddress ?? null,
+          statusLabel: rec.statusLabel || rec.status
+        })
+      }
+      setSynthesisCandidates(candidates)
+      const selected: Record<string, boolean> = {}
+      for (const candidate of candidates) selected[candidate.analysisId] = true
+      setSynthesisSelected(selected)
+      if (candidates.length === 0) setSynthesisError('当前项目没有可汇总的分析记录。')
+    } catch (err) {
+      setSynthesisError(err instanceof Error ? err.message : '读取当前项目分析记录失败')
+    } finally {
+      setSynthesisLoading(false)
+    }
+  }
+
+  async function confirmHistorySynthesis() {
+    if (!detail) return
+    const selectedIds = (synthesisCandidates || [])
+      .filter((candidate) => synthesisSelected[candidate.analysisId] !== false)
+      .map((candidate) => candidate.analysisId)
+    if (selectedIds.length === 0) {
+      setSynthesisError('请至少选择一个当前项目的分析记录。')
+      return
+    }
     setSynthesizing(true)
     setSynthesisError(null)
     try {
-      const result = await rpc('analysis.history.synthesize', {})
+      const result = await rpc('analysis.history.synthesize', {
+        analysisIds: selectedIds,
+        scope: {
+          entityKind: detail.entityKind,
+          botName: detail.entityKind === 'bot' ? detail.botName : null,
+          projectKey: detail.entityKind === 'project' ? detail.projectKey : null
+        }
+      })
       setSynthesis(result)
+      setSynthesisCandidates(null)
     } catch (err) {
       setSynthesisError(err instanceof Error ? err.message : '汇总跨需求问题失败')
     } finally {
@@ -626,10 +708,10 @@ export default function RequirementDetailView() {
               className="ov-btn subtle"
               type="button"
               data-rd-synthesis="1"
-              disabled={synthesizing}
-              onClick={() => void loadHistorySynthesis()}
+              disabled={synthesizing || synthesisLoading}
+              onClick={() => void openSynthesisPicker()}
             >
-              {synthesizing ? '汇总中…' : '汇总跨需求问题'}
+              {synthesisLoading ? '读取清单中…' : synthesizing ? '汇总中…' : '汇总跨需求问题'}
             </button>
           </div>
         </div>
@@ -728,6 +810,61 @@ export default function RequirementDetailView() {
             ))}
           </div>
         )}
+        {synthesisCandidates !== null ? (
+          <div className="rd-analysis-synthesis" data-rd-synthesis-picker="1">
+            <div className="rd-analysis-title">选择要汇总的当前项目分析记录</div>
+            <div className="rd-sub">
+              仅列出当前 {detail.entityKind === 'project' ? `项目 ${detail.projectKey || ''}` : `Bot ${detail.botName || ''}`}{' '}
+              范围内的分析记录；不会读取其他项目，也不会重新抓取会话正文。
+            </div>
+            {synthesisCandidates.length === 0 ? (
+              <div className="rd-sub">没有可选择的当前项目分析记录。</div>
+            ) : (
+              <div className="rd-analysis-picker-list">
+                {synthesisCandidates.map((candidate) => {
+                  const selected = synthesisSelected[candidate.analysisId] !== false
+                  return (
+                    <label key={candidate.analysisId} className="rd-analysis-picker-row">
+                      <input
+                        type="checkbox"
+                        data-rd-synthesis-candidate={candidate.analysisId}
+                        checked={selected}
+                        onChange={() =>
+                          setSynthesisSelected((prev) => ({ ...prev, [candidate.analysisId]: !selected }))
+                        }
+                      />
+                      <span>
+                        {candidate.requirementLabel} · {candidate.questionType || '综合复盘'} · {fmtTime(candidate.updatedAt)} ·{' '}
+                        {candidate.statusLabel} · {candidate.sessionAddress || candidate.analysisId}
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
+            <div className="rd-analysis-actions">
+              <button
+                className="ov-btn"
+                type="button"
+                data-rd-synthesis-confirm="1"
+                disabled={synthesizing || synthesisCandidates.length === 0}
+                onClick={() => void confirmHistorySynthesis()}
+              >
+                {synthesizing
+                  ? '汇总中…'
+                  : `确认汇总所选（${synthesisCandidates.filter((c) => synthesisSelected[c.analysisId] !== false).length}）`}
+              </button>
+              <button
+                className="ov-btn subtle"
+                type="button"
+                data-rd-synthesis-cancel="1"
+                onClick={() => setSynthesisCandidates(null)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
         {synthesisError ? (
           <div className="rd-analysis-synthesis" role="alert" data-rd-synthesis-error="1">
             汇总失败：{synthesisError}

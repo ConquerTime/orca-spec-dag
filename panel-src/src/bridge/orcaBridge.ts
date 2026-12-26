@@ -302,6 +302,19 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
     throw new Error('预览模式无该分析回复的读取材料')
   }
   if (name === 'analysis.history.synthesize') {
+    const inp = (input || {}) as { analysisIds?: unknown; scope?: { entityKind?: unknown; botName?: unknown; projectKey?: unknown } }
+    if (!Array.isArray(inp.analysisIds) || inp.analysisIds.filter((id) => typeof id === 'string' && id.trim()).length === 0) {
+      throw new Error('预览模式必须明确选择当前项目的分析记录')
+    }
+    const scope = inp.scope
+    if (
+      !scope ||
+      (scope.entityKind !== 'bot' && scope.entityKind !== 'project') ||
+      (scope.entityKind === 'bot' && typeof scope.botName !== 'string') ||
+      (scope.entityKind === 'project' && typeof scope.projectKey !== 'string')
+    ) {
+      throw new Error('预览模式缺少当前项目范围')
+    }
     if (preview.analysisHistorySynthesis) return preview.analysisHistorySynthesis
     throw new Error('预览模式无跨需求汇总材料')
   }

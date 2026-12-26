@@ -5,6 +5,7 @@ import { buildHistorySynthesis, buildReplyReadResult, type HistoryReadingEntry }
 
 const SECRET = 'sk-1234567890abcdefghij'
 const LOCAL_PATH = '/Users/alice/private/repo/config.env'
+const COPY_TEXT = '$analyze-task 需求 #100 综合复盘'
 
 function association(overrides?: Partial<AnalysisReplyAssociation>): AnalysisReplyAssociation {
   return {
@@ -31,8 +32,9 @@ function chatReadResult(text: string, overrides?: Record<string, unknown>) {
     kind: 'chat',
     agent: 'omp',
     source: 'chat',
+    state: 'done',
     entries: [
-      { kind: 'message', role: 'user', text: '$analyze-task 需求 #100 综合复盘' },
+      { kind: 'message', role: 'user', text: COPY_TEXT },
       { kind: 'message', role: 'assistant', text }
     ],
     limited: false,
@@ -63,6 +65,7 @@ test('verified reply turn renders redacted conclusion, evidence and fact labels 
   ])
   const result = buildReplyReadResult({
     association: association(),
+    requestText: COPY_TEXT,
     checkedAt: '2026-12-26T01:02:03.000Z',
     source: { kind: 'cli', result: chatReadResult(text) }
   })
@@ -136,30 +139,37 @@ test('cleared, expired, incomplete or mismatched conversations keep association 
       code: 'turn_incomplete'
     },
     {
+      name: 'unknown conversation state',
+      source: { kind: 'cli', result: chatReadResult('## 结论\n- ok', { state: undefined }) },
+      code: 'state_unknown'
+    },
+    {
       name: 'unanswered user turn',
       source: {
         kind: 'cli',
         result: {
           orcaSessionId: 'chat-a1',
           kind: 'chat',
-          entries: [{ kind: 'message', role: 'user', text: '$analyze-task' }],
+          state: 'done',
+          entries: [{ kind: 'message', role: 'user', text: COPY_TEXT }],
           limited: false
         }
       },
       code: 'turn_incomplete'
     },
     {
-      name: 'no assistant reply',
+      name: 'empty conversation after clear',
       source: {
         kind: 'cli',
-        result: { orcaSessionId: 'chat-a1', kind: 'chat', entries: [], limited: false }
+        result: { orcaSessionId: 'chat-a1', kind: 'chat', state: 'done', entries: [], limited: false }
       },
-      code: 'no_reply_turn'
+      code: 'anchor_missing'
     }
   ]
   for (const item of cases) {
     const result = buildReplyReadResult({
       association: association(),
+      requestText: COPY_TEXT,
       checkedAt: '2026-12-26T01:02:03.000Z',
       source: item.source
     })
@@ -183,6 +193,7 @@ test('cross-requirement synthesis locates common issues to analysis records and 
         specKey,
         scopeLabel: label
       }),
+      requestText: COPY_TEXT,
       checkedAt: '2026-12-26T01:02:03.000Z',
       source: {
         kind: 'cli',
@@ -336,4 +347,135 @@ test('cross-requirement synthesis locates common issues to analysis records and 
   const serialized = JSON.stringify(out)
   assert.equal(serialized.includes(SECRET), false)
   assert.equal(serialized.includes(LOCAL_PATH), false)
+})
+
+test('reply summary anchors on the unique original request even with follow-ups, clear, truncation or duplicate anchors', () => {
+  const original = replyText([
+    '## 结论',
+    '- [已验证事实] 原始复盘报告：交付历时 90 分钟。',
+    '## 证据',
+    '- [已验证事实] 派发 R1/A。'
+  ])
+  const followUp = replyText(['## 结论', '- [合理推断] 追问回复：这不应被当作原始报告。'])
+  const base = {
+    association: association(),
+    requestText: COPY_TEXT,
+    checkedAt: '2026-12-26T01:02:03.000Z'
+  }
+
+  // 多轮：后续追问不能覆盖原始分析请求对应的回复。
+  const multi = buildReplyReadResult({
+    ...base,
+    source: {
+      kind: 'cli',
+      result: {
+        orcaSessionId: 'chat-a1',
+        kind: 'chat',
+        state: 'done',
+        limited: false,
+        entries: [
+          { kind: 'message', role: 'user', text: COPY_TEXT },
+          { kind: 'message', role: 'assistant', text: original },
+          { kind: 'message', role: 'user', text: '追问：再看一下 Token' },
+          { kind: 'message', role: 'assistant', text: followUp }
+        ]
+      }
+    }
+  })
+  assert.equal(multi.status, 'available')
+  assert.equal(multi.summary?.conclusion, '原始复盘报告：交付历时 90 分钟。')
+  assert.equal(multi.summary?.turnRef, 'analysis-a1#turn-1')
+  assert.equal(multi.summary?.items.some((item) => item.text.includes('追问回复')), false)
+
+  const negativeCases: Array<{ name: string; result: unknown; code?: string }> = [
+    {
+      name: 'cleared as same ID but different conversation',
+      result: {
+        orcaSessionId: 'chat-a1',
+        kind: 'chat',
+        state: 'done',
+        limited: false,
+        entries: [
+          { kind: 'message', role: 'user', text: '另一个对话的问题' },
+          { kind: 'message', role: 'assistant', text: followUp }
+        ]
+      },
+      code: 'anchor_missing'
+    },
+    {
+      name: 'truncated entries without the original anchor',
+      result: {
+        orcaSessionId: 'chat-a1',
+        kind: 'chat',
+        state: 'done',
+        limited: true,
+        entries: [
+          { kind: 'message', role: 'user', text: '追问：再看一下 Token' },
+          { kind: 'message', role: 'assistant', text: followUp }
+        ]
+      },
+      code: 'anchor_missing'
+    },
+    {
+      name: 'unknown state',
+      result: {
+        orcaSessionId: 'chat-a1',
+        kind: 'chat',
+        limited: false,
+        entries: [
+          { kind: 'message', role: 'user', text: COPY_TEXT },
+          { kind: 'message', role: 'assistant', text: original }
+        ]
+      },
+      code: 'state_unknown'
+    },
+    {
+      name: 'duplicate identical anchors',
+      result: {
+        orcaSessionId: 'chat-a1',
+        kind: 'chat',
+        state: 'done',
+        limited: false,
+        entries: [
+          { kind: 'message', role: 'user', text: COPY_TEXT },
+          { kind: 'message', role: 'assistant', text: original },
+          { kind: 'message', role: 'user', text: COPY_TEXT },
+          { kind: 'message', role: 'assistant', text: followUp }
+        ]
+      },
+      code: 'anchor_ambiguous'
+    },
+    {
+      name: 'missing original request context',
+      result: chatReadResult(original)
+    }
+  ]
+  for (const item of negativeCases) {
+    const res = buildReplyReadResult({
+      ...base,
+      requestText: item.name === 'missing original request context' ? null : COPY_TEXT,
+      source: { kind: 'cli', result: item.result }
+    })
+    assert.equal(res.status, 'association_only', item.name)
+    assert.equal(res.summary, null, item.name)
+    assert.equal(res.reason?.code, item.code ?? 'anchor_missing', item.name)
+  }
+
+  // ID 恒等：缺少关联会话 ID 或读取结果缺少 ID 时不得展示正文。
+  for (const idCase of [
+    { assoc: association({ sessionId: null }), result: { ...(chatReadResult(original) as Record<string, unknown>) } },
+    {
+      assoc: association(),
+      result: { ...(chatReadResult(original) as Record<string, unknown>), orcaSessionId: undefined }
+    }
+  ]) {
+    const res = buildReplyReadResult({
+      ...base,
+      association: idCase.assoc,
+      source: { kind: 'cli', result: idCase.result }
+    })
+    assert.equal(res.status, 'association_only')
+    assert.equal(res.summary, null)
+    assert.equal(res.reason?.code, 'conversation_mismatch')
+  }
 })

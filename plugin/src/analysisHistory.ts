@@ -23,6 +23,7 @@ export type ReplyReadSource =
 
 export type ReplyReadInput = {
   association: AnalysisReplyAssociation
+  requestText?: string | null
   checkedAt: string
   source: ReplyReadSource
 }
@@ -323,6 +324,10 @@ const READ_LIMITATIONS = [
 ]
 
 const ERROR_MESSAGES: Record<string, string> = {
+  on_demand_required: '未收到用户明确的按需读取授权，仅保留关联。',
+  location_unverified: '未验证该分析对话所在位置，仅保留关联。',
+  delivery_unconfirmed: '投递或成功回合尚未确认，仅保留关联。',
+  address_conflict: '会话标识与地址不一致，仅保留关联。',
   agent_unavailable: '对话已清空或当前无法核对会话归属，仅保留关联。',
   agent_unknown: 'Orca 中已找不到该会话（可能已关闭或过期），仅保留关联。',
   agent_no_transcript: '该会话没有可读取的对话记录，仅保留关联。',
@@ -346,13 +351,18 @@ const SECTION_KEYS: Record<string, string> = {
 
 type ParsedTurn = {
   index: number
+  userText: string
+  userShortened: boolean
   assistantText: string
+  assistantAnswered: boolean
+  assistantShortened: boolean
 }
 
 type ParsedEntry = {
   kind: 'message' | 'other'
   role: string | null
   text: string
+  shortened: boolean
 }
 
 function asString(value: unknown): string | null {
@@ -387,47 +397,51 @@ function normalizeEntries(rawEntries: unknown): ParsedEntry[] {
   const out: ParsedEntry[] = []
   for (const raw of rawEntries) {
     if (!raw || typeof raw !== 'object') continue
-    const entry = raw as { kind?: unknown; role?: unknown; text?: unknown; pending?: unknown }
+    const entry = raw as {
+      kind?: unknown
+      role?: unknown
+      text?: unknown
+      pending?: unknown
+      shortened?: unknown
+    }
     if (entry.kind !== 'message') {
-      out.push({ kind: 'other', role: null, text: '' })
+      out.push({ kind: 'other', role: null, text: '', shortened: false })
       continue
     }
     if (entry.pending === true) continue
     const role = asString(entry.role)
     const text = typeof entry.text === 'string' ? entry.text : ''
-    out.push({ kind: 'message', role, text })
+    out.push({ kind: 'message', role, text, shortened: entry.shortened === true })
   }
   return out
 }
 
-function parseTurningPoints(entries: ParsedEntry[]): { turns: ParsedTurn[]; pendingUser: boolean } {
+function parseTurns(entries: ParsedEntry[]): ParsedTurn[] {
   const turns: ParsedTurn[] = []
-  let turnIndex = 0
-  let inTurn = false
-  let answered = false
   let current: ParsedTurn | null = null
-  let assistantParts: string[] = []
   for (const entry of entries) {
     if (entry.kind !== 'message') continue
     if (entry.role === 'user') {
-      turnIndex += 1
-      inTurn = true
-      answered = false
-      current = null
-      assistantParts = []
+      current = {
+        index: turns.length + 1,
+        userText: entry.text,
+        userShortened: entry.shortened,
+        assistantText: '',
+        assistantAnswered: false,
+        assistantShortened: false
+      }
+      turns.push(current)
       continue
     }
-    if (entry.role === 'assistant' && inTurn) {
-      if (entry.text.trim()) assistantParts.push(entry.text)
-      if (!answered && assistantParts.length > 0) {
-        answered = true
-        current = { index: turnIndex, assistantText: '' }
-        turns.push(current)
+    if (entry.role === 'assistant' && current) {
+      if (entry.text.trim()) {
+        current.assistantText = current.assistantText ? `${current.assistantText}\n${entry.text}` : entry.text
+        current.assistantAnswered = true
       }
-      if (current) current.assistantText = assistantParts.join('\n')
+      if (entry.shortened) current.assistantShortened = true
     }
   }
-  return { turns, pendingUser: inTurn && !answered }
+  return turns
 }
 
 function parseSections(raw: string): Array<{ key: string; lines: string[] }> {
@@ -482,8 +496,8 @@ function parseItemLine(line: string): { label: AnalysisReplyFactLabel; text: str
   return { label, text }
 }
 
-function buildSummaryFromText(rawText: string, association: AnalysisReplyAssociation, turn: ParsedTurn, turnsCount: number, truncated: boolean): AnalysisReplySummary | null {
-  const turnRef = `${association.analysisId}#turn-${turn.index}`
+function buildSummaryFromText(rawText: string, association: AnalysisReplyAssociation, turnIndex: number, turnsCount: number, truncated: boolean): AnalysisReplySummary | null {
+  const turnRef = `${association.analysisId}#turn-${turnIndex}`
   const sections = parseSections(rawText)
   const items: AnalysisReplyItem[] = []
   const evidence: string[] = []
@@ -507,7 +521,7 @@ function buildSummaryFromText(rawText: string, association: AnalysisReplyAssocia
   if (evidence.length === 0) evidence.push(`回复轮次 ${turnRef}`)
   return {
     turnRef,
-    turnIndex: turn.index,
+    turnIndex,
     completedTurns: turnsCount,
     conclusion,
     evidence,
@@ -520,7 +534,7 @@ function buildSummaryFromText(rawText: string, association: AnalysisReplyAssocia
 
 /** 仅当对话类型、会话 ID 与完整回复轮次都可核对时生成脱敏摘要；否则只保留关联。 */
 export function buildReplyReadResult(input: ReplyReadInput): AnalysisReplyReadResult {
-  const { association, checkedAt, source } = input
+  const { association, checkedAt, source, requestText } = input
   if (source.kind === 'error') {
     const code = sanitizeReportText(source.code || 'read_failed', 80) || 'read_failed'
     const message = ERROR_MESSAGES[code] ?? sanitizeReportText(source.message || '无法读取该分析对话的回复，仅保留关联。', 220)
@@ -541,7 +555,7 @@ export function buildReplyReadResult(input: ReplyReadInput): AnalysisReplyReadRe
     return associationOnly(association, checkedAt, 'not_chat', '目标会话不是原生 Chat 对话，仅保留关联。')
   }
   const readSessionId = normalizeSessionId(result.orcaSessionId)
-  if (association.sessionId && readSessionId !== association.sessionId) {
+  if (!association.sessionId || readSessionId !== association.sessionId) {
     return associationOnly(association, checkedAt, 'conversation_mismatch', '读取到的会话 ID 与关联记录不一致，仅保留关联。')
   }
   if (!Array.isArray(result.entries)) {
@@ -550,20 +564,42 @@ export function buildReplyReadResult(input: ReplyReadInput): AnalysisReplyReadRe
   if (result.state === 'working') {
     return associationOnly(association, checkedAt, 'turn_incomplete', '最新回合仍在进行，回复可能尚未写全；仅保留关联。')
   }
+  if (result.state !== 'done') {
+    return associationOnly(association, checkedAt, 'state_unknown', '对话状态未知，无法确认回复完整；仅保留关联。')
+  }
+  const expectedRequest =
+    typeof requestText === 'string' ? requestText.replace(/\r\n?/g, '\n').trim() : ''
+  if (!expectedRequest) {
+    return associationOnly(association, checkedAt, 'anchor_missing', '缺少已持久化的原始分析请求，无法确认对应回复；仅保留关联。')
+  }
   const entries = normalizeEntries(result.entries)
-  const { turns, pendingUser } = parseTurningPoints(entries)
-  if (pendingUser) {
-    return associationOnly(association, checkedAt, 'turn_incomplete', '最新提问尚未取得完整回复；仅保留关联。')
+  const turns = parseTurns(entries)
+  const anchorMatches = turns.filter(
+    (turn) => turn.userText.replace(/\r\n?/g, '\n').trim() === expectedRequest
+  )
+  if (anchorMatches.length === 0) {
+    const message =
+      result.limited === true
+        ? '对话记录被截断且未找到原始分析请求，无法确认对应回复；仅保留关联。'
+        : '未找到与原始分析请求一致的提问（可能已清空或同一会话已开启其他对话），仅保留关联。'
+    return associationOnly(association, checkedAt, 'anchor_missing', message)
   }
-  const lastTurn = turns[turns.length - 1]
-  if (!lastTurn || !lastTurn.assistantText.trim()) {
-    return associationOnly(association, checkedAt, 'no_reply_turn', '对话中还没有可核对的完整回复轮次，仅保留关联。')
+  if (anchorMatches.length > 1) {
+    return associationOnly(association, checkedAt, 'anchor_ambiguous', '存在多条与原始分析请求一致的提问，无法唯一确定对应回复；仅保留关联。')
   }
+  const anchor = anchorMatches[0]
+  if (anchor.userShortened) {
+    return associationOnly(association, checkedAt, 'anchor_missing', '原始分析请求在读取结果中被截断，无法确认对应回复；仅保留关联。')
+  }
+  if (!anchor.assistantAnswered || !anchor.assistantText.trim() || anchor.assistantShortened) {
+    return associationOnly(association, checkedAt, 'turn_incomplete', '原始分析请求尚未取得完整回复轮次；仅保留关联。')
+  }
+  const completedTurns = turns.filter((turn) => turn.assistantAnswered).length
   const summary = buildSummaryFromText(
-    lastTurn.assistantText,
+    anchor.assistantText,
     association,
-    lastTurn,
-    turns.length,
+    anchor.index,
+    completedTurns,
     result.limited === true
   )
   if (!summary) {

@@ -3171,6 +3171,9 @@ html.light .tl-sel-marker-row { background: rgba(248, 250, 252, 0.8); }
 .rd-analysis-reading-text { font-size: 11px; color: var(--text); line-height: 1.5; word-break: break-word; }
 .rd-analysis-synthesis { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 .rd-analysis-common, .rd-analysis-missing, .rd-analysis-draft { background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; display: flex; flex-direction: column; gap: 3px; }
+.rd-analysis-picker-list { display: flex; flex-direction: column; gap: 4px; }
+.rd-analysis-picker-row { display: flex; align-items: flex-start; gap: 6px; font-size: 11px; color: var(--text); line-height: 1.45; cursor: pointer; }
+.rd-analysis-picker-row input { margin-top: 2px; }
 .ov-metric-v.emerald { color: var(--emerald); }
 @media (max-width: 860px) {
   .detail-view { padding: 12px; }

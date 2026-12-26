@@ -11,6 +11,7 @@ import type { AnalysisChatReadInput, AnalysisHistorySynthesizeResult, AnalysisRe
 const VALID_PANEL = { panel: 'spec-dag' } as const
 const SECRET = 'sk-1234567890abcdefghij'
 const LOCAL_PATH = '/Users/alice/private/repo/config.env'
+const COPY_TEXT = '$analyze-task 复盘'
 
 type CliCall = { args: string[] }
 
@@ -22,6 +23,14 @@ function record(input: {
   sessionAddress: string | null
   status?: string
   questionType?: string
+  identityVerified?: boolean
+  accepted?: boolean
+  outcomeConfirmed?: boolean
+  succeeded?: boolean
+  fallbackAddress?: string | null
+  botName?: string | null
+  entityKind?: 'bot' | 'project' | null
+  projectKey?: string | null
 }) {
   return {
     analysisId: input.analysisId,
@@ -29,9 +38,9 @@ function record(input: {
     updatedAt: '2026-12-25T10:05:00.000Z',
     status: input.status ?? 'completed',
     statusLabel: '实际成功（等待回执为成功）',
-    accepted: true,
-    outcomeConfirmed: true,
-    succeeded: true,
+    accepted: input.accepted ?? true,
+    outcomeConfirmed: input.outcomeConfirmed ?? true,
+    succeeded: input.succeeded ?? true,
     target: {
       agent: 'omp',
       model: 'mock/model',
@@ -51,6 +60,9 @@ function record(input: {
       runId: null,
       taskId: null,
       dispatchId: null,
+      entityKind: input.entityKind ?? 'bot',
+      botName: input.botName === undefined ? 'alpha-bot' : input.botName,
+      projectKey: input.projectKey ?? null,
       snapshotId: 'snap-1',
       revision: 1,
       dataVersion: 'data-v1',
@@ -77,18 +89,18 @@ function record(input: {
     operationId: 'op-1',
     retrySafe: false,
     retryKind: 'none',
-    identity: { verified: true, method: 'test', detail: 'ok' },
+    identity: { verified: input.identityVerified ?? true, method: 'test', detail: 'ok' },
     usage: { note: '' },
     error: null,
     result: { outcome: 'success', turn: 'own' },
     steps: [],
-    copyText: '脱敏摘要',
+    copyText: COPY_TEXT,
     fallback: {
       available: true,
       reason: '成功',
       hint: '可回看',
-      copyText: '脱敏摘要',
-      sessionAddress: input.sessionAddress,
+      copyText: COPY_TEXT,
+      sessionAddress: input.fallbackAddress === undefined ? input.sessionAddress : input.fallbackAddress,
       requestId: 'req-1',
       operationId: 'op-1'
     },
@@ -102,8 +114,9 @@ function replyResult(sessionId: string, items: string[]) {
     kind: 'chat',
     agent: 'omp',
     source: 'chat',
+    state: 'done',
     entries: [
-      { kind: 'message', role: 'user', text: '$analyze-task 复盘' },
+      { kind: 'message', role: 'user', text: COPY_TEXT },
       {
         kind: 'message',
         role: 'assistant',
@@ -184,6 +197,18 @@ async function mountHistoryWorker(records: unknown[]): Promise<Mounted> {
         if (address === 'orca_session_id:chat-d1') {
           return ok(replyResult('chat-d1', ['## 结论', '- [已验证事实] 仅有结论。']))
         }
+        if (
+          address === 'orca_session_id:chat-u1' ||
+          address === 'orca_session_id:chat-u2' ||
+          address === 'orca_session_id:chat-u3'
+        ) {
+          const sid = address.slice('orca_session_id:'.length)
+          return ok(replyResult(sid, ['## 结论', '- [已验证事实] 针对错误状态的读取必须被拒绝。']))
+        }
+        if (address === 'orca_session_id:chat-x1' || address === 'orca_session_id:chat-l1') {
+          const sid = address.slice('orca_session_id:'.length)
+          return ok(replyResult(sid, ['## 结论', '- [已验证事实] 范围外记录不得读取。']))
+        }
         return fail('agent_unknown', 'No agent on this Orca')
       }
       return fail('unexpected_call', 'unexpected CLI call: ' + args.join(' '))
@@ -245,7 +270,7 @@ test('analysis chat read requires host-attested panel context and shows redacted
     // 获准读取且对话、会话 ID 与回复轮次可核对：展示脱敏摘要和证据引用。
     const read = (await mounted.worker.request(
       'analysis.chat.read',
-      { analysisId: 'analysis-a1', limit: 20 } satisfies AnalysisChatReadInput,
+      { analysisId: 'analysis-a1', limit: 20, onDemand: true } satisfies AnalysisChatReadInput,
       VALID_PANEL
     )) as AnalysisReplyReadResult
     assert.equal(read.status, 'available')
@@ -268,7 +293,7 @@ test('analysis chat read requires host-attested panel context and shows redacted
     // 对话已清空或归属无法核对：仅保留关联，不展示摘要。
     const cleared = (await mounted.worker.request(
       'analysis.chat.read',
-      { analysisId: 'analysis-c1' } satisfies AnalysisChatReadInput,
+      { analysisId: 'analysis-c1', onDemand: true } satisfies AnalysisChatReadInput,
       VALID_PANEL
     )) as AnalysisReplyReadResult
     assert.equal(cleared.status, 'association_only')
@@ -282,7 +307,7 @@ test('analysis chat read requires host-attested panel context and shows redacted
     const callsBefore = mounted.cliCalls.length
     const noSession = (await mounted.worker.request(
       'analysis.chat.read',
-      { analysisId: 'analysis-d1' } satisfies AnalysisChatReadInput,
+      { analysisId: 'analysis-d1', onDemand: true } satisfies AnalysisChatReadInput,
       VALID_PANEL
     )) as AnalysisReplyReadResult
     assert.equal(noSession.status, 'association_only')
@@ -307,12 +332,94 @@ test('analysis chat read requires host-attested panel context and shows redacted
   }
 })
 
+test('analysis chat read rejects unverified location, unconfirmed delivery, address conflicts and missing on-demand authorization before calling agent read', async () => {
+  const records = [
+    ...seedRecords(),
+    record({
+      analysisId: 'analysis-u1',
+      specKey: 'acme/alpha#101',
+      scopeLabel: '需求 #101',
+      sessionId: 'chat-u1',
+      sessionAddress: 'orca_session_id:chat-u1',
+      status: 'launch_unconfirmed',
+      identityVerified: false,
+      accepted: false,
+      outcomeConfirmed: false,
+      succeeded: false
+    }),
+    record({
+      analysisId: 'analysis-u2',
+      specKey: 'acme/alpha#102',
+      scopeLabel: '需求 #102',
+      sessionId: 'chat-u2',
+      sessionAddress: 'orca_session_id:chat-u2',
+      status: 'running',
+      accepted: true,
+      outcomeConfirmed: false,
+      succeeded: false
+    }),
+    record({
+      analysisId: 'analysis-u3',
+      specKey: 'acme/alpha#103',
+      scopeLabel: '需求 #103',
+      sessionId: 'chat-u3',
+      sessionAddress: 'orca_session_id:chat-other'
+    })
+  ]
+  const mounted = await mountHistoryWorker(records)
+  try {
+    // 无明确按需授权：不调用 agent read，只保留关联。
+    const noConsent = (await mounted.worker.request(
+      'analysis.chat.read',
+      { analysisId: 'analysis-a1' },
+      VALID_PANEL
+    )) as AnalysisReplyReadResult
+    assert.equal(noConsent.status, 'association_only')
+    assert.equal(noConsent.reason?.code, 'on_demand_required')
+    assert.equal(noConsent.summary, null)
+    assert.equal(noConsent.association.analysisId, 'analysis-a1')
+    assert.equal(noConsent.association.copyId, 'orca_session_id:chat-a1')
+    assert.equal(mounted.cliCalls.length, 0)
+
+    const cases: Array<{ id: string; code: string; address: string }> = [
+      { id: 'analysis-u1', code: 'location_unverified', address: 'orca_session_id:chat-u1' },
+      { id: 'analysis-u2', code: 'delivery_unconfirmed', address: 'orca_session_id:chat-u2' },
+      { id: 'analysis-u3', code: 'address_conflict', address: 'orca_session_id:chat-other' }
+    ]
+    for (const item of cases) {
+      const res = (await mounted.worker.request(
+        'analysis.chat.read',
+        { analysisId: item.id, onDemand: true },
+        VALID_PANEL
+      )) as AnalysisReplyReadResult
+      assert.equal(res.status, 'association_only', item.id)
+      assert.equal(res.reason?.code, item.code, item.id)
+      assert.equal(res.summary, null, item.id)
+      assert.equal(res.association.analysisId, item.id, item.id)
+      assert.equal(res.association.copyId, item.address, item.id)
+      assert.equal(
+        mounted.cliCalls.some((call) => call.args[2] === item.address),
+        false,
+        `${item.id} 必须在调用 agent read 前拒绝`
+      )
+    }
+    assert.equal(mounted.cliCalls.length, 0)
+  } finally {
+    await mounted.worker.deactivate()
+    mounted.runtime.current?.dispose()
+    rmSync(mounted.env.root, { recursive: true, force: true })
+  }
+})
+
 test('analysis history synthesis reads authorized replies, links common issues to analysis records and lists missing separately with drafts', async () => {
   const mounted = await mountHistoryWorker(seedRecords())
   try {
     const denied = (await mounted.worker.request(
       'analysis.history.synthesize',
-      {},
+      {
+        analysisIds: ['analysis-a1'],
+        scope: { entityKind: 'bot', botName: 'alpha-bot', projectKey: null }
+      },
       undefined
     )) as AnalysisHistorySynthesizeResult
     assert.equal(denied.access.verified, false)
@@ -324,7 +431,10 @@ test('analysis history synthesis reads authorized replies, links common issues t
 
     const out = (await mounted.worker.request(
       'analysis.history.synthesize',
-      {},
+      {
+        analysisIds: ['analysis-a1', 'analysis-b1', 'analysis-c1', 'analysis-d1'],
+        scope: { entityKind: 'bot', botName: 'alpha-bot', projectKey: null }
+      },
       VALID_PANEL
     )) as AnalysisHistorySynthesizeResult
     assert.equal(out.access.verified, true)
@@ -369,6 +479,93 @@ test('analysis history synthesis reads authorized replies, links common issues t
     assert.ok(mounted.cliCalls.every((call) => call.args.includes('--json')))
     assert.equal(mounted.host.callsOf('storage.set').length, 0)
     assert.equal(mounted.host.callsOf('settings.set').length, 0)
+  } finally {
+    await mounted.worker.deactivate()
+    mounted.runtime.current?.dispose()
+    rmSync(mounted.env.root, { recursive: true, force: true })
+  }
+})
+
+test('analysis history synthesis requires explicit current-project analysis IDs, dedupes and never falls back to all records or cross-project sessions', async () => {
+  const base = seedRecords()
+  const legacy = {
+    ...record({
+      analysisId: 'analysis-l1',
+      specKey: 'acme/alpha#500',
+      scopeLabel: '需求 #500',
+      sessionId: 'chat-l1',
+      sessionAddress: 'orca_session_id:chat-l1'
+    }),
+    scope: { ...base[0].scope, specKey: 'acme/alpha#500', label: '需求 #500', entityKind: null, botName: null, projectKey: null }
+  }
+  const crossProject = record({
+    analysisId: 'analysis-x1',
+    specKey: 'other/beta#1',
+    scopeLabel: '其他项目需求 #1',
+    sessionId: 'chat-x1',
+    sessionAddress: 'orca_session_id:chat-x1',
+    botName: 'other-bot'
+  })
+  const mounted = await mountHistoryWorker([...base, legacy, crossProject])
+  const scope = { entityKind: 'bot' as const, botName: 'alpha-bot', projectKey: null }
+  try {
+    // 缺失、空列表、缺少当前项目范围都不得回退遍历全部历史。
+    const invalidInputs: unknown[] = [
+      undefined,
+      {},
+      { analysisIds: [], scope },
+      { analysisIds: ['analysis-a1'] },
+      { analysisIds: ['analysis-a1'], scope: { entityKind: 'project', botName: null, projectKey: null } },
+      { analysisIds: ['analysis-a1'], scope: { entityKind: 'bot', botName: '', projectKey: null } }
+    ]
+    for (const input of invalidInputs) {
+      await assert.rejects(
+        () => mounted.worker.request('analysis.history.synthesize', input as never, VALID_PANEL),
+        (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+      )
+    }
+    assert.equal(mounted.cliCalls.length, 0)
+
+    const out = (await mounted.worker.request(
+      'analysis.history.synthesize',
+      {
+        analysisIds: [
+          'analysis-a1',
+          'analysis-a1',
+          'analysis-x1',
+          'analysis-l1',
+          'analysis-missing-id',
+          'analysis-b1'
+        ],
+        scope
+      },
+      VALID_PANEL
+    )) as AnalysisHistorySynthesizeResult
+    assert.equal(out.access.verified, true)
+    // 去重后的显式清单：a1, x1, l1, missing-id, b1。
+    assert.equal(out.counts.requested, 5)
+    assert.equal(out.counts.readable, 2)
+    const readAddresses = mounted.cliCalls.map((call) => call.args[2])
+    assert.equal(readAddresses.filter((address) => address === 'orca_session_id:chat-a1').length, 1, '重复 ID 只读取一次')
+    assert.equal(readAddresses.filter((address) => address === 'orca_session_id:chat-b1').length, 1)
+    assert.equal(readAddresses.includes('orca_session_id:chat-x1'), false, '跨项目会话不得读取')
+    assert.equal(readAddresses.includes('orca_session_id:chat-l1'), false, '范围未确认的记录不得读取')
+    assert.equal(mounted.cliCalls.length, 2)
+
+    const crossMissing = out.missing.find((item) => item.kind === 'analysis' && item.analysisId === 'analysis-x1')
+    assert.ok(crossMissing)
+    assert.equal(crossMissing!.reasonCode, 'scope_mismatch')
+    assert.equal(crossMissing!.sessionAddress, null)
+    assert.equal(JSON.stringify(crossMissing).includes('other-bot'), false)
+    const legacyMissing = out.missing.find((item) => item.kind === 'analysis' && item.analysisId === 'analysis-l1')
+    assert.ok(legacyMissing)
+    assert.equal(legacyMissing!.reasonCode, 'scope_unverified')
+    const missingId = out.missing.find((item) => item.kind === 'analysis' && item.analysisId === 'analysis-missing-id')
+    assert.ok(missingId)
+    assert.equal(missingId!.reasonCode, 'not_found')
+    assert.ok(out.commonIssues.some((issue) => issue.kind === 'rework' && issue.requirementCount === 2))
+    assert.ok(out.commonIssues.every((issue) => issue.analysisIds.every((id) => id === 'analysis-a1' || id === 'analysis-b1')))
+    assert.equal(mounted.host.callsOf('storage.set').length, 0)
   } finally {
     await mounted.worker.deactivate()
     mounted.runtime.current?.dispose()

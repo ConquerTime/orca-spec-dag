@@ -377,6 +377,9 @@ function notBoundScope(inputScope: AnalysisScopeRef | null, input: AnalysisChatI
     runId: inputScope?.runId ?? null,
     taskId: inputScope?.taskId ?? null,
     dispatchId: inputScope?.dispatchId ?? null,
+    entityKind: inputScope?.entityKind ?? null,
+    botName: inputScope?.botName ?? null,
+    projectKey: inputScope?.projectKey ?? null,
     windowStart: inputScope?.windowStart ?? null,
     windowEnd: inputScope?.windowEnd ?? null,
     snapshotId: asString(input.snapshotId) ?? null,
@@ -395,6 +398,9 @@ function frozenScopeFromMeta(meta: SnapshotMeta): AnalysisFrozenScope {
     runId: meta.scope.runId,
     taskId: meta.scope.taskId,
     dispatchId: meta.scope.dispatchId,
+    entityKind: meta.scope.entityKind ?? null,
+    botName: meta.scope.botName ?? null,
+    projectKey: meta.scope.projectKey ?? null,
     windowStart: meta.scope.selection?.start ?? null,
     windowEnd: meta.scope.selection?.end ?? null,
     snapshotId: meta.snapshotId,
@@ -1814,27 +1820,55 @@ export function createAnalysisChatService(
     return Math.max(1, Math.min(100, Math.floor(n)))
   }
 
-  async function readRecordReply(record: AnalysisChatRecord, limit: number): Promise<AnalysisReplyReadResult> {
+  async function readRecordReply(
+    record: AnalysisChatRecord,
+    limit: number,
+    onDemand: boolean
+  ): Promise<AnalysisReplyReadResult> {
     const checkedAt = nowIso()
     const association = replyAssociation(record)
-    if (!association.sessionId && !association.sessionAddress) {
-      return buildReplyReadResult({
-        association,
-        checkedAt,
-        source: { kind: 'error', code: 'no_session', message: '该分析尚未创建可读取的原生对话，仅保留关联。' }
-      })
+    const refused = (code: string, message: string): AnalysisReplyReadResult =>
+      buildReplyReadResult({ association, checkedAt, source: { kind: 'error', code, message } })
+    if (!onDemand) {
+      return refused('on_demand_required', '未收到用户明确的按需读取授权，仅保留关联。')
+    }
+    const fieldSessionId = normalizeSessionId(record.sessionId)
+    const rawAddress = asString(record.sessionAddress)
+    const fallbackAddress = asString(record.fallback?.sessionAddress)
+    const address = rawAddress ?? fallbackAddress
+    const addressSessionId = address ? normalizeSessionId(address) : null
+    if (
+      rawAddress &&
+      fallbackAddress &&
+      normalizeSessionId(rawAddress) !== normalizeSessionId(fallbackAddress)
+    ) {
+      return refused('address_conflict', '会话标识与备用地址不一致，仅保留关联。')
+    }
+    if (!fieldSessionId && !address) {
+      return refused('no_session', '该分析尚未创建可读取的原生对话，仅保留关联。')
+    }
+    if (!fieldSessionId || (address && addressSessionId !== fieldSessionId)) {
+      return refused('address_conflict', '会话标识与地址不一致，仅保留关联。')
+    }
+    if (record.identity?.verified !== true) {
+      return refused('location_unverified', '未验证该分析对话所在位置，仅保留关联。')
+    }
+    if (
+      record.status !== 'completed' ||
+      record.accepted !== true ||
+      record.outcomeConfirmed !== true ||
+      record.succeeded !== true ||
+      (record.result?.outcome && record.result.outcome !== 'success')
+    ) {
+      return refused('delivery_unconfirmed', '投递或成功回合尚未确认，仅保留关联。')
     }
     if (!cli || !cli.available) {
-      return buildReplyReadResult({
-        association,
-        checkedAt,
-        source: { kind: 'error', code: 'cli_unavailable', message: 'Orca CLI 不可用，无法读取分析回复；仅保留关联。' }
-      })
+      return refused('cli_unavailable', 'Orca CLI 不可用，无法读取分析回复；仅保留关联。')
     }
-    const address = association.sessionAddress ?? sessionAddressOf(association.sessionId!)
+    const readAddress = address ?? sessionAddressOf(fieldSessionId)
     const res = await safeCliRun(
       cli,
-      cliLocalArgs(['agent', 'read', address, '--limit', String(limit), '--json'])
+      cliLocalArgs(['agent', 'read', readAddress, '--limit', String(limit), '--json'])
     )
     const env = parseEnvelope(res.stdout)
     if (!env) {
@@ -1854,7 +1888,12 @@ export function createAnalysisChatService(
         }
       })
     }
-    return buildReplyReadResult({ association, checkedAt, source: { kind: 'cli', result: env.result } })
+    return buildReplyReadResult({
+      association,
+      requestText: typeof record.copyText === 'string' ? record.copyText : null,
+      checkedAt,
+      source: { kind: 'cli', result: env.result }
+    })
   }
 
   function historyAssociation(record: AnalysisChatRecord): HistoryReadingAssociation {
@@ -1888,7 +1927,7 @@ export function createAnalysisChatService(
       err.code = 'invalid_params'
       throw err
     }
-    return readRecordReply(record, normalizedReadLimit(input?.limit))
+    return readRecordReply(record, normalizedReadLimit(input?.limit), input?.onDemand === true)
   }
 
   async function synthesizeHistory(
@@ -1903,60 +1942,95 @@ export function createAnalysisChatService(
         '宿主未提供本插件有效的面板或编辑器调用上下文；未读取分析历史。'
       )
     }
-    await ensureRecordsLoaded()
-    const entries: HistoryReadingEntry[] = []
-    let requestedCount = 0
-    const rawIds = input?.analysisIds
-    if (rawIds !== undefined && rawIds !== null) {
-      if (!Array.isArray(rawIds)) {
-        const err = new Error('analysisIds 必须是字符串数组') as Error & { code: string }
-        err.code = 'invalid_params'
-        throw err
-      }
-      const ids: string[] = []
-      for (const raw of rawIds) {
-        const id = asString(raw)
-        if (id && !ids.includes(id)) ids.push(id)
-      }
-      requestedCount = ids.length
-      for (const id of ids) {
-        const record = records.get(id)
-        if (!record) {
-          entries.push({
-            association: {
-              analysisId: id,
-              sessionId: null,
-              sessionAddress: null,
-              copyId: id,
-              statusLabel: '未找到关联记录',
-              questionType: null,
-              scopeLabel: null,
-              specKey: null,
-              updatedAt: '',
-              requirementKey: id,
-              requirementLabel: id
-            },
-            read: null,
-            reason: { code: 'not_found', message: '未找到该分析请求的会话关联。' }
-          })
-          continue
-        }
-        entries.push({
-          association: historyAssociation(record),
-          read: await readRecordReply(record, 100)
-        })
-      }
-    } else {
-      const sorted = [...records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      requestedCount = sorted.length
-      for (const record of sorted) {
-        entries.push({
-          association: historyAssociation(record),
-          read: await readRecordReply(record, 100)
-        })
-      }
+    const invalid = (message: string): Error & { code: string } => {
+      const err = new Error(message) as Error & { code: string }
+      err.code = 'invalid_params'
+      return err
     }
-    return buildHistorySynthesis({ generatedAt, requestedCount, entries })
+    if (!input || typeof input !== 'object') {
+      throw invalid('必须明确提供当前项目的分析 ID 清单；不会遍历全部历史。')
+    }
+    if (!Array.isArray(input.analysisIds)) {
+      throw invalid('analysisIds 必须是当前项目分析 ID 的显式数组；不会遍历全部历史。')
+    }
+    const ids: string[] = []
+    for (const raw of input.analysisIds) {
+      const id = asString(raw)
+      if (id && !ids.includes(id)) ids.push(id)
+    }
+    if (ids.length === 0) {
+      throw invalid('analysisIds 不能为空；请先选择当前项目的分析记录。')
+    }
+    const scope = input.scope
+    if (
+      !scope ||
+      typeof scope !== 'object' ||
+      (scope.entityKind !== 'bot' && scope.entityKind !== 'project')
+    ) {
+      throw invalid('缺少当前项目范围 scope。')
+    }
+    const botName = asString(scope.botName)
+    const projectKey = asString(scope.projectKey)
+    if (scope.entityKind === 'bot' && !botName) {
+      throw invalid('Bot 范围缺少 botName。')
+    }
+    if (scope.entityKind === 'project' && !projectKey) {
+      throw invalid('项目范围缺少 projectKey。')
+    }
+    await ensureRecordsLoaded()
+    const placeholder = (analysisId: string, statusLabel: string): HistoryReadingAssociation => ({
+      analysisId,
+      sessionId: null,
+      sessionAddress: null,
+      copyId: analysisId,
+      statusLabel,
+      questionType: null,
+      scopeLabel: null,
+      specKey: null,
+      updatedAt: '',
+      requirementKey: analysisId,
+      requirementLabel: analysisId
+    })
+    const entries: HistoryReadingEntry[] = []
+    for (const id of ids) {
+      const record = records.get(id)
+      if (!record) {
+        entries.push({
+          association: placeholder(id, '未找到关联记录'),
+          read: null,
+          reason: { code: 'not_found', message: '未找到该分析请求的会话关联。' }
+        })
+        continue
+      }
+      const recordScope = record.scope
+      const pageEntity = recordScope?.entityKind === 'bot' || recordScope?.entityKind === 'project'
+      if (!pageEntity) {
+        entries.push({
+          association: placeholder(id, '范围未确认'),
+          read: null,
+          reason: { code: 'scope_unverified', message: '该分析记录缺少可核验的项目范围，未读取其对话。' }
+        })
+        continue
+      }
+      const inScope =
+        recordScope?.entityKind === scope.entityKind &&
+        (scope.entityKind === 'bot'
+          ? asString(recordScope?.botName) === botName
+          : asString(recordScope?.projectKey) === projectKey)
+      if (!inScope) {
+        entries.push({
+          association: placeholder(id, '不属于当前项目范围'),
+          read: null,
+          reason: { code: 'scope_mismatch', message: '该分析不属于当前项目范围，未读取其对话。' }
+        })
+        continue
+      }
+      entries.push({
+        association: historyAssociation(record),
+        read: await readRecordReply(record, 100, true)
+      })
+    }
+    return buildHistorySynthesis({ generatedAt, requestedCount: ids.length, entries })
   }
 
   return { capabilities, start, wait, replay, list, sessionIds, readReply, synthesizeHistory }
