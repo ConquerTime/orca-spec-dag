@@ -2,13 +2,26 @@ import { useEffect, useMemo, useState } from 'react'
 import type {
   AnalysisChatCapabilities,
   AnalysisChatRecord,
-  AnalysisChatStatus
+  AnalysisChatStatus,
+  AnalysisPrepareResult
 } from '../../../../plugin/src/protocol'
 import { getPreviewData, rpc } from '../../bridge/orcaBridge'
-import { dashboardActions } from '../../store/useDashboardStore'
+import { fmtTok } from '../../lib/format'
+import {
+  ANALYSIS_QUESTION_TYPES,
+  buildQuestionPrompt,
+  type AnalysisQuestionType
+} from '../../lib/analysisQuestion'
+import { dashboardActions, useDashboardStore } from '../../store/useDashboardStore'
 import { Icon } from '../icons/Icon'
 
 const AGENT_OPTIONS = ['claude', 'codex', 'omp', 'antigravity', 'gemini', 'opencode', 'pi', 'dsh']
+
+function asQuestionType(raw: string | null | undefined): AnalysisQuestionType {
+  return (ANALYSIS_QUESTION_TYPES as readonly string[]).includes(raw || '')
+    ? (raw as AnalysisQuestionType)
+    : '综合复盘'
+}
 
 function newAnalysisId(): string {
   return `analysis-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
@@ -86,33 +99,51 @@ function CapRow({
 
 export default function AnalysisChatDialog() {
   const preview = useMemo(() => getPreviewData(), [])
+  const state = useDashboardStore()
+  const target = state.analysisTarget
   const defaults = preview?.analysisFormDefaults
   const [caps, setCaps] = useState<AnalysisChatCapabilities | null>(null)
   const [capsLoading, setCapsLoading] = useState(true)
   const [capsError, setCapsError] = useState<string | null>(null)
   const [records, setRecords] = useState<AnalysisChatRecord[]>([])
+  const [prepared, setPrepared] = useState<AnalysisPrepareResult | null>(preview?.analysisPrepare || null)
+  const [preparing, setPreparing] = useState(false)
+  const [prepareError, setPrepareError] = useState<string | null>(null)
+  const [prepareNonce, setPrepareNonce] = useState(0)
   const [analysisId, setAnalysisId] = useState(
-    () => preview?.analysisRecords?.[0]?.analysisId || newAnalysisId()
+    () => preview?.analysisPrepare?.analysisId || preview?.analysisRecords?.[0]?.analysisId || newAnalysisId()
   )
   const [agent, setAgent] = useState(defaults?.agent || 'claude')
+  const [model, setModel] = useState(defaults?.model || '')
   const [workspaceId, setWorkspaceId] = useState(defaults?.workspaceId || '')
   const [prompt, setPrompt] = useState(
-    defaults?.prompt ||
+    preview?.analysisPrepare?.prompt ||
+      defaults?.prompt ||
       '$analyze-task 请基于脱敏摘要复盘本次交付：先列结论，再解释耗时、Token 与原因，区分已验证事实、合理推断和数据不足，并给出可验证的建议。'
   )
-  const [summary, setSummary] = useState(defaults?.summary || '')
-  const [scopeLabel, setScopeLabel] = useState(defaults?.scopeLabel || '当前选中对象')
-  const [questionType, setQuestionType] = useState(defaults?.questionType || '综合复盘')
+  const [summary, setSummary] = useState(preview?.analysisPrepare?.summary || defaults?.summary || '')
+  const [scopeLabel, setScopeLabel] = useState(
+    preview?.analysisPrepare?.scopeLabel || defaults?.scopeLabel || '当前选中对象'
+  )
+  const [questionType, setQuestionType] = useState<AnalysisQuestionType>(() =>
+    asQuestionType(preview?.analysisPrepare?.questionType || target?.questionType || defaults?.questionType)
+  )
+  const [question, setQuestion] = useState(preview?.analysisPrepare?.question || '')
   const [record, setRecord] = useState<AnalysisChatRecord | null>(() => preview?.analysisRecords?.[0] || null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState<string | null>(null)
 
-  async function loadCapabilities(nextWorkspaceId?: string) {
+  async function loadCapabilities(nextWorkspaceId?: string, nextAgent?: string) {
     setCapsLoading(true)
     setCapsError(null)
     try {
-      const next = await rpc('analysis.chat.capabilities', nextWorkspaceId ? { workspaceId: nextWorkspaceId } : {})
+      const input: { workspaceId?: string; agent?: string } = {}
+      const ws = nextWorkspaceId || workspaceId
+      const ag = nextAgent || agent
+      if (ws) input.workspaceId = ws
+      if (ag) input.agent = ag
+      const next = await rpc('analysis.chat.capabilities', input)
       setCaps(next)
       if (!workspaceId && next.workspaces.length === 1) setWorkspaceId(next.workspaces[0].id)
     } catch (err) {
@@ -132,25 +163,101 @@ export default function AnalysisChatDialog() {
   }
 
   useEffect(() => {
-    void loadCapabilities()
+    void loadCapabilities(workspaceId || undefined, agent)
     void loadRecords()
     // 只在打开对话框时检测一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  useEffect(() => {
+    if (!target) return
+    let cancelled = false
+    setPreparing(true)
+    setPrepareError(null)
+    const scopeInput = {
+      kind: target.kind,
+      specKey: target.specKey ?? null,
+      runId: target.runId ?? null,
+      taskId: target.taskId ?? null,
+      dispatchId: target.dispatchId ?? null,
+      ...(target.entityKind ? { entityKind: target.entityKind } : {}),
+      botName: target.botName ?? null,
+      projectKey: target.projectKey ?? null,
+      ...(target.range ? { range: target.range } : {})
+    }
+    rpc('analysis.prepare', {
+      scope: scopeInput,
+      questionType: target.questionType || '综合复盘',
+      question: null
+    })
+      .then((res) => {
+        if (cancelled) return
+        setPrepared(res)
+        setAnalysisId(res.analysisId)
+        setSummary(res.summary)
+        setPrompt(res.prompt)
+        setScopeLabel(res.scopeLabel)
+        setQuestionType(res.questionType)
+        setQuestion(res.question || '')
+        setRecord(null)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setPrepareError(err instanceof Error ? err.message : '固定点击时版本失败')
+      })
+      .finally(() => {
+        if (!cancelled) setPreparing(false)
+      })
+    return () => {
+      cancelled = true
+    }
+    // 对象、问题类型变化时重新固定点击时版本
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target?.kind, target?.specKey, target?.runId, target?.taskId, target?.dispatchId, target?.questionType, prepareNonce])
+
+  function changeQuestionType(next: AnalysisQuestionType) {
+    setQuestionType(next)
+    setPrompt(buildQuestionPrompt(next, question, scopeLabel))
+  }
+
   async function startAnalysis() {
-    if (busy) return
+    if (busy || preparing) return
+    if (!model.trim()) {
+      setError('请选择或填写模型 ID（不会静默使用默认模型）')
+      return
+    }
+    if (questionType === '自定义问题' && !question.trim()) {
+      setError('请填写自定义问题')
+      return
+    }
     setBusy(true)
     setError(null)
     try {
       const res = await rpc('analysis.chat.start', {
-        analysisId,
+        analysisId: prepared?.analysisId || analysisId,
         agent,
+        model: model.trim(),
         workspaceId: workspaceId || null,
         prompt,
         summary,
+        questionType,
+        question: question.trim() || null,
         scopeLabel,
-        questionType
+        scope: target
+          ? {
+              kind: target.kind,
+              specKey: target.specKey ?? null,
+              runId: target.runId ?? null,
+              taskId: target.taskId ?? null,
+              dispatchId: target.dispatchId ?? null,
+              entityKind: target.entityKind ?? null,
+              botName: target.botName ?? null,
+              projectKey: target.projectKey ?? null,
+              label: scopeLabel
+            }
+          : null,
+        snapshotId: prepared?.snapshotId || null,
+        revision: prepared?.revision || null
       })
       setRecord(res)
       await loadRecords()
@@ -193,8 +300,11 @@ export default function AnalysisChatDialog() {
 
   function startNewAnalysis() {
     setAnalysisId(newAnalysisId())
+    setPrepared(null)
+    setPrepareError(null)
     setRecord(null)
     setError(null)
+    if (target) setPrepareNonce((n) => n + 1)
   }
 
   async function doCopy(text: string, key: string) {
@@ -252,7 +362,7 @@ export default function AnalysisChatDialog() {
               className="analysis-link-btn"
               type="button"
               disabled={capsLoading}
-              onClick={() => void loadCapabilities(workspaceId || undefined)}
+              onClick={() => void loadCapabilities(workspaceId || undefined, agent)}
             >
               {capsLoading ? '检测中…' : '重新检测'}
             </button>
@@ -352,13 +462,38 @@ export default function AnalysisChatDialog() {
             </label>
             <label className="analysis-field">
               <span>目标 Agent</span>
-              <select id="analysis-agent" value={agent} onChange={(e) => setAgent(e.target.value)}>
+              <select
+                id="analysis-agent"
+                value={agent}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setAgent(next)
+                  void loadCapabilities(workspaceId || undefined, next)
+                }}
+              >
                 {Array.from(new Set([agent, ...AGENT_OPTIONS])).map((a) => (
                   <option key={a} value={a}>
                     {a}
                   </option>
                 ))}
               </select>
+            </label>
+            <label className="analysis-field">
+              <span>模型 ID（原样传给 --model，不自动切默认模型）</span>
+              <input
+                id="analysis-model"
+                type="text"
+                list="analysis-model-options"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder={caps?.models.ids[0] || '选择或填写模型 ID'}
+              />
+              <datalist id="analysis-model-options">
+                {(caps?.models.ids || []).map((id) => (
+                  <option key={id} value={id} />
+                ))}
+              </datalist>
+              {caps?.models.hint ? <span className="analysis-muted">{caps.models.hint}</span> : null}
             </label>
             <label className="analysis-field analysis-field-wide">
               <span>目标工作区（必须明确选择，不按当前目录推断）</span>
@@ -367,7 +502,7 @@ export default function AnalysisChatDialog() {
                 value={workspaceId}
                 onChange={(e) => {
                   setWorkspaceId(e.target.value)
-                  if (e.target.value) void loadCapabilities(e.target.value)
+                  if (e.target.value) void loadCapabilities(e.target.value, agent)
                 }}
               >
                 <option value="">请选择明确工作区</option>
@@ -391,14 +526,47 @@ export default function AnalysisChatDialog() {
             </label>
             <label className="analysis-field">
               <span>问题类型</span>
-              <input
+              <select
                 id="analysis-question-type"
-                type="text"
                 value={questionType}
-                onChange={(e) => setQuestionType(e.target.value)}
-                placeholder="耗时 / Token / 编排 / 重复劳动 / 综合复盘"
-              />
+                onChange={(e) => changeQuestionType(asQuestionType(e.target.value))}
+              >
+                {ANALYSIS_QUESTION_TYPES.map((q) => (
+                  <option key={q} value={q}>
+                    {q}
+                  </option>
+                ))}
+              </select>
             </label>
+            {questionType === '自定义问题' ? (
+              <label className="analysis-field analysis-field-wide">
+                <span>自定义问题（必填）</span>
+                <textarea
+                  id="analysis-question"
+                  rows={2}
+                  value={question}
+                  onChange={(e) => {
+                    const next = e.target.value
+                    setQuestion(next)
+                    setPrompt(buildQuestionPrompt('自定义问题', next, scopeLabel))
+                  }}
+                  placeholder="例如：为什么审查等待最久？"
+                />
+              </label>
+            ) : null}
+            {preparing ? <div className="analysis-muted">正在固定点击时版本并生成脱敏摘要…</div> : null}
+            {prepareError ? <div className="analysis-alert bad">固定点击时版本失败：{prepareError}</div> : null}
+            {prepared ? (
+              <div className="analysis-field analysis-field-wide">
+                <span>点击时固定版本</span>
+                <input
+                  id="analysis-frozen-version"
+                  type="text"
+                  readOnly
+                  value={`${prepared.snapshotId} rev ${prepared.revision} · 规则 ${prepared.versions.rulesVersion} · 数据版本 ${prepared.versions.dataVersion.slice(0, 8)}`}
+                />
+              </div>
+            ) : null}
             <label className="analysis-field analysis-field-wide">
               <span>脱敏摘要（不含密钥、绝对路径与原始会话正文）</span>
               <textarea
@@ -417,15 +585,67 @@ export default function AnalysisChatDialog() {
           <div className="analysis-usage-note">
             新分析对话独立计费，可能新增模型用量；原任务统计不变。提交只携带脱敏摘要与受限分析提示，不包含完整会话与密钥。
           </div>
+          <div className="analysis-confirm-card" id="analysis-first-use" aria-label="首次使用确认">
+            <div className="analysis-section-head">
+              <span>首次使用确认</span>
+              <span className="analysis-muted">确认后才创建新对话并只提交一次；可先取消</span>
+            </div>
+            <div className="analysis-meta-grid">
+              <div>
+                <span className="analysis-meta-key">范围</span>
+                <span className="analysis-meta-val">
+                  {scopeLabel || '未选择'}
+                  {prepared ? ` · ${prepared.snapshotId} rev ${prepared.revision}` : ''}
+                </span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">Agent</span>
+                <span className="analysis-meta-val">{agent || '未选择'}</span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">模型</span>
+                <span className="analysis-meta-val">{model || '未选择'}</span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">工作区</span>
+                <span className="analysis-meta-val">
+                  {workspaces.find((w) => w.id === workspaceId)?.name || workspaceId || '未选择'}
+                </span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">问题类型</span>
+                <span className="analysis-meta-val">
+                  {questionType}
+                  {questionType === '自定义问题' && question ? `：${question}` : ''}
+                </span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">可能消耗</span>
+                <span className="analysis-meta-val">新增独立分析 Token；原任务账单不变</span>
+              </div>
+            </div>
+            <div className="analysis-meta-key">脱敏摘要</div>
+            <pre id="analysis-confirm-summary" className="analysis-summary-preview">
+              {summary || '（待生成脱敏摘要）'}
+            </pre>
+          </div>
           <div className="analysis-actions">
             <button
               id="analysis-start"
               className="analysis-primary-btn"
               type="button"
-              disabled={busy}
+              disabled={busy || preparing || Boolean(prepareError)}
               onClick={() => void startAnalysis()}
             >
-              {busy ? '处理中…' : record && record.analysisId === analysisId ? '查看同一请求（不重发）' : '发起分析'}
+              {busy ? '处理中…' : record && record.analysisId === analysisId ? '查看同一请求（不重发）' : '确认并发起分析'}
+            </button>
+            <button
+              id="analysis-cancel"
+              className="analysis-secondary-btn"
+              type="button"
+              onClick={() => dashboardActions.closeAnalysis()}
+            >
+              取消
             </button>
             <button id="analysis-new" className="analysis-secondary-btn" type="button" onClick={startNewAnalysis}>
               新建分析
@@ -464,6 +684,45 @@ export default function AnalysisChatDialog() {
                 <span className="analysis-meta-key">目标</span>
                 <span className="analysis-meta-val">
                   {record.target.agent} · {record.target.workspaceName || '未定位工作区'} · {record.target.scopeLabel || '未标注范围'}
+                </span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">模型</span>
+                <span className="analysis-meta-val">{record.target.model || '未记录'}</span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">问题</span>
+                <span className="analysis-meta-val">
+                  {record.target.questionType || '未标注'}
+                  {record.target.question ? `：${record.target.question}` : ''}
+                </span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">固定版本</span>
+                <span className="analysis-meta-val">
+                  {record.scope.snapshotId
+                    ? `${record.scope.snapshotId} rev ${record.scope.revision} · ${record.scope.rulesVersion || '规则未知'} · 数据版本 ${(record.scope.dataVersion || '').slice(0, 8) || '未知'}`
+                    : '未绑定固定快照'}
+                </span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">版本状态</span>
+                <span className="analysis-meta-val">
+                  {record.snapshotStatus.state === 'available'
+                    ? '可用（沿用点击时版本）'
+                    : record.snapshotStatus.state === 'unavailable'
+                      ? `不可用：${record.snapshotStatus.hint || '旧版本已失效，请重新分析'}`
+                      : record.snapshotStatus.hint || '未绑定固定版本'}
+                </span>
+              </div>
+              <div>
+                <span className="analysis-meta-key">分析用量</span>
+                <span className="analysis-meta-val">
+                  {record.analysisUsage.status === 'known'
+                    ? `${fmtTok(record.analysisUsage.total)} Token（${record.analysisUsage.turns} 轮 · 独立核算，不计入原任务）`
+                    : record.analysisUsage.status === 'missing'
+                      ? '暂未找到该分析会话日志（保留关联）'
+                      : '未读取'}
                 </span>
               </div>
               <div>

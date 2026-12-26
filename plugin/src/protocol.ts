@@ -1180,6 +1180,88 @@ export type OverviewLoadInput = {
 
 // ── AI 分析对话：能力检测、单次提交、回执区分与复制回退 ─────────────────
 
+export const ANALYSIS_QUESTION_TYPES = ['综合复盘', '耗时', 'Token', '编排', '重复劳动', '自定义问题'] as const
+export type AnalysisQuestionType = (typeof ANALYSIS_QUESTION_TYPES)[number]
+
+/** 从详情页发起分析时冻结的对象范围；与快照版本一起写入分析关联，后续不随页面刷新变化。 */
+export type AnalysisScopeRef = {
+  kind: SnapshotScopeKind
+  label?: string | null
+  specKey?: string | null
+  runId?: string | null
+  taskId?: string | null
+  dispatchId?: string | null
+  entityKind?: EntityKind | null
+  botName?: string | null
+  projectKey?: string | null
+}
+
+export type AnalysisPrepareInput = {
+  scope: SnapshotScopeRequest
+  questionType?: string | null
+  question?: string | null
+  agent?: string | null
+  model?: string | null
+}
+
+export type AnalysisPrepareResult = {
+  analysisId: string
+  snapshotId: string
+  revision: number
+  versions: SnapshotVersions
+  scope: SnapshotResolvedScope
+  scopeLabel: string
+  asOf: string
+  asOfIso: string
+  timezone: string
+  questionType: AnalysisQuestionType
+  question: string | null
+  prompt: string
+  summary: string
+  missingCount: number
+  createdAt: string
+}
+
+export type AnalysisModelList = {
+  agent: string | null
+  ids: string[]
+  source: string
+  hint: string | null
+}
+
+export type AnalysisUsageSummary = {
+  status: 'unavailable' | 'missing' | 'known'
+  total: number
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  turns: number
+  model: string | null
+  provider: string | null
+  collectedAt: string | null
+  note: string
+}
+
+export type AnalysisFrozenScope = {
+  kind: SnapshotScopeKind | null
+  label: string | null
+  specKey: string | null
+  runId: string | null
+  taskId: string | null
+  dispatchId: string | null
+  snapshotId: string | null
+  revision: number | null
+  dataVersion: string | null
+  rulesVersion: string | null
+  asOfIso: string | null
+}
+
+export type AnalysisSnapshotStatus = {
+  state: 'not_bound' | 'available' | 'unavailable'
+  hint: string | null
+}
+
 export type AnalysisWorkspaceOption = {
   id: string
   name: string
@@ -1225,6 +1307,7 @@ export type AnalysisComponentsStatus = {
 
 export type AnalysisChatCapabilities = {
   checkedAt: string
+  models: AnalysisModelList
   host: {
     apiMajor: number
     apiMinor: number
@@ -1313,11 +1396,19 @@ export type AnalysisChatInput = {
   /** 同一分析对象重复点击必须复用；为空时由 Worker 生成。 */
   analysisId?: string | null
   agent: string
+  /** 所选模型 ID；必须显式提供并原样传给 `agent launch --model`，不静默改用默认模型。 */
+  model?: string | null
   workspaceId?: string | null
   prompt: string
   summary: string
   questionType?: string | null
+  /** 自定义问题或专项补充说明。 */
+  question?: string | null
   scopeLabel?: string | null
+  /** 点击时冻结的对象范围；与 snapshotId/revision 一起固定报告版本。 */
+  scope?: AnalysisScopeRef | null
+  snapshotId?: string | null
+  revision?: number | null
   focus?: boolean
 }
 
@@ -1335,13 +1426,20 @@ export type AnalysisChatRecord = {
   succeeded: boolean
   target: {
     agent: string
+    model: string | null
     workspaceId: string | null
     workspaceName: string | null
     worktreeSelector: string | null
     scopeLabel: string | null
     questionType: string | null
+    question: string | null
     focusRequested: boolean
   }
+  /** 点击时冻结的范围与快照版本，运行中报告沿用该版本。 */
+  scope: AnalysisFrozenScope
+  snapshotStatus: AnalysisSnapshotStatus
+  /** 独立核算的分析会话用量；不计入原任务、沟通列表或项目基准。 */
+  analysisUsage: AnalysisUsageSummary
   sessionId: string | null
   sessionAddress: string | null
   requestId: string | null
@@ -2254,8 +2352,12 @@ declare module 'orca' {
       input: Record<string, never> | undefined
       output: AnalysisComponentsStatus
     }
+    'analysis.prepare': {
+      input: AnalysisPrepareInput
+      output: AnalysisPrepareResult
+    }
     'analysis.chat.capabilities': {
-      input: { workspaceId?: string | null } | undefined
+      input: { workspaceId?: string | null; agent?: string | null } | undefined
       output: AnalysisChatCapabilities
     }
     'analysis.chat.start': { input: AnalysisChatInput; output: AnalysisChatRecord }

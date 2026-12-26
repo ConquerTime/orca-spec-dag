@@ -17,6 +17,7 @@ import type {
   CrossSpecEdge,
   DashboardPayload,
   EntityKind,
+  SnapshotScopeRequest,
   NavTargetInput,
   OverviewAttention,
   OverviewHint,
@@ -69,6 +70,12 @@ export type TimelineWaterfallEntry = {
   page: SnapshotPageInfo | null
 }
 
+/** 从需求/Run/任务/派发详情发起分析时携带的冻结前范围与问题类型。 */
+export type AnalysisEntryTarget = SnapshotScopeRequest & {
+  label?: string | null
+  questionType?: string | null
+}
+
 export type FocusRequest = {
   specKey: string
   nodeId?: string
@@ -98,6 +105,7 @@ export type DashboardState = {
   isEditorSurface: boolean
   settingsOpen: boolean
   analysisOpen: boolean
+  analysisTarget: AnalysisEntryTarget | null
 
   filter: FilterId
   search: string
@@ -167,6 +175,7 @@ const initialState: DashboardState = {
   isEditorSurface: false,
   settingsOpen: false,
   analysisOpen: false,
+  analysisTarget: null,
 
   filter: 'all',
   search: '',
@@ -984,7 +993,8 @@ async function boot(): Promise<void> {
       entityKind: dashboard?.entityKind || 'bot',
       botName: dashboard?.botName || null,
       projectKey: dashboard?.projectKey || null,
-      analysisOpen: previewData.analysisOpen === true
+      analysisOpen: previewData.analysisOpen === true,
+      analysisTarget: previewData.analysisTarget || null
     }
     if (previewData.steps) {
       patch.stepsPayload = previewData.steps
@@ -1372,8 +1382,8 @@ export const dashboardActions = {
     setState({ settingsOpen: false })
   },
 
-  openAnalysis() {
-    setState({ analysisOpen: true })
+  openAnalysis(target?: AnalysisEntryTarget | null) {
+    setState({ analysisOpen: true, analysisTarget: target || null })
   },
 
   closeAnalysis() {

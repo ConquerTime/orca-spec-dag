@@ -315,7 +315,7 @@ test('analysis chat blocks on host refusal, unexpected terminal, empty session I
       const cli = defaultCliRoute(c.overrides)
       const mounted = await mountAnalysisWorker({ env, cli: cli.runner, showAttempts: 1 })
       try {
-        const input = { analysisId: 'analysis-fail', agent: 'claude', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
+        const input = { analysisId: 'analysis-fail', agent: 'claude', model: 'claude-mock', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
         const record = await mounted.worker.request('analysis.chat.start', input)
         assert.equal(record.status, c.expectedStatus, c.name)
         assert.equal(record.error?.code, c.expectedCode, c.name)
@@ -375,6 +375,7 @@ test('analysis chat blocks when CLI, Skill, private index or workspace capabilit
       const record = await mounted.worker.request('analysis.chat.start', {
         analysisId: 'analysis-blocked',
         agent: 'claude',
+        model: 'claude-mock',
         workspaceId: 'wt-missing',
         prompt: '$analyze-task 分析',
         summary: '脱敏摘要：仅测试材料'
@@ -411,7 +412,7 @@ test('lost launch and send receipts stay unconfirmed; repeated and concurrent cl
       })
       const mounted = await mountAnalysisWorker({ env, cli: cli.runner })
       try {
-        const input = { analysisId: 'analysis-launch-lost', agent: 'claude', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
+        const input = { analysisId: 'analysis-launch-lost', agent: 'claude', model: 'claude-mock', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
         const record = await mounted.worker.request('analysis.chat.start', input)
         assert.equal(record.status, 'launch_unconfirmed')
         assert.equal(record.accepted, false)
@@ -449,7 +450,7 @@ test('lost launch and send receipts stay unconfirmed; repeated and concurrent cl
       })
       const mounted = await mountAnalysisWorker({ env, cli: cli.runner })
       try {
-        const input = { analysisId: 'analysis-send-lost', agent: 'claude', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
+        const input = { analysisId: 'analysis-send-lost', agent: 'claude', model: 'claude-mock', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
         const [record, concurrent] = await Promise.all([
           mounted.worker.request('analysis.chat.start', input),
           mounted.worker.request('analysis.chat.start', input)
@@ -492,6 +493,7 @@ test('lost launch and send receipts stay unconfirmed; repeated and concurrent cl
         const record = await mounted.worker.request('analysis.chat.start', {
           analysisId: 'analysis-send-refused',
           agent: 'claude',
+          model: 'claude-mock',
           workspaceId: 'wt-safe',
           prompt: '$analyze-task',
           summary: '脱敏摘要'
@@ -529,7 +531,7 @@ test('waiting for a receipt distinguishes accepted, unconfirmed and actual succe
     })
     const mounted = await mountAnalysisWorker({ env, cli: cli.runner })
     try {
-      const input = { analysisId: 'analysis-wait-1', agent: 'claude', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
+      const input = { analysisId: 'analysis-wait-1', agent: 'claude', model: 'claude-mock', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
       const started = await mounted.worker.request('analysis.chat.start', input)
       assert.equal(started.status, 'accepted')
       assert.equal(started.accepted, true)
@@ -582,6 +584,7 @@ test('waiting for a receipt distinguishes accepted, unconfirmed and actual succe
         await mountedFail.worker.request('analysis.chat.start', {
           analysisId: 'analysis-wait-fail',
           agent: 'claude',
+          model: 'claude-mock',
           workspaceId: 'wt-safe',
           prompt: '$analyze-task',
           summary: '脱敏摘要'
@@ -612,6 +615,7 @@ test('waiting for a receipt distinguishes accepted, unconfirmed and actual succe
         const started = await mountedLost.worker.request('analysis.chat.start', {
           analysisId: 'analysis-lost-wait',
           agent: 'claude',
+          model: 'claude-mock',
           workspaceId: 'wt-safe',
           prompt: '$analyze-task',
           summary: '脱敏摘要'
@@ -665,6 +669,7 @@ test('explicit recovery replays only the original operation or request ID and ne
         const started = await mounted.worker.request('analysis.chat.start', {
           analysisId: 'analysis-replay-send',
           agent: 'claude',
+          model: 'claude-mock',
           workspaceId: 'wt-safe',
           prompt: '$analyze-task',
           summary: '脱敏摘要'
@@ -719,7 +724,7 @@ test('explicit recovery replays only the original operation or request ID and ne
       })
       const mounted = await mountAnalysisWorker({ env, cli: cli.runner })
       try {
-        const input = { analysisId: 'analysis-replay-launch', agent: 'claude', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
+        const input = { analysisId: 'analysis-replay-launch', agent: 'claude', model: 'claude-mock', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
         const started = await mounted.worker.request('analysis.chat.start', input)
         assert.equal(started.status, 'launch_unconfirmed')
         assert.equal(launchCount, 1)
@@ -734,6 +739,7 @@ test('explicit recovery replays only the original operation or request ID and ne
         assert.equal(retryLaunch.args[retryLaunch.args.indexOf('--retry-launch') + 1], 'op-lost-1')
         assert.equal(retryLaunch.args.includes('--prompt'), false)
         assert.equal(retryLaunch.args[retryLaunch.args.indexOf('--worktree') + 1], 'id:wt-safe')
+        assert.equal(retryLaunch.args[retryLaunch.args.indexOf('--model') + 1], 'claude-mock')
         assert.equal(cli.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'send').length, 1)
 
         const again = await mounted.worker.request('analysis.chat.replay', { analysisId: 'analysis-replay-launch' })
@@ -761,7 +767,7 @@ test('explicit recovery replays only the original operation or request ID and ne
       })
       const mounted = await mountAnalysisWorker({ env, cli: cli.runner })
       try {
-        const input = { analysisId: 'analysis-no-replay', agent: 'claude', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
+        const input = { analysisId: 'analysis-no-replay', agent: 'claude', model: 'claude-mock', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
         const started = await mounted.worker.request('analysis.chat.start', input)
         assert.equal(started.status, 'launch_unconfirmed')
         assert.equal(started.retrySafe, false)
@@ -811,6 +817,7 @@ test('launch receipt pointing at a pre-existing worker session is rejected witho
       const record = await mounted.worker.request('analysis.chat.start', {
         analysisId: 'analysis-existing-session',
         agent: 'claude',
+        model: 'claude-mock',
         workspaceId: 'wt-safe',
         prompt: '$analyze-task',
         summary: '脱敏摘要'
@@ -841,7 +848,7 @@ test('persisted association survives worker restart: list shows the link and rep
     const firstCli = defaultCliRoute()
     const first = await mountAnalysisWorker({ env, cli: firstCli.runner, host })
     try {
-      const input = { analysisId: 'analysis-persist-1', agent: 'claude', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
+      const input = { analysisId: 'analysis-persist-1', agent: 'claude', model: 'claude-mock', workspaceId: 'wt-safe', prompt: '$analyze-task', summary: '脱敏摘要' }
       const started = await first.worker.request('analysis.chat.start', input)
       assert.equal(started.status, 'accepted')
     } finally {
@@ -860,6 +867,7 @@ test('persisted association survives worker restart: list shows the link and rep
       const again = await second.worker.request('analysis.chat.start', {
         analysisId: 'analysis-persist-1',
         agent: 'claude',
+        model: 'claude-mock',
         workspaceId: 'wt-safe',
         prompt: '$analyze-task',
         summary: '脱敏摘要'
@@ -883,6 +891,7 @@ test('starting analysis launches an empty chat in the chosen workspace, verifies
       const input = {
         analysisId: 'analysis-a-1',
         agent: 'claude',
+        model: 'claude-mock',
         workspaceId: 'wt-safe',
         prompt: '$analyze-task 分析这次交付',
         summary: '脱敏摘要：耗时 90 分钟，Token 170000。token sk-1234567890abcdefghij',

@@ -61,6 +61,7 @@ import {
 } from './sessions.ts'
 import { createAnalysisChatService, type AnalysisCliRunner } from './analysisChat.ts'
 import { analyzeComponents } from './analysisComponents.mjs'
+import { buildAnalysisSummaryText, buildDefaultAnalysisPrompt } from './analysisPrepare.ts'
 import { buildSnapshotReport } from './analysisReportService.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { buildCoordinatorWindows } from './coordinatorUsage.ts'
@@ -69,6 +70,7 @@ import { projectTimeline } from './timeline.ts'
 import { buildSnapshotData } from './snapshotCore.ts'
 import {
   initializeSnapshotIndex,
+  inspectSnapshotVersion,
   persistSnapshot,
   querySnapshot,
   rebuildSnapshotIndex,
@@ -83,7 +85,10 @@ import {
   projectSpecSteps
 } from './projection.ts'
 import {
+  ANALYSIS_QUESTION_TYPES,
   DEFAULT_SETTINGS,
+  type AnalysisPrepareResult,
+  type AnalysisUsageSummary,
   type CommunicationSession,
   type CoordinationItem,
   type DashboardPayload,
@@ -99,6 +104,10 @@ import {
   type SnapshotEvidenceTrustDecision,
   type SnapshotEvidenceTrustPort,
   type SnapshotEvidenceTrustRequest,
+  type SnapshotQueryResponse,
+  type SnapshotSummaryData,
+  type SnapshotTaskItem,
+  type SnapshotTasksData,
   type SpecStepsPayload,
   type SyncFreshness,
   type SyncPatchEvent,
@@ -313,7 +322,28 @@ export function createWorkerRuntime(
     pluginRoot: deps?.analysisPluginRoot,
     showAttempts: deps?.analysisShowAttempts,
     sleep: deps?.analysisSleep,
-    now: deps?.analysisNow
+    now: deps?.analysisNow,
+    snapshotLookup: (snapshotId, revision) => inspectSnapshotVersion(snapshotIndexDir, snapshotId, revision),
+    readUsage: async (sessionIds) => {
+      const collected = tailer.collectSessionUsage(sessionIds)
+      const out = new Map<string, AnalysisUsageSummary>()
+      for (const [sessionId, summary] of collected) {
+        out.set(sessionId, {
+          status: summary.status === 'known' ? 'known' : 'missing',
+          total: summary.bucket.total,
+          input: summary.bucket.input,
+          output: summary.bucket.output,
+          cacheRead: summary.bucket.cacheRead,
+          cacheWrite: summary.bucket.cacheWrite,
+          turns: summary.turns,
+          model: summary.model,
+          provider: summary.provider,
+          collectedAt: new Date().toISOString(),
+          note: ''
+        })
+      }
+      return out
+    }
   })
   const idleTeardownMs = deps?.idleTeardownMs ?? DEFAULT_IDLE_TEARDOWN_MS
   const watchDebounceMs = deps?.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
@@ -723,7 +753,9 @@ export function createWorkerRuntime(
       })
       specs = proj.specs
       coordinationItems = []
-      communicationSessions = proj.communicationSessions
+      // 分析会话独立核算，不进入“沟通中”列表或项目基准。
+      const analysisSessions = new Set(await analysisChat.sessionIds())
+      communicationSessions = proj.communicationSessions.filter((session) => !analysisSessions.has(session.sessionId))
       repoInfo = proj.repoInfo
     } else {
       const targetBot =
@@ -1697,6 +1729,57 @@ export function createWorkerRuntime(
 
   disposables.push(
     orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
+  )
+  disposables.push(
+    orca.panels.handle('analysis.prepare', async (input): Promise<AnalysisPrepareResult> => {
+      const scopeInput = input?.scope
+      if (!scopeInput || typeof scopeInput !== 'object') {
+        const err = new Error('缺少分析范围 scope') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const built = await resolveSnapshotContext(scopeInput)
+      const created = persistSnapshot(snapshotIndexDir, built)
+      const snapshotId = created.meta.snapshotId
+      const revision = created.meta.versions.revision
+      const [summaryResp, tasksResp] = await Promise.all([
+        querySnapshot(snapshotIndexDir, { snapshotId, revision, kind: 'summary' }),
+        querySnapshot(snapshotIndexDir, { snapshotId, revision, kind: 'tasks' })
+      ])
+      const summaryTyped = summaryResp as SnapshotQueryResponse<SnapshotSummaryData>
+      const tasksTyped = tasksResp as SnapshotQueryResponse<SnapshotTasksData>
+      const summaryData = summaryTyped.data
+      const tasksData = tasksTyped.data
+      const rawQuestionType = typeof input.questionType === 'string' ? input.questionType.trim() : ''
+      const questionType = (ANALYSIS_QUESTION_TYPES as readonly string[]).includes(rawQuestionType)
+        ? (rawQuestionType as AnalysisPrepareResult['questionType'])
+        : '综合复盘'
+      const rawQuestion = typeof input.question === 'string' && input.question.trim() ? input.question.trim().slice(0, 2000) : null
+      const tasks: SnapshotTaskItem[] = tasksData.tasks
+      const summary = buildAnalysisSummaryText({
+        meta: created.meta,
+        summary: summaryData,
+        tasks
+      })
+      const now = Date.now()
+      return {
+        analysisId: `analysis-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+        snapshotId,
+        revision,
+        versions: created.meta.versions,
+        scope: created.meta.scope,
+        scopeLabel: created.meta.scope.label,
+        asOf: created.meta.createdAt,
+        asOfIso: created.meta.asOfIso,
+        timezone: created.meta.tz,
+        questionType,
+        question: rawQuestion,
+        prompt: buildDefaultAnalysisPrompt(questionType, rawQuestion, created.meta.scope.label),
+        summary,
+        missingCount: summaryData.missingReasons.length,
+        createdAt: created.meta.createdAt
+      }
+    })
   )
   disposables.push(
     orca.panels.handle('analysis.components', async () => {
