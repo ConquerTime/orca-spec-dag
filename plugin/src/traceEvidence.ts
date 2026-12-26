@@ -1120,18 +1120,6 @@ export function extractEvidenceSnippet(opts: {
   }
 }
 
-export function verifyRequesterIdentity(
-  requesterSessionId: unknown,
-  grantSessionId: string | null | undefined
-): { ok: boolean; reason: string } {
-  const requester = typeof requesterSessionId === 'string' ? requesterSessionId.trim() : ''
-  if (!requester) return { ok: false, reason: 'identity_unknown' }
-  const grant = typeof grantSessionId === 'string' ? grantSessionId.trim() : ''
-  if (!grant) return { ok: false, reason: 'identity_not_bound' }
-  if (requester !== grant) return { ok: false, reason: 'identity_mismatch' }
-  return { ok: true, reason: 'verified' }
-}
-
 export function selectionMatchesBinding(opts: {
   binding: SnapshotEvidenceBindingRow
   selection: SnapshotEvidenceSelectionInput | null | undefined
@@ -1196,7 +1184,13 @@ export function buildTraceAnchorWindow(opts: {
   return { sessionId: null, start: filters.windowStart, end: filters.windowEnd, gap: null }
 }
 
-export function denialEvidenceData(ref: string, status: SnapshotEvidenceData['status'], reason: string, maxChars: number): SnapshotEvidenceData {
+export function denialEvidenceData(
+  ref: string,
+  status: SnapshotEvidenceData['status'],
+  reason: string,
+  maxChars: number,
+  gaps: SnapshotTraceGap[] = []
+): SnapshotEvidenceData {
   return {
     ref,
     status,
@@ -1205,7 +1199,7 @@ export function denialEvidenceData(ref: string, status: SnapshotEvidenceData['st
     snippet: null,
     known: null,
     binding: null,
-    gaps: [],
+    gaps,
     maxChars
   }
 }
@@ -1241,4 +1235,3 @@ export function evidenceDataForMeta(opts: {
     maxChars: opts.maxChars
   }
 }
-

@@ -38,22 +38,29 @@
 ### 脱敏工具与压缩证据（trace / evidence）
 
 - `snapshot.query` 新增 `kind: "trace"`：按调用 ID（Claude `tool_use.id` ↔ `tool_result.tool_use_id`，Codex `call_id`）配对往返时间；只有存在返回时给出事件点，未闭合调用只保留起点并标记缺口与 `missing`；错误与上下文压缩保留已知数值；模型活动仅在相邻记录且未跨越用户空闲时按估算生成并带 `confidence: "estimated"` 与 `basis`。工具只有在同一记录携带用量时才关联 `usageTurnId`，不按时间猜测。
-- `snapshot.create` 可绑定 `authorizedSessionId`（单独保存，不写入快照元数据或引用）。`trace` / `evidence` 请求必须携带匹配的 `requesterSessionId`（CLI `--requester`）；未绑定、不匹配或缺少身份时不返回追踪事件与片段，摘要、任务与逐轮用量查询保持原样。
-- 每条追踪事件携带不透明引用 `evidenceRef`，绑定快照版本、获准会话、对象、选区（派发/轮次/窗口）与来源版本（内容指纹）。`evidence` 请求校验身份、范围、选区与来源版本后，才只读回源读取必要的原始行，先脱敏（密钥、授权头、本机绝对路径）再裁剪到 `maxChars` 返回；索引本身不保存原始正文。
-- 伪造引用、跨快照/跨范围、选区不匹配或身份未知时明确拒绝且不返回片段；来源被追加、替换或删除后旧引用标记为失效/不可读，但已知事件数值、缺口与固定快照的摘要/任务/逐轮统计保持不变。
+- **授权边界（修正后）**：`snapshot.create` 不再接受/保存调用方声明的授权身份；可读私有索引中不保存任何明文授权 ID（旧的 `snapshot_grants` 表会在可写打开或重建时删除）。`trace` / `evidence` 是否可读只能由可信宿主或 Worker 侧注入的 `SnapshotEvidenceTrustPort` 核验：输入是宿主提供的调用上下文（`PanelRequestContext` 的 `panel.id/surface/contributionId`，来自面板输入字段不算）、快照 `snapshotId/revision/dataVersion/scope` 及查询目标；面板不能自行创建授权，索引中的引用/ID、`--requester`、`--analysis` 或任意来源日志根都不能建立信任。宿主无法核验（默认真实宿主、独立 CLI）时：`summary`/`tasks`/`turns` 继续可用；`trace` 返回 `access: "unverified"` 的空集合与 `host_verification_unavailable` 缺口；`evidence` 返回 `status: "denied"`、`snippet: null` 和同名缺口，不读取来源日志。
+- 每条追踪事件携带不透明引用 `evidenceRef`，绑定快照版本、获准会话、对象、选区（派发/轮次/窗口）与来源版本（内容指纹）。通过宿主信任核验的 `evidence` 请求还需校验快照范围、会话、选区与来源版本，才只读回源读取必要的原始行，先脱敏（密钥、授权头、本机绝对路径）再裁剪到 `maxChars` 返回；索引本身不保存原始正文。
+- 伪造引用、跨快照/跨范围、选区不匹配或身份未核验时明确拒绝且不返回片段；来源被追加、替换或删除后旧引用标记为失效/不可读，但已知事件数值、缺口与固定快照的摘要/任务/逐轮统计保持不变。
 - 追踪明细优先覆盖 Claude 与 Codex；Antigravity 与 OMP 仅保留基础用量统计，并在 `trace.gaps` 中标注 `provider_trace_unsupported`（含已知 Token 小计），不编造工具或压缩事件。
-- 只读 CLI 提供同结构的 `trace` 与 `evidence` 命令，支持 `--dispatch`、`--session`、`--turn`、`--kind`、`--around`、`--radius`、`--window-start`、`--window-end`、`--ref`、`--max-chars`、`--requester` 及来源根参数（`--orca-dir`、`--claude-root`、`--codex-root`）。模拟宿主 Worker 公共请求/响应与 CLI 输出逐字段一致。
+- 只读 CLI 提供同结构的 `trace` 与 `evidence` 命令，支持 `--dispatch`、`--session`、`--turn`、`--kind`、`--around`、`--radius`、`--window-start`、`--window-end`、`--ref`、`--max-chars`；`--requester`、`--analysis`、`--orca-dir`、`--claude-root`、`--codex-root` 仅为兼容保留，不建立信任也不读取来源日志。独立 CLI 与未注入信任端口的 Worker 返回一致的未核验/拒绝结构；受控可信模拟绑定下（测试注入 `evidenceTrust` 端口并由宿主测试调用者绑定面板）Worker 正例仍返回脱敏片段，其他面板被拒绝为 `caller_not_attested`。
+
+### 可复用范围与接口边界（供 #11 / #12 / #18 / #20）
+
+- **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览、历史回看与报告 Skill 可以直接复用，不应为它们扩大证据权限。
+- **受限追踪/证据**：统一通过 `snapshot.query` 的 `trace` / `evidence` 读取；范围先由快照固定（需求/Run/任务/派发 + 时间窗），再在范围内按派发、轮次、时间半径或选区收窄。证据引用不携带访问凭证，只绑定定位与版本；每次读取都重新校验宿主信任、快照版本、范围、选区与来源版本。
+- **宿主信任端口**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口，由 `WorkerRuntimeDeps.evidenceTrust` 在 Worker/宿主侧注入；面板载荷、`--requester`、`--analysis`、索引明文或日志根不得成为授权依据。真实 Orca 宿主尚无法证明调用方会话身份时保持未注入状态，继续拒绝正文并展示缺口，不新增自造密码协议。
+- **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 总览复用安全数值查询与现有快照范围；#20 历史回看遵循同一范围与版本校验，不通过可读索引导出证据正文。
 
 ```bash
 # 只读查询固定快照（summary / tasks / turns / trace / evidence；usage 为 turns 别名）
 node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --limit 100
 node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId>
-node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --requester <已获准会话> --turn <turnId> --radius 60 --kind tool,error,compaction
-node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --requester <已获准会话> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400 --orca-dir "<orcaAppData>" --claude-root "<claude日志根>" --codex-root "<codex日志根>"
+node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --turn <turnId> --radius 60 --kind tool,error,compaction
+node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400
 ```
 
-CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。`evidence` 的原生日志根默认继承用户目录，也可用 `--claude-root` / `--codex-root` 覆盖；日志来源始终只读。
+CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` 返回未核验空集合与缺口、`evidence` 拒绝正文；摘要、任务、逐轮用量保持可用。
 
 ## 本地校验命令
 

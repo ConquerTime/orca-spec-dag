@@ -10,10 +10,13 @@ import {
   PANEL_RESPONSE_BUDGET_BYTES,
   SNAPSHOT_RULES_VERSION,
   SNAPSHOT_SCHEMA_VERSION,
+  type SnapshotAccessCaller,
   type SnapshotCreateResponse,
   type SnapshotEvidenceBindingRow,
   type SnapshotEvidenceData,
   type SnapshotEvidenceSelectionInput,
+  type SnapshotEvidenceTrustDecision,
+  type SnapshotEvidenceTrustRequest,
   type SnapshotIndexStatus,
   type SnapshotMeta,
   type SnapshotPageInfo,
@@ -38,8 +41,7 @@ import {
   extractEvidenceSnippet,
   normalizeSnippetMaxChars,
   normalizeTraceFilters,
-  selectionMatchesBinding,
-  verifyRequesterIdentity
+  selectionMatchesBinding
 } from './traceEvidence.ts'
 
 const INDEX_FILENAME = 'specdag-index.sqlite'
@@ -153,12 +155,6 @@ function createSchema(db: SqliteDatabase): void {
 }
 
 const TRACE_SCHEMA_SQL = `
-  CREATE TABLE IF NOT EXISTS snapshot_grants (
-    snapshot_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    authorized_session_id TEXT NOT NULL,
-    PRIMARY KEY (snapshot_id, revision)
-  );
   CREATE TABLE IF NOT EXISTS snapshot_trace (
     snapshot_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
@@ -200,6 +196,8 @@ const TRACE_SCHEMA_SQL = `
 `
 
 function ensureTraceSchema(db: SqliteDatabase): void {
+  // Legacy versions stored caller-supplied grant IDs in the readable index; remove them.
+  db.exec('DROP TABLE IF EXISTS snapshot_grants;')
   db.exec(TRACE_SCHEMA_SQL)
 }
 
@@ -345,7 +343,6 @@ export function persistSnapshot(
     traceGaps?: SnapshotTraceGap[]
     evidence?: SnapshotEvidenceBindingRow[]
     traceSessions?: SnapshotTraceSessionRecord[]
-    authorizedSessionId?: string | null
   }
 ): SnapshotCreateResponse {
   const db = openWritable(indexDir)
@@ -410,17 +407,6 @@ export function persistSnapshot(
       built.turns.forEach((turn, ord) => {
         insertTurn.run(snapshotId, revision, ord, turn.dispatchId, turn.at, JSON.stringify(turn))
       })
-      const grant =
-        typeof built.authorizedSessionId === 'string' && built.authorizedSessionId.trim()
-          ? built.authorizedSessionId.trim().slice(0, 160)
-          : null
-      if (grant) {
-        db.prepare('INSERT OR REPLACE INTO snapshot_grants (snapshot_id, revision, authorized_session_id) VALUES (?, ?, ?)').run(
-          snapshotId,
-          revision,
-          grant
-        )
-      }
       const insertTrace = db.prepare(
         `INSERT INTO snapshot_trace (snapshot_id, revision, ord, session_id, dispatch_id, at, kind, payload_json)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -618,20 +604,60 @@ function paginateItems<T>(opts: {
   return response
 }
 
+export const HOST_VERIFICATION_MESSAGE =
+  '当前宿主无法核验调用方会话与授权范围；仅提供已脱敏摘要、任务与逐轮用量，不开放追踪与证据正文'
+
+const EMPTY_CALLER: SnapshotAccessCaller = { panelId: null, surface: null, contributionId: null }
+
 export type SnapshotQueryOptions = {
   /** Resolve raw session sources for restricted evidence reads; paths/content stay in memory. */
   readTraceSources?: (sessionIds: string[]) => Map<string, SessionTraceSource>
+  /** Host-attested caller context (from PanelRequestContext); never supplied by panel input. */
+  caller?: SnapshotAccessCaller
+  /** Trusted host/Worker-side verifier; absent means host cannot verify and body stays denied. */
+  verifyEvidenceAccess?: (request: SnapshotEvidenceTrustRequest) => Promise<SnapshotEvidenceTrustDecision> | SnapshotEvidenceTrustDecision
 }
 
-function readGrant(db: SqliteDatabase, snapshotId: string, revision: number): string | null {
+type TrustOutcome =
+  | { verified: true; method: string; reason: 'verified'; message: '' }
+  | { verified: false; method: null; reason: string; message: string }
+
+async function verifySnapshotAccess(
+  options: SnapshotQueryOptions | undefined,
+  meta: SnapshotMeta,
+  snapshotId: string,
+  revision: number,
+  target: SnapshotEvidenceTrustRequest['target']
+): Promise<TrustOutcome> {
+  if (!options?.verifyEvidenceAccess) {
+    return { verified: false, method: null, reason: 'host_verification_unavailable', message: HOST_VERIFICATION_MESSAGE }
+  }
   try {
-    const row = db
-      .prepare('SELECT authorized_session_id FROM snapshot_grants WHERE snapshot_id = ? AND revision = ?')
-      .get(snapshotId, revision)
-    const value = row ? String(row.authorized_session_id ?? '').trim() : ''
-    return value || null
+    const decision = await options.verifyEvidenceAccess({
+      operation: target.kind,
+      caller: options.caller ?? EMPTY_CALLER,
+      snapshot: {
+        snapshotId,
+        revision,
+        dataVersion: meta.versions.dataVersion,
+        scope: meta.scope
+      },
+      target
+    })
+    if (decision && decision.verified === true && typeof decision.method === 'string' && decision.method.trim()) {
+      return { verified: true, method: decision.method.trim(), reason: 'verified', message: '' }
+    }
+    if (decision && decision.verified === false && typeof decision.reason === 'string' && decision.reason.trim()) {
+      return {
+        verified: false,
+        method: null,
+        reason: decision.reason.trim(),
+        message: typeof decision.message === 'string' && decision.message.trim() ? decision.message.trim() : '宿主未确认调用方身份或授权范围'
+      }
+    }
+    return { verified: false, method: null, reason: 'trust_decision_invalid', message: '宿主身份核验回执无效，不开放追踪与证据正文' }
   } catch {
-    return null
+    return { verified: false, method: null, reason: 'trust_check_failed', message: '宿主身份核验失败，不开放追踪与证据正文' }
   }
 }
 
@@ -771,21 +797,12 @@ export async function querySnapshot(
         windowStart: input.windowStart,
         windowEnd: input.windowEnd
       })
-      const grant = readGrant(db, snapshotId, storedRevision)
-      const identity = verifyRequesterIdentity(input.requesterSessionId, grant)
-      if (!identity.ok) {
+      const trust = await verifySnapshotAccess(options, meta, snapshotId, storedRevision, { kind: 'trace', filters })
+      if (!trust.verified) {
         return paginateTrace({
           meta,
           events: [],
-          gaps: [
-            {
-              code: identity.reason,
-              message:
-                identity.reason === 'identity_not_bound'
-                  ? '该快照未绑定可验证的调用会话，仅开放摘要/任务/逐轮数据，不开放追踪与证据'
-                  : '调用会话身份未验证，不返回追踪或证据片段'
-            }
-          ],
+          gaps: [{ code: trust.reason, message: trust.message }],
           filters,
           access: 'unverified',
           input
@@ -853,10 +870,22 @@ export async function querySnapshot(
       const maxChars = normalizeSnippetMaxChars(input.maxChars)
       const ref = typeof input.ref === 'string' ? input.ref.trim() : ''
       if (!ref) throw snapshotError('invalid_params', '证据查询缺少引用 ref')
-      const grant = readGrant(db, snapshotId, storedRevision)
-      const identity = verifyRequesterIdentity(input.requesterSessionId, grant)
-      if (!identity.ok) {
-        return singleEvidenceResponse(meta, denialEvidenceData(ref, 'denied', identity.reason, maxChars))
+      const selection: SnapshotEvidenceSelectionInput = input.selection ?? {
+        dispatchId: input.dispatchId ?? null,
+        turnId: input.turnId ?? null,
+        windowStart: input.windowStart ?? null,
+        windowEnd: input.windowEnd ?? null
+      }
+      const trust = await verifySnapshotAccess(options, meta, snapshotId, storedRevision, {
+        kind: 'evidence',
+        ref,
+        selection
+      })
+      if (!trust.verified) {
+        return singleEvidenceResponse(
+          meta,
+          denialEvidenceData(ref, 'denied', trust.reason, maxChars, [{ code: trust.reason, message: trust.message }])
+        )
       }
       const binding = readStoredEvidenceBinding(db, snapshotId, storedRevision, ref)
       if (!binding) {
@@ -872,12 +901,6 @@ export async function querySnapshot(
       const sessions = readStoredTraceSessions(db, snapshotId, storedRevision)
       if (!sessions.some((s) => s.sessionId === binding.sessionId)) {
         return singleEvidenceResponse(meta, denialEvidenceData(ref, 'denied', 'cross_scope_session', maxChars))
-      }
-      const selection: SnapshotEvidenceSelectionInput = input.selection ?? {
-        dispatchId: input.dispatchId ?? null,
-        turnId: input.turnId ?? null,
-        windowStart: input.windowStart ?? null,
-        windowEnd: input.windowEnd ?? null
       }
       const match = selectionMatchesBinding({
         binding,
@@ -1004,7 +1027,7 @@ export function rebuildSnapshotIndex(indexDir: string): SnapshotRebuildOutput {
     db.exec('BEGIN IMMEDIATE')
     try {
       db.exec(
-        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_grants; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions;'
+        'DELETE FROM snapshot_turns; DELETE FROM snapshot_tasks; DELETE FROM snapshots; DELETE FROM snapshot_trace; DELETE FROM snapshot_trace_gaps; DELETE FROM snapshot_evidence; DELETE FROM snapshot_trace_sessions;'
       )
       db.prepare("UPDATE meta SET value = '0' WHERE key = 'snapshot_seq'").run()
       db.exec('COMMIT')

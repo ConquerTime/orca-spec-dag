@@ -1353,11 +1353,6 @@ export type SnapshotScopeRequest = {
   dispatchId?: string | null
   range?: TimelineRange
   timezone?: string | null
-  /**
-   * Verified analysis/caller session allowed to read trace metadata and evidence snippets
-   * bound to this snapshot. Stored separately from the snapshot meta and never returned in refs.
-   */
-  authorizedSessionId?: string | null
 }
 
 export type SnapshotCreateInput = SnapshotScopeRequest
@@ -1643,6 +1638,45 @@ export type SnapshotEvidenceData = {
   maxChars: number
 }
 
+/**
+ * Host-attested caller context for a panel/editor request. Comes from the host request
+ * context, never from panel input payloads.
+ */
+export type SnapshotAccessCaller = {
+  panelId: string | null
+  surface: 'panel' | 'editor' | null
+  contributionId: string | null
+}
+
+export type SnapshotEvidenceTrustTarget =
+  | { kind: 'trace'; filters: SnapshotTraceFilters }
+  | { kind: 'evidence'; ref: string; selection: SnapshotEvidenceSelectionInput }
+
+/**
+ * Verification input handed to a trusted host/Worker-side access port. The port attests that
+ * the caller may read restricted trace/evidence data for this snapshot scope. Panel input and
+ * index contents are never authority; when no trusted port is available the Worker denies body.
+ */
+export type SnapshotEvidenceTrustRequest = {
+  operation: 'trace' | 'evidence'
+  caller: SnapshotAccessCaller
+  snapshot: {
+    snapshotId: string
+    revision: number
+    dataVersion: string
+    scope: SnapshotResolvedScope
+  }
+  target: SnapshotEvidenceTrustTarget
+}
+
+export type SnapshotEvidenceTrustDecision =
+  | { verified: true; method: string; detail?: string }
+  | { verified: false; reason: string; message: string }
+
+export type SnapshotEvidenceTrustPort = {
+  verify(request: SnapshotEvidenceTrustRequest): SnapshotEvidenceTrustDecision | Promise<SnapshotEvidenceTrustDecision>
+}
+
 /** Stored in the private index only: structural locator + sanitized event metadata, never raw text. */
 export type SnapshotEvidenceBindingRow = {
   ref: string
@@ -1701,8 +1735,6 @@ export type SnapshotQueryInput = {
   limit?: number
   cursor?: string | null
   dispatchId?: string | null
-  /** Verified caller identity bound to the snapshot grant; required for trace/evidence reads. */
-  requesterSessionId?: string | null
   sessionId?: string | null
   turnId?: string | null
   kinds?: SnapshotTraceKind[] | null

@@ -92,7 +92,9 @@ import {
   type ProjectEntry,
   type ProjectsListResponse,
   type RunOption,
+  type SnapshotAccessCaller,
   type SnapshotCreateInput,
+  type SnapshotEvidenceTrustPort,
   type SpecStepsPayload,
   type SyncFreshness,
   type SyncPatchEvent,
@@ -130,6 +132,11 @@ export type WorkerRuntimeDeps = {
   analysisShowAttempts?: number
   analysisSleep?: (ms: number) => Promise<void>
   analysisNow?: () => number
+  /**
+   * Trusted host/Worker-side identity verifier for restricted trace/evidence reads.
+   * Real Orca hosts that cannot attest the caller leave this unset, so body stays denied.
+   */
+  evidenceTrust?: SnapshotEvidenceTrustPort | null
 }
 
 export type WorkerRuntimeController = {
@@ -1475,18 +1482,24 @@ export function createWorkerRuntime(
   disposables.push(
     orca.panels.handle('snapshot.create', async (input) => {
       const built = await resolveSnapshotContext(input)
-      return persistSnapshot(snapshotIndexDir, {
-        ...built,
-        authorizedSessionId: input.authorizedSessionId ?? null
-      })
+      // Authorization is never accepted from panel input or stored in the readable index.
+      return persistSnapshot(snapshotIndexDir, built)
     })
   )
+  const evidenceTrust = deps?.evidenceTrust ?? null
   disposables.push(
-    orca.panels.handle('snapshot.query', async (input) =>
-      querySnapshot(snapshotIndexDir, input, {
-        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
+    orca.panels.handle('snapshot.query', async (input, context) => {
+      const caller: SnapshotAccessCaller = {
+        panelId: context?.panel?.id ?? null,
+        surface: context?.panel?.surface ?? null,
+        contributionId: context?.panel?.contributionId ?? null
+      }
+      return querySnapshot(snapshotIndexDir, input, {
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds),
+        caller,
+        ...(evidenceTrust ? { verifyEvidenceAccess: (request) => evidenceTrust.verify(request) } : {})
       })
-    )
+    })
   )
   disposables.push(orca.panels.handle('snapshot.status', async () => snapshotIndexStatus(snapshotIndexDir)))
   disposables.push(orca.panels.handle('snapshot.initialize', async () => initializeSnapshotIndex(snapshotIndexDir)))

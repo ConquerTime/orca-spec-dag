@@ -10,9 +10,12 @@ import { createWorkerRuntime, type WorkerRuntimeController } from '../src/worker
 import type {
   SnapshotCreateInput,
   SnapshotEvidenceData,
+  SnapshotEvidenceTrustPort,
+  SnapshotEvidenceTrustRequest,
   SnapshotQueryInput,
   SnapshotQueryResponse,
   SnapshotSummaryData,
+  SnapshotTasksData,
   SnapshotTraceData,
   SnapshotTurnsData
 } from '../src/protocol.ts'
@@ -26,7 +29,7 @@ type SqliteDb = {
   }
   close(): void
 }
-type SqliteMod = { DatabaseSync: new (path: string) => SqliteDb }
+type SqliteMod = { DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => SqliteDb }
 
 function getSqlite(): SqliteMod | null {
   const get = process.getBuiltinModule
@@ -385,7 +388,35 @@ export function evidenceFixture(): EvidenceFixture | null {
   }
 }
 
-export async function mountEvidenceWorker(env: EvidenceFixture) {
+export type SimulatedHostTrust = {
+  port: SnapshotEvidenceTrustPort
+  calls: SnapshotEvidenceTrustRequest[]
+}
+
+/**
+ * Controlled trusted host simulation. The real host supplies such a port only after it can
+ * verify the caller; tests use an explicit host-attested panel binding to exercise positive paths.
+ */
+export function simulatedHostTrust(): SimulatedHostTrust {
+  const calls: SnapshotEvidenceTrustRequest[] = []
+  const port: SnapshotEvidenceTrustPort = {
+    verify(request) {
+      calls.push(request)
+      const caller = request.caller
+      if (caller.panelId !== 'test-panel' || caller.surface !== 'panel' || caller.contributionId !== 'panel') {
+        return { verified: false, reason: 'caller_not_attested', message: '宿主未证实该调用方属于获准分析会话' }
+      }
+      return { verified: true, method: 'simulated-host-binding' }
+    }
+  }
+  return { port, calls }
+}
+
+export type MountEvidenceOptions = {
+  evidenceTrust?: SnapshotEvidenceTrustPort | null
+}
+
+export async function mountEvidenceWorker(env: EvidenceFixture, options?: MountEvidenceOptions) {
   const runtimeHolder: { current: WorkerRuntimeController | null } = { current: null }
   const host = mockHost({
     capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write', 'agent:read'],
@@ -408,6 +439,7 @@ export async function mountEvidenceWorker(env: EvidenceFixture) {
           ompBase: env.ompBase
         },
         gitRunner: async () => 'abc1234',
+        evidenceTrust: options?.evidenceTrust ?? null,
         watchDebounceMs: 40,
         idleTeardownMs: 40
       })
@@ -424,13 +456,13 @@ export async function mountEvidenceWorker(env: EvidenceFixture) {
 test('trace query pairs tool round trips by call ID, marks estimates, and only links usage with evidence', async () => {
   const env = evidenceFixture()
   if (!env) return
-  const mounted = await mountEvidenceWorker(env)
+  const trust = simulatedHostTrust()
+  const mounted = await mountEvidenceWorker(env, { evidenceTrust: trust.port })
   try {
     const createInput: SnapshotCreateInput = {
       kind: 'run',
       runId: 'run_r1',
-      timezone: 'Asia/Shanghai',
-      authorizedSessionId: 'analysis-1'
+      timezone: 'Asia/Shanghai'
     }
     const created = await mounted.worker.request('snapshot.create', createInput)
     const snapshotId = created.meta.snapshotId
@@ -439,8 +471,7 @@ test('trace query pairs tool round trips by call ID, marks estimates, and only l
     const traceInput: SnapshotQueryInput = {
       snapshotId,
       revision,
-      kind: 'trace',
-      requesterSessionId: 'analysis-1'
+      kind: 'trace'
     }
     const trace = (await mounted.worker.request('snapshot.query', traceInput)) as SnapshotQueryResponse<SnapshotTraceData>
     assert.equal(trace.kind, 'trace')
@@ -559,11 +590,12 @@ test('trace query pairs tool round trips by call ID, marks estimates, and only l
       snapshotId,
       revision,
       kind: 'trace',
-      requesterSessionId: 'analysis-1',
       kinds: ['compaction']
     })) as SnapshotQueryResponse<SnapshotTraceData>
     assert.ok(onlyCompaction.data.events.length >= 2)
     assert.ok(onlyCompaction.data.events.every((e) => e.kind === 'compaction'))
+    assert.ok(trust.calls.length > 0)
+    assert.ok(trust.calls.every((c) => c.caller.panelId === 'test-panel' && c.snapshot.snapshotId === snapshotId))
 
     // Index bytes never contain secrets, absolute paths, or raw tool bodies.
     const rawIndex = readFileSync(join(env.indexDir, 'specdag-index.sqlite'), 'utf8')
@@ -580,13 +612,13 @@ test('trace query pairs tool round trips by call ID, marks estimates, and only l
 test('evidence refs bind identity, scope, selection and source version; snippets are redacted and never leak on denial or expiry', async () => {
   const env = evidenceFixture()
   if (!env) return
-  const mounted = await mountEvidenceWorker(env)
+  const trust = simulatedHostTrust()
+  const mounted = await mountEvidenceWorker(env, { evidenceTrust: trust.port })
   try {
     const created = await mounted.worker.request('snapshot.create', {
       kind: 'run',
       runId: 'run_r1',
-      timezone: 'Asia/Shanghai',
-      authorizedSessionId: 'analysis-1'
+      timezone: 'Asia/Shanghai'
     } satisfies SnapshotCreateInput)
     const snapshotId = created.meta.snapshotId
     const revision = created.meta.versions.revision
@@ -594,8 +626,7 @@ test('evidence refs bind identity, scope, selection and source version; snippets
     const trace = (await mounted.worker.request('snapshot.query', {
       snapshotId,
       revision,
-      kind: 'trace',
-      requesterSessionId: 'analysis-1'
+      kind: 'trace'
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotTraceData>
     const claudePair = trace.data.events.find(
       (e) => e.provider === 'claude' && e.callId === 'toolu_pair' && e.state === 'paired'
@@ -625,7 +656,6 @@ test('evidence refs bind identity, scope, selection and source version; snippets
       revision,
       kind: 'evidence',
       ref: claudePair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
       selection: { dispatchId: 'ctx_claude' },
       maxChars: 1000
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
@@ -656,7 +686,6 @@ test('evidence refs bind identity, scope, selection and source version; snippets
       revision,
       kind: 'evidence',
       ref: codexPair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
       selection: { dispatchId: 'ctx_codex' },
       maxChars: 200
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
@@ -672,7 +701,6 @@ test('evidence refs bind identity, scope, selection and source version; snippets
       revision,
       kind: 'evidence',
       ref: claudePair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
       selection: { dispatchId: 'ctx_claude' },
       maxChars: 60
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
@@ -683,23 +711,13 @@ test('evidence refs bind identity, scope, selection and source version; snippets
       assert.equal(JSON.stringify(tiny).includes(forbidden), false)
     }
 
-    // Unidentified / mismatched identity requests return no snippet.
+    // Selection mismatch and forged refs return no snippet even under a trusted host binding.
     const denyInputs: SnapshotQueryInput[] = [
-      { snapshotId, revision, kind: 'evidence', ref: claudePair.evidenceRef!, selection: { dispatchId: 'ctx_claude' } },
       {
         snapshotId,
         revision,
         kind: 'evidence',
         ref: claudePair.evidenceRef!,
-        requesterSessionId: 'analysis-other',
-        selection: { dispatchId: 'ctx_claude' }
-      },
-      {
-        snapshotId,
-        revision,
-        kind: 'evidence',
-        ref: claudePair.evidenceRef!,
-        requesterSessionId: 'analysis-1',
         selection: { dispatchId: 'ctx_codex' }
       },
       {
@@ -707,7 +725,6 @@ test('evidence refs bind identity, scope, selection and source version; snippets
         revision,
         kind: 'evidence',
         ref: `${claudePair.evidenceRef!.slice(0, -1)}0`,
-        requesterSessionId: 'analysis-1',
         selection: { dispatchId: 'ctx_claude' }
       }
     ]
@@ -721,47 +738,63 @@ test('evidence refs bind identity, scope, selection and source version; snippets
       }
     }
 
-    // Grant record is required: a snapshot without a bound requester session denies snippets and trace.
-    const noGrantSnap = await mounted.worker.request('snapshot.create', {
+    // A panel not attested by the trusted host cannot read body or trace, even if it created a
+    // snapshot and submits legacy self-reported requester/analysis IDs.
+    const untrustedCreate = {
       kind: 'run',
       runId: 'run_r1',
-      timezone: 'Asia/Shanghai'
-    } satisfies SnapshotCreateInput)
-    const noGrantEvidence = (await mounted.worker.request('snapshot.query', {
-      snapshotId: noGrantSnap.meta.snapshotId,
-      revision: noGrantSnap.meta.versions.revision,
-      kind: 'evidence',
-      ref: claudePair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
-      selection: { dispatchId: 'ctx_claude' }
-    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
-    assert.equal(noGrantEvidence.data.status, 'denied')
-    assert.equal(noGrantEvidence.data.reason, 'identity_not_bound')
-    assert.equal(noGrantEvidence.data.snippet, null)
-    const noGrantTrace = (await mounted.worker.request('snapshot.query', {
-      snapshotId: noGrantSnap.meta.snapshotId,
-      revision: noGrantSnap.meta.versions.revision,
-      kind: 'trace',
-      requesterSessionId: 'analysis-1'
-    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotTraceData>
-    assert.equal(noGrantTrace.data.access, 'unverified')
-    assert.equal(noGrantTrace.data.events.length, 0)
-    assert.ok(noGrantTrace.data.gaps.some((g) => g.code === 'identity_not_bound'))
+      timezone: 'Asia/Shanghai',
+      authorizedSessionId: 'analysis-1'
+    } as unknown as SnapshotCreateInput
+    const untrustedSnap = await mounted.worker.request('snapshot.create', untrustedCreate, {
+      panel: 'untrusted-panel'
+    })
+    const untrustedEvidence = (await mounted.worker.request(
+      'snapshot.query',
+      withLegacyAuth(
+        {
+          snapshotId: untrustedSnap.meta.snapshotId,
+          revision: untrustedSnap.meta.versions.revision,
+          kind: 'evidence',
+          ref: claudePair.evidenceRef!,
+          selection: { dispatchId: 'ctx_claude' }
+        },
+        { requesterSessionId: 'analysis-1', analysisId: 'analysis-1' }
+      ),
+      { panel: 'untrusted-panel' }
+    )) as SnapshotQueryResponse<SnapshotEvidenceData>
+    assert.equal(untrustedEvidence.data.status, 'denied')
+    assert.equal(untrustedEvidence.data.reason, 'caller_not_attested')
+    assert.equal(untrustedEvidence.data.snippet, null)
+    assert.ok(untrustedEvidence.data.gaps.some((g) => g.code === 'caller_not_attested'))
+    const untrustedTrace = (await mounted.worker.request(
+      'snapshot.query',
+      withLegacyAuth(
+        {
+          snapshotId: untrustedSnap.meta.snapshotId,
+          revision: untrustedSnap.meta.versions.revision,
+          kind: 'trace'
+        },
+        { requesterSessionId: 'analysis-1', analysisId: 'analysis-1' }
+      ),
+      { panel: 'untrusted-panel' }
+    )) as SnapshotQueryResponse<SnapshotTraceData>
+    assert.equal(untrustedTrace.data.access, 'unverified')
+    assert.equal(untrustedTrace.data.events.length, 0)
+    assert.ok(untrustedTrace.data.gaps.some((g) => g.code === 'caller_not_attested'))
 
     // Cross-scope snapshot: the other snapshot does not contain this ref at all.
     const otherSnap = await mounted.worker.request('snapshot.create', {
       kind: 'dispatch',
       runId: 'run_r1',
       dispatchId: 'ctx_codex',
-      timezone: 'Asia/Shanghai',
-      authorizedSessionId: 'analysis-1'
+      timezone: 'Asia/Shanghai'
     } satisfies SnapshotCreateInput)
     const crossScope = (await mounted.worker.request('snapshot.query', {
       snapshotId: otherSnap.meta.snapshotId,
       revision: otherSnap.meta.versions.revision,
       kind: 'evidence',
       ref: claudePair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
       selection: { dispatchId: 'ctx_claude' }
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
     assert.equal(crossScope.data.status, 'not_found')
@@ -788,7 +821,6 @@ test('evidence refs bind identity, scope, selection and source version; snippets
       revision,
       kind: 'evidence',
       ref: claudePair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
       selection: { dispatchId: 'ctx_claude' },
       maxChars: 120
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
@@ -820,7 +852,6 @@ test('evidence refs bind identity, scope, selection and source version; snippets
       revision,
       kind: 'evidence',
       ref: claudePair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
       selection: { dispatchId: 'ctx_claude' },
       maxChars: 120
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
@@ -832,8 +863,7 @@ test('evidence refs bind identity, scope, selection and source version; snippets
     const traceAfterDelete = (await mounted.worker.request('snapshot.query', {
       snapshotId,
       revision,
-      kind: 'trace',
-      requesterSessionId: 'analysis-1'
+      kind: 'trace'
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotTraceData>
     assert.ok(traceAfterDelete.data.events.some((e) => e.callId === 'toolu_pair' && e.durationSec === 15))
     const summaryAfterDelete = (await mounted.worker.request('snapshot.query', {
@@ -847,14 +877,12 @@ test('evidence refs bind identity, scope, selection and source version; snippets
     const afterDeleteSnap = await mounted.worker.request('snapshot.create', {
       kind: 'run',
       runId: 'run_r1',
-      timezone: 'Asia/Shanghai',
-      authorizedSessionId: 'analysis-1'
+      timezone: 'Asia/Shanghai'
     } satisfies SnapshotCreateInput)
     const afterDeleteTrace = (await mounted.worker.request('snapshot.query', {
       snapshotId: afterDeleteSnap.meta.snapshotId,
       revision: afterDeleteSnap.meta.versions.revision,
-      kind: 'trace',
-      requesterSessionId: 'analysis-1'
+      kind: 'trace'
     } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotTraceData>
     assert.equal(
       afterDeleteTrace.data.events.some((e) => e.sessionId === 'sid-claude'),
@@ -877,59 +905,138 @@ test('evidence refs bind identity, scope, selection and source version; snippets
   }
 })
 
-test('read-only CLI trace and evidence match panel RPC byte-for-byte for allowed, denied and expired cases', async () => {
+/** Simulates a caller payload that still carries legacy self-reported authorization fields. */
+function withLegacyAuth<T extends object>(input: T, fields: Record<string, unknown>): SnapshotQueryInput {
+  return { ...input, ...fields } as unknown as SnapshotQueryInput
+}
+
+test('unverified host cannot mint evidence authorization from self-reported IDs, analysis IDs, readable index or arbitrary log roots', async () => {
   const env = evidenceFixture()
   if (!env) return
   const mounted = await mountEvidenceWorker(env)
   try {
-    const created = await mounted.worker.request('snapshot.create', {
+    const legacyCreate = {
       kind: 'run',
       runId: 'run_r1',
       timezone: 'Asia/Shanghai',
       authorizedSessionId: 'analysis-1'
-    } satisfies SnapshotCreateInput)
+    } as unknown as SnapshotCreateInput
+    const created = await mounted.worker.request('snapshot.create', legacyCreate)
     const snapshotId = created.meta.snapshotId
     const revision = created.meta.versions.revision
-    const rootFlags = [
+
+    // The readable private index must never store a plaintext granted session ID.
+    const rawIndex = readFileSync(join(env.indexDir, 'specdag-index.sqlite'), 'utf8')
+    assert.equal(rawIndex.includes('analysis-1'), false, 'index must not persist plaintext authorization IDs')
+
+    const sqlite = getSqlite()
+    assert.ok(sqlite)
+    const db = new sqlite.DatabaseSync(join(env.indexDir, 'specdag-index.sqlite'), { readOnly: true })
+    let ref = ''
+    try {
+      const row = db
+        .prepare('SELECT ref FROM snapshot_evidence WHERE snapshot_id = ? AND revision = ? ORDER BY rowid ASC LIMIT 1')
+        .get(snapshotId, revision)
+      assert.ok(row)
+      ref = String(row.ref)
+    } finally {
+      db.close()
+    }
+    assert.ok(ref)
+
+    // Trace remains unverified without host attestation, even when the caller submits matching IDs.
+    const trace = (await mounted.worker.request(
+      'snapshot.query',
+      withLegacyAuth(
+        { snapshotId, revision, kind: 'trace' },
+        { requesterSessionId: 'analysis-1', analysisId: 'analysis-1' }
+      )
+    )) as SnapshotQueryResponse<SnapshotTraceData>
+    assert.equal(trace.data.access, 'unverified')
+    assert.equal(trace.data.events.length, 0)
+    assert.ok(trace.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+
+    // Evidence body is refused even with matching requester ID, analysis ID, ref and selection.
+    const evidence = (await mounted.worker.request(
+      'snapshot.query',
+      withLegacyAuth(
+        {
+          snapshotId,
+          revision,
+          kind: 'evidence',
+          ref,
+          selection: { dispatchId: 'ctx_claude' },
+          maxChars: 1000
+        },
+        { requesterSessionId: 'analysis-1', analysisId: 'analysis-1' }
+      )
+    )) as SnapshotQueryResponse<SnapshotEvidenceData>
+    assert.equal(evidence.data.status, 'denied')
+    assert.equal(evidence.data.available, false)
+    assert.equal(evidence.data.snippet, null)
+    assert.equal(evidence.data.reason, 'host_verification_unavailable')
+    assert.ok(evidence.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    for (const forbidden of [SECRET, TOKEN, LOCAL_PATH, CLAUDE_OUTPUT_BODY]) {
+      assert.equal(JSON.stringify(evidence).includes(forbidden), false)
+    }
+
+    // Safe sanitized numeric queries keep working without host identity verification.
+    const summary = (await mounted.worker.request('snapshot.query', {
+      snapshotId,
+      revision,
+      kind: 'summary'
+    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotSummaryData>
+    assert.equal(summary.data.tokens.workerTotal, 4800 + 1070 + 420 + 265)
+    const tasks = (await mounted.worker.request('snapshot.query', {
+      snapshotId,
+      revision,
+      kind: 'tasks'
+    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotTasksData>
+    assert.equal(tasks.data.tasks.length, 4)
+    const turns = (await mounted.worker.request('snapshot.query', {
+      snapshotId,
+      revision,
+      kind: 'turns'
+    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotTurnsData>
+    assert.ok(turns.data.turns.length > 0)
+
+    // CLI cannot self-authorize with --requester / --analysis, readable index refs or supplied roots.
+    const cliEvidence = await runCli([
+      'evidence',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      snapshotId,
+      '--revision',
+      String(revision),
+      '--ref',
+      ref,
+      '--requester',
+      'analysis-1',
+      '--analysis',
+      'analysis-1',
+      '--dispatch',
+      'ctx_claude',
+      '--max-chars',
+      '1000',
       '--orca-dir',
       env.orcaDir,
       '--claude-root',
       env.claudeDir,
       '--codex-root',
       env.codexBase
-    ]
-
-    // Full trace query parity.
-    const traceInput: SnapshotQueryInput = { snapshotId, revision, kind: 'trace', requesterSessionId: 'analysis-1' }
-    const panelTrace = await mounted.worker.request('snapshot.query', traceInput)
-    const cliTrace = await runCli(['trace', '--index-dir', env.indexDir, '--snapshot', snapshotId, '--revision', String(revision), '--requester', 'analysis-1'])
-    assert.equal(cliTrace.code, 0, cliTrace.stderr || cliTrace.stdout)
-    assert.deepEqual(JSON.parse(cliTrace.stdout), panelTrace)
-
-    // Trace anchored near a suspicious turn: only nearby Claude tool/error events, no far compaction.
-    const turns = (await mounted.worker.request('snapshot.query', {
-      snapshotId,
-      revision,
-      kind: 'turns',
-      dispatchId: 'ctx_claude'
-    } satisfies SnapshotQueryInput)) as SnapshotQueryResponse<SnapshotTurnsData>
-    const turn = turns.data.turns.find((t) => t.at === env.at(9, 15, 5))
-    assert.ok(turn)
-    const anchorInput: SnapshotQueryInput = {
-      snapshotId,
-      revision,
-      kind: 'trace',
-      requesterSessionId: 'analysis-1',
-      turnId: turn.turnId,
-      radiusSec: 30,
-      limit: 2
+    ])
+    assert.equal(cliEvidence.code, 0, cliEvidence.stderr || cliEvidence.stdout)
+    const cliEvidenceJson = JSON.parse(cliEvidence.stdout) as SnapshotQueryResponse<SnapshotEvidenceData>
+    assert.equal(cliEvidenceJson.data.status, 'denied')
+    assert.equal(cliEvidenceJson.data.available, false)
+    assert.equal(cliEvidenceJson.data.snippet, null)
+    assert.equal(cliEvidenceJson.data.reason, 'host_verification_unavailable')
+    for (const forbidden of [SECRET, TOKEN, LOCAL_PATH, CLAUDE_OUTPUT_BODY]) {
+      assert.equal(cliEvidence.stdout.includes(forbidden), false)
     }
-    const panelAnchor = (await mounted.worker.request('snapshot.query', anchorInput)) as SnapshotQueryResponse<SnapshotTraceData>
-    assert.ok(panelAnchor.data.events.length > 0)
-    assert.ok(panelAnchor.data.events.every((e) => e.provider === 'claude'))
-    assert.equal(panelAnchor.data.events.some((e) => e.kind === 'compaction'), false)
-    assert.ok(panelAnchor.page.hasMore || panelAnchor.page.total <= 2)
-    const cliAnchor = await runCli([
+
+    const cliTrace = await runCli([
       'trace',
       '--index-dir',
       env.indexDir,
@@ -939,59 +1046,109 @@ test('read-only CLI trace and evidence match panel RPC byte-for-byte for allowed
       String(revision),
       '--requester',
       'analysis-1',
-      '--turn',
-      turn.turnId,
-      '--radius',
-      '30',
+      '--analysis',
+      'analysis-1'
+    ])
+    assert.equal(cliTrace.code, 0, cliTrace.stderr || cliTrace.stdout)
+    const cliTraceJson = JSON.parse(cliTrace.stdout) as SnapshotQueryResponse<SnapshotTraceData>
+    assert.equal(cliTraceJson.data.access, 'unverified')
+    assert.equal(cliTraceJson.data.events.length, 0)
+    assert.ok(cliTraceJson.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+
+    const cliSummary = await runCli([
+      'summary',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      snapshotId,
+      '--revision',
+      String(revision)
+    ])
+    assert.equal(cliSummary.code, 0, cliSummary.stderr || cliSummary.stdout)
+    assert.deepEqual(JSON.parse(cliSummary.stdout), summary)
+  } finally {
+    await mounted.worker.deactivate()
+    mounted.runtimeHolder.current?.dispose()
+    rmSync(env.root, { recursive: true, force: true })
+  }
+})
+
+test('read-only CLI trace and evidence match unverified worker RPC without trusting self-reported IDs or log roots', async () => {
+  const env = evidenceFixture()
+  if (!env) return
+  const mounted = await mountEvidenceWorker(env)
+  try {
+    const created = await mounted.worker.request('snapshot.create', {
+      kind: 'run',
+      runId: 'run_r1',
+      timezone: 'Asia/Shanghai'
+    } satisfies SnapshotCreateInput)
+    const snapshotId = created.meta.snapshotId
+    const revision = created.meta.versions.revision
+    const rootFlags = ['--orca-dir', env.orcaDir, '--claude-root', env.claudeDir, '--codex-root', env.codexBase]
+
+    const sqlite = getSqlite()
+    assert.ok(sqlite)
+    const db = new sqlite.DatabaseSync(join(env.indexDir, 'specdag-index.sqlite'), { readOnly: true })
+    let ref = ''
+    try {
+      const row = db
+        .prepare('SELECT ref FROM snapshot_evidence WHERE snapshot_id = ? AND revision = ? ORDER BY rowid ASC LIMIT 1')
+        .get(snapshotId, revision)
+      assert.ok(row)
+      ref = String(row.ref)
+    } finally {
+      db.close()
+    }
+    assert.ok(ref)
+
+    // Trace parity with filters and pagination: both sides stay unverified and return no events.
+    const traceInput = withLegacyAuth(
+      { snapshotId, revision, kind: 'trace', dispatchId: 'ctx_claude', kinds: ['tool', 'error'], limit: 2 },
+      { requesterSessionId: 'analysis-1', analysisId: 'analysis-1' }
+    )
+    const panelTrace = (await mounted.worker.request('snapshot.query', traceInput)) as SnapshotQueryResponse<SnapshotTraceData>
+    assert.equal(panelTrace.data.access, 'unverified')
+    assert.equal(panelTrace.data.events.length, 0)
+    assert.ok(panelTrace.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    const cliTrace = await runCli([
+      'trace',
+      '--index-dir',
+      env.indexDir,
+      '--snapshot',
+      snapshotId,
+      '--revision',
+      String(revision),
+      '--requester',
+      'analysis-1',
+      '--analysis',
+      'analysis-1',
+      '--dispatch',
+      'ctx_claude',
+      '--kind',
+      'tool,error',
       '--limit',
       '2'
     ])
-    assert.equal(cliAnchor.code, 0, cliAnchor.stderr || cliAnchor.stdout)
-    assert.deepEqual(JSON.parse(cliAnchor.stdout), panelAnchor)
-    if (panelAnchor.page.nextCursor) {
-      const panelPage2 = await mounted.worker.request('snapshot.query', {
-        ...anchorInput,
-        cursor: panelAnchor.page.nextCursor
-      })
-      const cliPage2 = await runCli([
-        'trace',
-        '--index-dir',
-        env.indexDir,
-        '--snapshot',
+    assert.equal(cliTrace.code, 0, cliTrace.stderr || cliTrace.stdout)
+    assert.deepEqual(JSON.parse(cliTrace.stdout), panelTrace)
+
+    // Evidence parity: both refuse body with a clear gap even when given valid refs and source roots.
+    const evInput = withLegacyAuth(
+      {
         snapshotId,
-        '--revision',
-        String(revision),
-        '--requester',
-        'analysis-1',
-        '--turn',
-        turn.turnId,
-        '--radius',
-        '30',
-        '--limit',
-        '2',
-        '--cursor',
-        panelAnchor.page.nextCursor
-      ])
-      assert.equal(cliPage2.code, 0)
-      assert.deepEqual(JSON.parse(cliPage2.stdout), panelPage2)
-    }
-
-    const claudePair = (panelTrace as SnapshotQueryResponse<SnapshotTraceData>).data.events.find(
-      (e) => e.provider === 'claude' && e.callId === 'toolu_pair'
-    )!
-    assert.ok(claudePair.evidenceRef)
-
-    // Evidence success parity (snippet content identical, redacted, clipped).
-    const evInput: SnapshotQueryInput = {
-      snapshotId,
-      revision,
-      kind: 'evidence',
-      ref: claudePair.evidenceRef!,
-      requesterSessionId: 'analysis-1',
-      selection: { dispatchId: 'ctx_claude' },
-      maxChars: 1000
-    }
-    const panelEv = await mounted.worker.request('snapshot.query', evInput)
+        revision,
+        kind: 'evidence',
+        ref,
+        selection: { dispatchId: 'ctx_claude' },
+        maxChars: 1000
+      },
+      { requesterSessionId: 'analysis-1', analysisId: 'analysis-1' }
+    )
+    const panelEv = (await mounted.worker.request('snapshot.query', evInput)) as SnapshotQueryResponse<SnapshotEvidenceData>
+    assert.equal(panelEv.data.status, 'denied')
+    assert.equal(panelEv.data.snippet, null)
+    assert.ok(panelEv.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
     const cliEv = await runCli([
       'evidence',
       '--index-dir',
@@ -1001,8 +1158,10 @@ test('read-only CLI trace and evidence match panel RPC byte-for-byte for allowed
       '--revision',
       String(revision),
       '--ref',
-      claudePair.evidenceRef!,
+      ref,
       '--requester',
+      'analysis-1',
+      '--analysis',
       'analysis-1',
       '--dispatch',
       'ctx_claude',
@@ -1012,66 +1171,26 @@ test('read-only CLI trace and evidence match panel RPC byte-for-byte for allowed
     ])
     assert.equal(cliEv.code, 0, cliEv.stderr || cliEv.stdout)
     assert.deepEqual(JSON.parse(cliEv.stdout), panelEv)
+    for (const forbidden of [SECRET, TOKEN, LOCAL_PATH, CLAUDE_OUTPUT_BODY, CODEX_OUTPUT_BODY]) {
+      assert.equal(cliEv.stdout.includes(forbidden), false)
+      assert.equal(cliTrace.stdout.includes(forbidden), false)
+    }
 
-    // Denied identity parity: no snippet on either side.
-    const deniedInput: SnapshotQueryInput = { ...evInput, requesterSessionId: 'analysis-other' }
-    const panelDenied = await mounted.worker.request('snapshot.query', deniedInput)
-    const cliDenied = await runCli([
-      'evidence',
-      '--index-dir',
-      env.indexDir,
-      '--snapshot',
-      snapshotId,
-      '--revision',
-      String(revision),
-      '--ref',
-      claudePair.evidenceRef!,
-      '--requester',
-      'analysis-other',
-      '--dispatch',
-      'ctx_claude',
-      '--max-chars',
-      '1000',
-      ...rootFlags
-    ])
-    assert.equal(cliDenied.code, 0)
-    assert.deepEqual(JSON.parse(cliDenied.stdout), panelDenied)
-    assert.equal(JSON.parse(cliDenied.stdout).data.snippet, null)
-
-    // Source change parity: both report expired with known values and no snippet.
-    appendFileSync(
-      env.claudeFile,
-      JSON.stringify({
-        type: 'assistant',
-        requestId: 'req-cli-late',
-        timestamp: env.iso(env.at(9, 44, 45)),
-        message: { id: 'm-cli-late', model: 'claude-m', role: 'assistant', usage: { input_tokens: 5, output_tokens: 1, cache_read_input_tokens: 0 } }
-      }) + '\n',
-      'utf8'
-    )
-    const panelExpired = await mounted.worker.request('snapshot.query', evInput)
-    const cliExpired = await runCli([
-      'evidence',
-      '--index-dir',
-      env.indexDir,
-      '--snapshot',
-      snapshotId,
-      '--revision',
-      String(revision),
-      '--ref',
-      claudePair.evidenceRef!,
-      '--requester',
-      'analysis-1',
-      '--dispatch',
-      'ctx_claude',
-      '--max-chars',
-      '1000',
-      ...rootFlags
-    ])
-    assert.equal(cliExpired.code, 0, cliExpired.stderr || cliExpired.stdout)
-    assert.deepEqual(JSON.parse(cliExpired.stdout), panelExpired)
-    assert.equal(JSON.parse(cliExpired.stdout).data.status, 'expired')
-    assert.equal(JSON.parse(cliExpired.stdout).data.snippet, null)
+    // Safe sanitized numeric queries remain identical between Worker and CLI.
+    for (const kind of ['summary', 'tasks', 'turns'] as const) {
+      const panelResponse = await mounted.worker.request('snapshot.query', { snapshotId, revision, kind })
+      const cliResponse = await runCli([
+        kind,
+        '--index-dir',
+        env.indexDir,
+        '--snapshot',
+        snapshotId,
+        '--revision',
+        String(revision)
+      ])
+      assert.equal(cliResponse.code, 0, cliResponse.stderr || cliResponse.stdout)
+      assert.deepEqual(JSON.parse(cliResponse.stdout), panelResponse)
+    }
   } finally {
     await mounted.worker.deactivate()
     mounted.runtimeHolder.current?.dispose()
