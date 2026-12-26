@@ -18,8 +18,42 @@ export type StepCategory =
   | 'sync_wave'
   | 'isolated_wave'
   | 'cross_check'
+  | 'unclassified'
 
 export type ReworkReason = 'none' | 'structural' | 'rule' | 'both'
+
+/** Mutually exclusive main workload class for one dispatch. */
+export type DispatchWorkload = 'normal' | 'quality' | 'rework' | 'sync' | 'unknown'
+
+/** Overlay facts/rules shown in task detail; never rework on their own. */
+export type DispatchSignalCode =
+  | 'retry'
+  | 'follow_up'
+  | 'failed'
+  | 'cancelled'
+  | 'high_turns'
+  | 'wordlist'
+  | 'repeated_dispatch'
+
+export type DispatchReasonCode =
+  | 'retry_of'
+  | 'explicit_fix'
+  | 'quality_review'
+  | 'collaboration_sync'
+  | 'first_dev'
+  | 'follow_up'
+  | 'normal_repeat'
+  | 'unclassified'
+
+export type DispatchClassification = {
+  dispatchId: string | null
+  workload: DispatchWorkload
+  category: StepCategory
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  reason: string
+  signals: DispatchSignalCode[]
+}
 
 export type TokenProvenance =
   | 'exact_exclusive'
@@ -88,6 +122,11 @@ export type DualTokenLedger = {
   dispatchCountTotal: number
   reworkTokensTotal: number
   reworkStepsTotal: number
+  /** Separate confirmed classes; unknown is never folded into normal. */
+  normalTokensTotal?: number
+  reviewTokensTotal?: number
+  syncTokensTotal?: number
+  unknownTokensTotal?: number
 }
 
 export type PrSummary = {
@@ -116,16 +155,91 @@ export type CrossSpecLink = {
 }
 
 export type TimeMetrics = {
+  /** 执行历时：首次有效派发 → 最后一段有效派发结束（`totalSec` 为兼容旧字段名）。 */
   totalSec: number | null
+  /** 活跃执行：派发区间并集，并行不重复计时。 */
   activeSec: number | null
+  /** 派发间空窗 = 执行历时 − 活跃执行；不含首派前等待或验收等待。 */
   waitSec: number | null
+  /** 累计派发时长：去重派发区间裁剪后求和，允许并行重叠。 */
+  dispatchSumSec: number | null
+  /** 派发峰值：同一时刻活跃派发的最大数量，同一时刻先结束再开始。 */
+  dispatchPeak: number
+  /** 派发平均并行度 = 累计派发时长 ÷ 执行历时。 */
+  avgParallelism: number | null
   reworkSec: number | null
   reworkPct: number | null
+  /** Confirmed dispatch classes kept separate from rework; unknown is not normal. */
+  normalSec?: number | null
+  reviewSec?: number | null
+  syncSec?: number | null
+  unknownSec?: number | null
   dispatchCount: number
   firstStart: number | null
   lastEnd: number | null
+  /** 统计截止时刻；进行中的派发固定以此收尾。 */
+  asOf: number
   ongoing: boolean
   unknown: boolean
+}
+
+export type DurationKey = 'delivery' | 'processing' | 'orchestration' | 'execution'
+
+export type DurationState = 'complete' | 'ongoing' | 'partial' | 'missing' | 'anomalous'
+
+export type NamedDuration = {
+  key: DurationKey
+  label: string
+  start: number | null
+  end: number | null
+  startLabel: string
+  endLabel: string
+  durationSec: number | null
+  state: DurationState
+  asOf: number | null
+  reason: string | null
+}
+
+export type TimeBoundaryKey =
+  | 'proposed'
+  | 'processingStart'
+  | 'runCreated'
+  | 'firstDispatch'
+  | 'lastDispatchEnd'
+  | 'accepted'
+
+export type TimeBoundary = {
+  key: TimeBoundaryKey
+  label: string
+  at: number | null
+  missingReason: string | null
+}
+
+/** 可核实的需求时间记录（秒或可解析时间字符串）；缺失时不得猜测或回退到 GitHub 创建/关闭时间。 */
+export type SpecTimeEvidence = {
+  proposedAt?: string | number | null
+  processingStartedAt?: string | number | null
+  acceptedAt?: string | number | null
+}
+
+export type RequirementTimeMetrics = {
+  scope: 'requirement' | 'run'
+  asOf: number
+  primaryKey: DurationKey | null
+  durations: Record<DurationKey, NamedDuration>
+  boundaries: TimeBoundary[]
+  dispatch: {
+    count: number
+    activeSec: number | null
+    totalSec: number | null
+    gapSec: number | null
+    cumulativeSec: number | null
+    peak: number
+    avgParallelism: number | null
+    firstStart: number | null
+    lastEnd: number | null
+    ongoing: boolean
+  }
 }
 
 export type SubTaskFlags = {
@@ -159,6 +273,7 @@ export type SubTaskNode = {
   historyStepCount: number
   flags: SubTaskFlags
   reworkCount: number
+  pendingCount?: number
   maxTurns: number
   isSpecLevelSlot?: boolean
   time?: TimeMetrics
@@ -216,6 +331,8 @@ export type SpecSwimlane = {
   foldMeta: FoldMeta
   hasCycle: boolean
   time?: TimeMetrics
+  timeEvidence?: SpecTimeEvidence
+  durationMetrics?: RequirementTimeMetrics
 }
 
 export type CrossSpecEdge = {
@@ -269,6 +386,8 @@ export type StepNode = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload?: DispatchWorkload
+  classificationBasis?: string
   role: string | null
   issueNumber: number | null
   deps: string[]
@@ -341,11 +460,18 @@ export type TaskDetailDispatch = {
   durationSec: number | null
   retryOf: string | null
   followUpOf: string | null
+  workload: DispatchWorkload
+  isRework: boolean
+  reasonCode: DispatchReasonCode
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokens: TokenBucket
   lastFailure: string
 }
 
 export type TaskDetailPayload = {
+  /** 详情统计的固定截止时刻（秒），进行中派发以此收尾。 */
+  asOf?: number
   runId: string
   taskId: string
   title: string
@@ -353,6 +479,8 @@ export type TaskDetailPayload = {
   category: StepCategory
   isRework: boolean
   reworkReason: ReworkReason
+  workload: DispatchWorkload
+  classificationBasis: string
   specExcerpt: string
   resultSubject: string
   resultBody: string
@@ -395,6 +523,10 @@ export type DashboardSummary = {
   totalSteps: number
   reworkTokensPct: number
   reworkStepsPct: number
+  reviewTokens?: number
+  syncTokens?: number
+  unknownTokens?: number
+  normalTokens?: number
   coordinatorApproxTokens: number
   coordinatorApproxTurns: number
   conflictingPrs: number
@@ -427,6 +559,8 @@ export type CommunicationSession = {
 }
 
 export type DashboardPayload = {
+  /** 本次统计的固定截止时刻（秒）。 */
+  asOf?: number
   mode: ViewMode
   entityKind?: EntityKind
   projectKey?: string | null
@@ -584,6 +718,10 @@ export type TimelineDispatch = {
   anomalous: boolean
   invalid: boolean
   status: string
+  workload: DispatchWorkload
+  isRework: boolean
+  classificationReason: string
+  signals: DispatchSignalCode[]
   tokensTotal: number
   turns: number
   model: string | null
@@ -597,6 +735,8 @@ export type TimelineTask = {
   rawStatus: string
   category: StepCategory
   isRework: boolean
+  workload: DispatchWorkload
+  classificationBasis: string
   isCurrentRun: boolean
   dispatches: TimelineDispatch[]
 }
@@ -623,14 +763,24 @@ export type TimelineLane = {
   metrics: TimeMetrics
   activeSegments: Array<{ s: number; e: number }>
   nodes: TimelineNode[]
+  timeEvidence?: SpecTimeEvidence
+  durations?: RequirementTimeMetrics
 }
 
 export type TimelineSummary = {
   activeSec: number
+  /** 兼容旧字段名；当前统计对象为派发，口径等同 `dispatchPeak`。 */
   peakConcurrency: number
+  dispatchSumSec: number
+  dispatchPeak: number
+  avgParallelism: number | null
   avgCycleSec: number | null
   reworkSec: number
   reworkPct: number | null
+  normalSec?: number
+  reviewSec?: number
+  syncSec?: number
+  unknownSec?: number
   completedCount: number
   dispatchCount: number
   nodeCount: number

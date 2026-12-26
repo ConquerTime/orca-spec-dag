@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { CoordinationItem, PluginSettings, RunOption } from './protocol.ts'
+import type { CoordinationItem, PluginSettings, RunOption, SpecTimeEvidence } from './protocol.ts'
 
 export type RawBot = {
   id: string
@@ -113,6 +113,8 @@ export type DiscoveredSpec = {
   historicalRunIds: string[]
   source: 'github_parent' | 'local_run'
   origin?: 'bot_item' | 'bot_session' | 'project_session' | 'project_fallback'
+  /** 可核实的需求提出、开始处理与验收记录；缺失时不得猜测。 */
+  timeEvidence?: SpecTimeEvidence
 }
 
 export type BotDiscoveryResult = {

@@ -110,7 +110,7 @@ export default function NarrowSidebarView() {
           <span title="历史累计 Token（四端去重）">
             <Icon name="target" size={10} /> {fmtTok(s.historicalTotalTokens)}
           </span>
-          <span style={{ color: 'var(--orange)' }} title="返工与同步环节 Token 占比">
+          <span style={{ color: 'var(--orange)' }} title="确认返工 Token 占比（不含首次开发、复审与同步）">
             <Icon name="flame" size={10} /> {s.reworkTokensPct}%
           </span>
         </div>

@@ -102,6 +102,9 @@ function previewRpc(preview: PreviewData, name: string, input: unknown): unknown
       summary: {
         activeSec: 0,
         peakConcurrency: 0,
+        dispatchSumSec: 0,
+        dispatchPeak: 0,
+        avgParallelism: null,
         avgCycleSec: null,
         reworkSec: 0,
         reworkPct: null,

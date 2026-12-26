@@ -47,11 +47,22 @@ function seedFixtureEnv() {
       'Initial prototype', 'completed', '[]', 'completed',
       '2026-12-20 01:05:00', '2026-12-20 02:00:00'
     )
+    oconn.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'task_2', 'run_active', null, '#101@dev Finish API', null,
+      'Finish API', 'completed', '[]', 'completed',
+      '2026-12-25 01:20:00', '2026-12-25 01:30:00'
+    )
     oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
       'ctx_1', 'run_active', 'task_1', 'sid-1', null, 'dispatched', '2026-12-25 01:05:00', null, null, null, null
     )
     oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
       'ctx_h1', 'run_old', 'task_h1', 'sid-1', null, 'completed', '2026-12-20 01:05:00', '2026-12-20 01:55:00', null, null, null
+    )
+    oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'ctx_2a', 'run_active', 'task_2', 'sid-1', null, 'completed', '2026-12-25 01:20:00', '2026-12-25 01:25:00', null, null, null
+    )
+    oconn.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      'ctx_2b', 'run_active', 'task_2', 'sid-1', null, 'completed', '2026-12-25 01:25:00', '2026-12-25 01:27:00', 'ctx_2a', null, null
     )
     oconn.prepare('INSERT INTO worker_dispatches VALUES (?,?,?,?,?)').run('ctx_1', 'proj::/masked/wt-101', 'term-101', null, '2026-12-25 01:05:00')
     oconn.prepare('INSERT INTO worker_bound_terminals VALUES (?,?,?)').run('term-101', 'ctx_1', 'pane-1')
@@ -208,6 +219,19 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
     assert.equal(dash.specs.length, 1)
     assert.equal(dash.coordinationItems.length, 1)
     assert.ok(Buffer.byteLength(JSON.stringify(dash), 'utf8') < 500 * 1024)
+    // Named requirement durations use one fixed cutoff per response; missing acceptance stays missing.
+    const dashSpec = dash.specs[0]
+    assert.equal(typeof dash.asOf, 'number')
+    assert.ok(dashSpec.durationMetrics)
+    assert.equal(dashSpec.durationMetrics.asOf, dash.asOf)
+    assert.equal(dashSpec.time?.asOf, dash.asOf)
+    assert.equal(dashSpec.durationMetrics.durations.delivery.state, 'missing')
+    assert.equal(
+      dashSpec.durationMetrics.boundaries.find((b: { key: string }) => b.key === 'accepted')?.missingReason,
+      '缺少验收记录'
+    )
+    assert.ok((dashSpec.durationMetrics.dispatch.cumulativeSec ?? 0) >= 3000)
+    assert.ok(dashSpec.durationMetrics.primaryKey !== null)
 
     // Run mode works independently
     const runDash = await worker.request('dashboard.load', { mode: 'run', runId: 'run_active' })
@@ -222,15 +246,39 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
     assert.ok(timeline.lanes[0].nodes.some((n: { id: string }) => n.id === 'gh-101'))
     assert.ok(timeline.summary.nodeCount >= 1)
     assert.ok(Buffer.byteLength(JSON.stringify(timeline), 'utf8') < 500 * 1024)
+    assert.equal(typeof timeline.summary.dispatchSumSec, 'number')
+    assert.equal(timeline.summary.dispatchPeak, timeline.summary.peakConcurrency)
+    assert.ok(timeline.summary.dispatchPeak >= 1)
+    assert.equal(typeof timeline.summary.avgParallelism, 'number')
+    const tlLane = timeline.lanes[0]
+    assert.equal(tlLane.metrics.asOf, timeline.nowSec)
+    assert.equal(tlLane.durations?.asOf, timeline.nowSec)
+    assert.equal(tlLane.durations?.scope, 'requirement')
+    assert.equal(tlLane.durations?.durations.execution.state, 'ongoing')
+    assert.equal(tlLane.durations?.durations.execution.end, timeline.nowSec)
+    assert.equal(tlLane.durations?.durations.delivery.state, 'missing')
 
     const runTimeline = await worker.request('timeline.load', { runId: 'run_active', range: '7d' })
     assert.equal(runTimeline.runId, 'run_active')
     assert.equal(runTimeline.range, '7d')
     assert.equal(runTimeline.lanes[0].specKey, 'run:run_active')
+    assert.equal(runTimeline.lanes[0].durations?.scope, 'run')
+    assert.equal(runTimeline.lanes[0].durations?.asOf, runTimeline.nowSec)
+    assert.equal(runTimeline.lanes[0].durations?.durations.execution.state, 'ongoing')
+    assert.equal(runTimeline.lanes[0].durations?.durations.execution.end, runTimeline.nowSec)
+    assert.equal(runTimeline.lanes[0].durations?.durations.delivery.state, 'missing')
+    assert.equal(typeof runTimeline.summary.dispatchSumSec, 'number')
+    assert.ok(runTimeline.summary.dispatchPeak >= 1)
 
     // Layer-2 steps (current & history)
     const curSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'current', issueNumber: 101, botName: 'alpha-bot' })
-    assert.equal(curSteps.nodes.length, 1)
+    assert.equal(curSteps.nodes.length, 2)
+    const retryStep = curSteps.nodes.find((n: { id: string }) => n.id === 'task_2')
+    assert.ok(retryStep)
+    assert.equal(retryStep.isRework, true)
+    assert.equal(retryStep.reworkReason, 'structural')
+    assert.equal(retryStep.workload, 'rework')
+    assert.ok(retryStep.classificationBasis?.includes('确认失败重试关系'))
     assert.ok(Buffer.byteLength(JSON.stringify(curSteps), 'utf8') < 150 * 1024)
 
     const histSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'history', issueNumber: 101, botName: 'alpha-bot' })
@@ -244,6 +292,28 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
     assert.ok(detail.specExcerpt.includes('[REDACTED]'))
     assert.ok(detail.specExcerpt.includes('[LOCAL_PATH]'))
     assert.ok(Buffer.byteLength(JSON.stringify(detail), 'utf8') < 30 * 1024)
+    assert.equal(detail.isRework, false)
+    assert.equal(detail.dispatches[0].workload, 'normal')
+    assert.equal(detail.dispatches[0].isRework, false)
+    assert.equal(detail.dispatches[0].reasonCode, 'first_dev')
+    assert.ok(detail.dispatches[0].classificationReason.includes('首次开发'))
+
+    // Task detail exposes why each dispatch was classified: first dev normal, confirmed retry rework.
+    const retryDetail = await worker.request('task.detail', { runId: 'run_active', taskId: 'task_2' })
+    assert.equal(retryDetail.isRework, true)
+    assert.equal(retryDetail.reworkReason, 'structural')
+    assert.equal(retryDetail.classificationBasis.includes('确认失败重试关系'), true)
+    assert.equal(retryDetail.dispatches.length, 2)
+    assert.equal(retryDetail.dispatches[0].dispatchId, 'ctx_2a')
+    assert.equal(retryDetail.dispatches[0].workload, 'normal')
+    assert.equal(retryDetail.dispatches[0].isRework, false)
+    assert.equal(retryDetail.dispatches[1].dispatchId, 'ctx_2b')
+    assert.equal(retryDetail.dispatches[1].workload, 'rework')
+    assert.equal(retryDetail.dispatches[1].isRework, true)
+    assert.equal(retryDetail.dispatches[1].reasonCode, 'retry_of')
+    assert.ok(retryDetail.dispatches[1].classificationReason.includes('retry_of=ctx_2a'))
+    assert.ok(retryDetail.dispatches[1].signals.includes('retry'))
+    assert.ok(retryDetail.dispatches[1].signals.includes('repeated_dispatch'))
 
     // Read-only navigation
     const tabRes = await worker.request('nav.openTab', { specKey: dash.specs[0].specKey, issueNumber: 101 })

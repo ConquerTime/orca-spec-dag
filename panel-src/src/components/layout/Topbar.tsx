@@ -207,7 +207,7 @@ export default function Topbar() {
           </span>
           <span
             className="metric-chip orange"
-            title={`返工与同步环节占比：${s.reworkSteps}/${s.totalSteps} 步 (${s.reworkStepsPct}%) · ${s.reworkTokensPct}% Token`}
+            title={`确认返工占比：${s.reworkSteps}/${s.totalSteps} 步 (${s.reworkStepsPct}%) · ${s.reworkTokensPct}% Token；不含首次开发、复审与同步（复审 ${fmtTok(s.reviewTokens ?? 0)} · 同步 ${fmtTok(s.syncTokens ?? 0)} · 待判定 ${fmtTok(s.unknownTokens ?? 0)}）`}
           >
             <Icon name="flame" size={11} />
             {s.reworkTokensPct}%
