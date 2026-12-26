@@ -58,6 +58,7 @@ import {
   discoverProjectView,
   type IssueResolver
 } from './sessions.ts'
+import { createAnalysisChatService, type AnalysisCliRunner } from './analysisChat.ts'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
 import { projectTimeline } from './timeline.ts'
 import {
@@ -101,6 +102,13 @@ export type WorkerRuntimeDeps = {
   gitRunner?: GitShaRunner
   watchDebounceMs?: number
   idleTeardownMs?: number
+  analysisCli?: AnalysisCliRunner
+  analysisHomeDir?: string
+  analysisIndexDir?: string
+  analysisSkillPaths?: string[]
+  analysisShowAttempts?: number
+  analysisSleep?: (ms: number) => Promise<void>
+  analysisNow?: () => number
 }
 
 export type WorkerRuntimeController = {
@@ -251,6 +259,16 @@ export function createWorkerRuntime(
   const tailer = new TokenTailer({
     ...deps?.tailerEnv,
     orcaAppDir: deps?.tailerEnv?.orcaAppDir ?? orcaAppDir
+  })
+  const analysisChat = createAnalysisChatService(orca, {
+    cli: deps?.analysisCli,
+    orcaAppDir,
+    homeDir: deps?.analysisHomeDir,
+    indexDir: deps?.analysisIndexDir,
+    skillPaths: deps?.analysisSkillPaths,
+    showAttempts: deps?.analysisShowAttempts,
+    sleep: deps?.analysisSleep,
+    now: deps?.analysisNow
   })
   const idleTeardownMs = deps?.idleTeardownMs ?? DEFAULT_IDLE_TEARDOWN_MS
   const watchDebounceMs = deps?.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
@@ -1257,6 +1275,14 @@ export function createWorkerRuntime(
 
   disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
   disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
+
+  disposables.push(
+    orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
+  )
+  disposables.push(orca.panels.handle('analysis.chat.start', async (input) => analysisChat.start(input)))
+  disposables.push(orca.panels.handle('analysis.chat.wait', async (input) => analysisChat.wait(input)))
+  disposables.push(orca.panels.handle('analysis.chat.replay', async (input) => analysisChat.replay(input)))
+  disposables.push(orca.panels.handle('analysis.chat.list', async () => analysisChat.list()))
 
   disposables.push(orca.panels.handle('settings.get', async () => readPluginSettings(orca)))
   disposables.push(

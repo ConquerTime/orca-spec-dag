@@ -1,0 +1,1204 @@
+// Safe native-Chat launch for AI analysis:
+// capability detection, explicit-workspace launch, identity confirmation,
+// single submission, receipt status distinction and copy fallback.
+
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import { resolveOrcaBinary } from './discovery.ts'
+import { sanitizeText } from './localOrchestration.ts'
+import type {
+  AnalysisChatCapabilities,
+  AnalysisChatInput,
+  AnalysisChatListOutput,
+  AnalysisChatRecord,
+  AnalysisChatStatus,
+  AnalysisChatStep,
+  AnalysisWorkspaceOption
+} from './protocol.ts'
+
+export const ANALYSIS_INDEX_KEY = 'analysisIndex.v1'
+export const ANALYSIS_RECORDS_KEY = 'analysisChatRecords.v1'
+export const ANALYSIS_SKILL_NAME = 'analyze-task'
+
+export type AnalysisCliResult = {
+  exitCode: number | null
+  stdout: string
+  stderr: string
+}
+
+export type AnalysisCliRunner = {
+  available: boolean
+  discovery: string
+  run(args: string[]): Promise<AnalysisCliResult>
+}
+
+export type AnalysisChatServiceOptions = {
+  cli?: AnalysisCliRunner | null
+  orcaAppDir: string
+  homeDir?: string
+  indexDir?: string
+  skillPaths?: string[]
+  showAttempts?: number
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+}
+
+export type AnalysisChatService = {
+  capabilities(input?: { workspaceId?: string | null }): Promise<AnalysisChatCapabilities>
+  start(input: AnalysisChatInput): Promise<AnalysisChatRecord>
+  wait(input: { analysisId: string; timeoutSec?: number }): Promise<AnalysisChatRecord>
+  replay(input: { analysisId: string }): Promise<AnalysisChatRecord>
+  list(): Promise<AnalysisChatListOutput>
+}
+
+export const ANALYSIS_LIMITATIONS = [
+  '原生对话聚焦未实测：仅通过独立参数传递 --focus，实际聚焦结果待受控验收。',
+  '原生对话按 ID 重开与回看未实测：当前仅保存会话关联与可复制 ID，不抓取终端屏幕。',
+  '提示词无法限制 Agent 的其他工具权限；宿主无法隔离工具权限时，不承诺系统级只读保护。'
+]
+
+const FOCUS_NOTE = '发起时仅向 CLI 传递 --focus；原生对话聚焦未在受控环境实测。'
+const UNKNOWN_LAUNCH_CODES: Record<string, true> = {
+  agent_session_operation_unknown: true,
+  runtime_timeout: true,
+  runtime_unavailable: true,
+  operation_unknown: true
+}
+const DEFINITE_SEND_REJECT_CODES: Record<string, true> = {
+  invalid_argument: true,
+  agent_terminal_unsupported: true,
+  agent_unknown: true,
+  agent_invalid_id: true,
+  agent_provider_id: true,
+  agent_unavailable: true,
+  incompatible_runtime: true,
+  method_not_found: true,
+  agent_send_unkeyed: true
+}
+const STATUS_LABELS: Record<AnalysisChatStatus, string> = {
+  blocked: '已阻止：条件未满足',
+  launching: '正在准备独立对话',
+  launch_rejected: '宿主拒绝启动（未发送）',
+  launch_unexpected_terminal: '已阻止：宿主意外打开终端',
+  launch_unconfirmed: '结果未确认：目标无法确认',
+  sending: '正在提交一次请求',
+  send_rejected: '发送被拒绝（未提交）',
+  send_unconfirmed: '结果未确认：发送回执缺失',
+  accepted: '已接收（尚未证明完成）',
+  running: '已接收，等待完成',
+  completed: '实际成功（等待回执为成功）',
+  failed: '已接收但回合失败',
+  unconfirmed: '结果未确认（无法核对完成）'
+}
+
+function fallbackHint(status: AnalysisChatStatus): string {
+  switch (status) {
+    case 'accepted':
+    case 'running':
+      return '请求已被会话接收，尚未证明完成；可稍后查询回执，不会重复发送。'
+    case 'completed':
+      return '等待回执显示回合已成功结束。'
+    case 'send_unconfirmed':
+      return '发送回执丢失：不会自动重发；可按请求 ID 核对，或复制摘要与提示词手动继续。'
+    case 'launch_unconfirmed':
+      return '启动回执缺失或目标未确认：未提交任何消息；可复制摘要与提示词手动继续。'
+    case 'launch_unexpected_terminal':
+      return '宿主意外打开终端：未向该终端或任何现有 Worker 发送消息；请复制摘要与提示词手动继续。'
+    case 'launch_rejected':
+      return '宿主拒绝创建原生对话：未提交任何消息；请查看能力检测与初始化提示，或复制回退。'
+    case 'send_rejected':
+      return '宿主拒绝发送：未提交消息；可修正后新建分析，或复制回退。'
+    case 'failed':
+      return '回合已结束但未成功；不会自动重发，可复制摘要与提示词重新分析。'
+    case 'unconfirmed':
+      return '无法核对回合结果：不会重复发送；请到 Orca 查看该会话或复制回退。'
+    default:
+      return '条件未满足或目标不明确：未启动对话、未发送消息；请按初始化提示处理后重试，或复制回退。'
+  }
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function asString(v: unknown): string | null {
+  return typeof v === 'string' && v.trim() ? v.trim() : null
+}
+
+function sanitizeMessage(raw: string, maxLen = 600): string {
+  return sanitizeText(raw, maxLen)
+}
+
+type CliEnvelope =
+  | { ok: true; result?: unknown; raw: Record<string, unknown> }
+  | {
+      ok: false
+      error: { code: string | null; message: string | null; data: unknown; requestId: unknown }
+      raw: Record<string, unknown>
+    }
+
+function parseEnvelope(stdout: string): CliEnvelope | null {
+  const text = stdout.trim()
+  if (!text) return null
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isObject(parsed)) return null
+    if (parsed.ok === true) return { ok: true, result: parsed.result, raw: parsed }
+    if (parsed.ok === false) {
+      const err = isObject(parsed.error) ? parsed.error : {}
+      return {
+        ok: false,
+        error: {
+          code: asString(err.code),
+          message: asString(err.message),
+          data: err.data,
+          requestId: err.requestId
+        },
+        raw: parsed
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function normalizeSessionId(raw: unknown): string | null {
+  const s = asString(raw)
+  if (!s) return null
+  const id = s.startsWith('orca_session_id:') ? s.slice('orca_session_id:'.length).trim() : s
+  if (!id || !/^[A-Za-z0-9_.:-]{1,128}$/.test(id)) return null
+  return id
+}
+
+function sessionAddressOf(sessionId: string): string {
+  return `orca_session_id:${sessionId}`
+}
+
+function normalizeAnalysisId(raw: unknown): string {
+  const s = asString(raw)
+  if (s && /^[A-Za-z0-9._:-]{1,128}$/.test(s)) return s
+  return `analysis-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function buildCopyText(input: AnalysisChatInput): string {
+  const prompt = sanitizeText(String(input.prompt ?? '').trim(), 8000)
+  const summary = sanitizeText(String(input.summary ?? '').trim(), 16000)
+  const parts: string[] = []
+  if (prompt) parts.push(prompt)
+  if (summary) parts.push(`【脱敏摘要】\n${summary}`)
+  return parts.join('\n\n')
+}
+
+function normalizeAgent(raw: unknown): string | null {
+  const s = asString(raw)?.toLowerCase() ?? ''
+  return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(s) ? s : null
+}
+const REVIEW_NOTE = '尚未实测按会话 ID 重开或回看原生对话；当前只保存会话关联与可复制 ID。'
+const SHOW_METHOD = 'orca agent show --json + kind=chat + 工作区匹配'
+
+function cliDiscoveryLabel(): string {
+  const bin = resolveOrcaBinary()
+  if (!bin) return '未发现（已检查 ORCA_CLI_COMMAND、应用包内置路径、~/.local/bin）'
+  const envCmd = process.env.ORCA_CLI_COMMAND?.trim()
+  if (envCmd && envCmd === bin) return 'ORCA_CLI_COMMAND 指定的 CLI'
+  if (bin.includes('.app')) return '应用包内置 CLI'
+  if (bin.startsWith(join(homedir(), '.local', 'bin'))) return '~/.local/bin/orca'
+  return '已发现的 CLI'
+}
+
+export function createDefaultAnalysisCliRunner(): AnalysisCliRunner {
+  const bin = resolveOrcaBinary()
+  return {
+    available: Boolean(bin),
+    discovery: cliDiscoveryLabel(),
+    run(args: string[]): Promise<AnalysisCliResult> {
+      if (!bin) {
+        return Promise.resolve({ exitCode: null, stdout: '', stderr: 'Orca CLI not found' })
+      }
+      return new Promise((done) => {
+        execFile(bin, args, { timeout: 15000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+          const rawCode = (err as { code?: string | number } | null)?.code
+          const exitCode = err === null ? 0 : typeof rawCode === 'number' ? rawCode : 1
+          done({
+            exitCode,
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' ? stderr : ''
+          })
+        })
+      })
+    }
+  }
+}
+
+function displaySkillPath(path: string, home: string): string {
+  const cleanHome = home.replace(/[\\/]+$/, '')
+  if (cleanHome && path.startsWith(cleanHome)) return `~${path.slice(cleanHome.length)}`
+  return path.replace(/[\\/]+$/, '')
+}
+
+function skillCandidatePaths(home: string, override?: string[]): string[] {
+  if (override && override.length > 0) return override
+  return [
+    join(home, '.agents', 'skills', ANALYSIS_SKILL_NAME, 'SKILL.md'),
+    join(home, '.claude', 'skills', ANALYSIS_SKILL_NAME, 'SKILL.md'),
+    join(home, '.codex', 'skills', ANALYSIS_SKILL_NAME, 'SKILL.md')
+  ]
+}
+
+function parseVersion(stdout: string): string | null {
+  const match = stdout.match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
+  return match ? match[1] : null
+}
+
+async function safeCliRun(cli: AnalysisCliRunner, args: string[]): Promise<AnalysisCliResult> {
+  try {
+    return await cli.run(args)
+  } catch (error) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
+export async function listLocalWorkspaces(orca: OrcaWorkerApi): Promise<AnalysisWorkspaceOption[]> {
+  if (!orca.host.has('workspace.list')) return []
+  try {
+    const res = await orca.host.call('workspace.list', { includeStatus: true })
+    const out: AnalysisWorkspaceOption[] = []
+    for (const w of res.workspaces) {
+      const hostId = w.hostId ?? 'local'
+      if (hostId !== 'local') continue
+      out.push({
+        id: w.id,
+        name: w.name,
+        kind: w.kind,
+        branch: w.branch ? w.branch.replace(/^refs\/heads\//, '') : null,
+        selector: `id:${w.id}`,
+        hostId
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+async function listExistingAgentSessions(orca: OrcaWorkerApi, workspaceId: string): Promise<Set<string>> {
+  const existing = new Set<string>()
+  if (!orca.host.has('agents.list')) return existing
+  try {
+    const res = await orca.host.call('agents.list', { workspaceId })
+    for (const agent of res.agents) {
+      const id = normalizeSessionId(agent.sessionId)
+      if (id) existing.add(id)
+    }
+  } catch {
+    // 旧宿主可能不支持按工作区列出 Agent；目标类型与工作区仍会在启动后核对。
+  }
+  return existing
+}
+
+export function createAnalysisChatService(
+  orca: OrcaWorkerApi,
+  options: AnalysisChatServiceOptions
+): AnalysisChatService {
+  const nowFn = options.now ?? (() => Date.now())
+  const cli = options.cli === undefined ? createDefaultAnalysisCliRunner() : options.cli
+
+  async function capabilities(input?: { workspaceId?: string | null }): Promise<AnalysisChatCapabilities> {
+    const home = options.homeDir ?? homedir()
+    const hints: string[] = []
+
+    let cliVersion: string | null = null
+    let supportsChatSurface: boolean | null = null
+    let cliHint: string | null = null
+    const discovery = cli ? cli.discovery : '未配置 CLI'
+    if (!cli || !cli.available) {
+      cliHint = '未发现 Orca CLI：设置 ORCA_CLI_COMMAND 或将 orca 加入 PATH（~/.local/bin），然后重新加载插件。'
+    } else {
+      const versionRes = await safeCliRun(cli, ['--version'])
+      cliVersion = parseVersion(versionRes.stdout)
+      const helpRes = await safeCliRun(cli, ['agent', 'launch', '--help'])
+      if (helpRes.exitCode === 0) {
+        supportsChatSurface = /--surface\s+chat/.test(helpRes.stdout)
+      } else {
+        supportsChatSurface = null
+      }
+      if (!cliVersion) {
+        cliHint = '无法读取 Orca CLI 版本：请确认 CLI 可执行并更新 Orca。'
+      } else if (supportsChatSurface === false) {
+        cliHint = '当前 Orca CLI 不支持 `agent launch --surface chat`：请升级 Orca 后重试。'
+      } else if (supportsChatSurface === null) {
+        cliHint = '无法确认 CLI 是否支持 Chat 启动（读取 help 失败）：保持复制回退，不要盲发。'
+      }
+    }
+    if (cliHint) hints.push(cliHint)
+
+    const candidates = skillCandidatePaths(home, options.skillPaths)
+    const checked = candidates.map((p) => displaySkillPath(p, home))
+    const skillAvailable = candidates.some((p) => existsSync(p))
+    const skillHint = skillAvailable
+      ? null
+      : `缺少 ${ANALYSIS_SKILL_NAME} Skill：请将 Skill 安装到 ~/.agents/skills/${ANALYSIS_SKILL_NAME}/SKILL.md（或对应 Agent 的 skills 目录）后重试；缺失时仍可复制摘要与提示词。`
+    if (skillHint) hints.push(skillHint)
+
+    let storageOk = true
+    try {
+      await orca.storage.get(ANALYSIS_INDEX_KEY)
+    } catch {
+      storageOk = false
+    }
+    const indexDir = options.indexDir ?? join(options.orcaAppDir, 'plugins-data')
+    const indexDirOk = existsSync(indexDir)
+    const indexAvailable = storageOk && indexDirOk
+    const indexHint = !storageOk
+      ? '插件私有存储不可用：请确认已授予 storage:own 权限并重新加载插件，索引与回看关联将无法保存。'
+      : !indexDirOk
+        ? '未找到 Orca 插件私有数据目录 plugins-data：请先完成插件初始化或检查 Orca 数据目录权限。'
+        : null
+    if (indexHint) hints.push(indexHint)
+
+    const workspaces = await listLocalWorkspaces(orca)
+    if (workspaces.length === 0) {
+      hints.push('未发现本地 Orca 工作区：请先打开或创建工作区，再发起独立分析对话。')
+    }
+
+    const selected =
+      input?.workspaceId && input.workspaceId.trim()
+        ? workspaces.find((w) => w.id === input.workspaceId) ?? null
+        : workspaces.length === 1
+          ? workspaces[0]
+          : null
+
+    return {
+      checkedAt: new Date(nowFn()).toISOString(),
+      host: {
+        apiMajor: orca.api?.major ?? 0,
+        apiMinor: orca.api?.minor ?? 0,
+        version: cliVersion,
+        versionSource: cliVersion ? 'orca --version' : 'unavailable'
+      },
+      cli: {
+        available: Boolean(cli && cli.available),
+        discovery,
+        version: cliVersion,
+        supportsChatSurface,
+        hint: cliHint
+      },
+      skill: {
+        available: skillAvailable,
+        name: ANALYSIS_SKILL_NAME,
+        checked,
+        hint: skillHint
+      },
+      privateIndex: {
+        available: indexAvailable,
+        location: 'plugins-data/<pluginKey>/analysis-index.sqlite',
+        storageKey: ANALYSIS_INDEX_KEY,
+        hint: indexHint
+      },
+      workspaces,
+      identityVerification: {
+        method: SHOW_METHOD,
+        available: null,
+        note: '已配置启动后先执行 agent show 核对 kind=chat 与目标工作区；尚未在受控真实环境实测。'
+      },
+      focus: {
+        requested: false,
+        tested: false,
+        supported: null,
+        note: FOCUS_NOTE
+      },
+      review: {
+        tested: false,
+        supported: null,
+        note: REVIEW_NOTE
+      },
+      controlled: {
+        state: 'not_run',
+        hostVersion: cliVersion,
+        workspace: selected?.name ?? null,
+        identityVerifiable: null,
+        note: '当前仅为本地能力探针（只读），未启动真实 Chat、未发送真实消息；受控验收项需经授权后另行记录。'
+      },
+      initializationHints: hints
+    }
+  }
+
+  const records = new Map<string, AnalysisChatRecord>()
+  let recordsLoaded = false
+  let recordsLoading: Promise<void> | null = null
+  const startInFlight = new Map<string, Promise<AnalysisChatRecord>>()
+  const replayInFlight = new Map<string, Promise<AnalysisChatRecord>>()
+
+  function nowIso(): string {
+    return new Date(nowFn()).toISOString()
+  }
+
+  function normalizeLoadedRecord(raw: unknown): AnalysisChatRecord | null {
+    if (!isObject(raw)) return null
+    const analysisId = asString(raw.analysisId)
+    const status = asString(raw.status) as AnalysisChatStatus | null
+    if (!analysisId || !status || !(status in STATUS_LABELS)) return null
+    const record = raw as unknown as AnalysisChatRecord
+    // 上次进程在执行中途中断：不能重新启动或重发，只能视为结果未确认。
+    if (status === 'launching' || status === 'sending') {
+      const next: AnalysisChatStatus = status === 'sending' ? 'send_unconfirmed' : 'launch_unconfirmed'
+      return {
+        ...record,
+        status: next,
+        statusLabel: STATUS_LABELS[next],
+        accepted: false,
+        outcomeConfirmed: false,
+        succeeded: false,
+        retryKind: 'none',
+        retrySafe: false,
+        error: { code: 'interrupted', message: '上次请求在完成回执前中断，未自动重发。' }
+      }
+    }
+    return record
+  }
+
+  async function ensureRecordsLoaded(): Promise<void> {
+    if (recordsLoaded) return
+    if (recordsLoading) return recordsLoading
+    recordsLoading = (async () => {
+      try {
+        const raw = await orca.storage.get(ANALYSIS_RECORDS_KEY)
+        const list = Array.isArray(raw) ? raw : isObject(raw) && Array.isArray(raw.records) ? raw.records : []
+        for (const item of list) {
+          const rec = normalizeLoadedRecord(item)
+          if (rec) records.set(rec.analysisId, rec)
+        }
+      } catch {
+        // storage unavailable: capabilities already reports it and start blocks.
+      } finally {
+        recordsLoaded = true
+        recordsLoading = null
+      }
+    })()
+    return recordsLoading
+  }
+
+  async function persistRecord(record: AnalysisChatRecord): Promise<AnalysisChatRecord> {
+    records.set(record.analysisId, record)
+    const sorted = [...records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    for (const old of sorted.slice(50)) records.delete(old.analysisId)
+    try {
+      await orca.storage.set(ANALYSIS_RECORDS_KEY, {
+        records: [...records.values()] as unknown as JsonValue
+      })
+    } catch {
+      // start already blocks when private storage is unavailable.
+    }
+    return record
+  }
+
+  function makeRecord(
+    analysisId: string,
+    input: AnalysisChatInput,
+    ws: AnalysisWorkspaceOption | null,
+    agent: string | null,
+    copyText: string
+  ): AnalysisChatRecord {
+    const at = nowIso()
+    const status: AnalysisChatStatus = 'blocked'
+    return {
+      analysisId,
+      createdAt: at,
+      updatedAt: at,
+      status,
+      statusLabel: STATUS_LABELS[status],
+      accepted: false,
+      outcomeConfirmed: false,
+      succeeded: false,
+      target: {
+        agent: agent ?? (asString(input.agent) ?? '').slice(0, 32),
+        workspaceId: ws?.id ?? (asString(input.workspaceId) ?? null),
+        workspaceName: ws?.name ?? null,
+        worktreeSelector: ws?.selector ?? null,
+        scopeLabel: asString(input.scopeLabel) ? sanitizeText(asString(input.scopeLabel)!, 200) : null,
+        questionType: asString(input.questionType) ? sanitizeText(asString(input.questionType)!, 200) : null,
+        focusRequested: input.focus !== false
+      },
+      sessionId: null,
+      sessionAddress: null,
+      requestId: null,
+      operationId: null,
+      retrySafe: false,
+      retryKind: 'none',
+      identity: null,
+      usage: {
+        note: '新分析对话独立计费；本页仅保存会话关联，不把分析用量归入原任务。'
+      },
+      error: null,
+      result: null,
+      steps: [],
+      copyText,
+      fallback: {
+        available: true,
+        reason: STATUS_LABELS[status],
+        hint: fallbackHint(status),
+        copyText,
+        sessionAddress: null,
+        requestId: null,
+        operationId: null
+      },
+      limitations: [...ANALYSIS_LIMITATIONS]
+    }
+  }
+
+  function withStatus(
+    record: AnalysisChatRecord,
+    status: AnalysisChatStatus,
+    patch?: Partial<Omit<AnalysisChatRecord, 'status' | 'statusLabel' | 'updatedAt' | 'fallback'>> & {
+      steps?: AnalysisChatStep[]
+      error?: { code: string; message: string } | null
+    }
+  ): AnalysisChatRecord {
+    const next: AnalysisChatRecord = {
+      ...record,
+      ...(patch ?? {}),
+      status,
+      statusLabel: STATUS_LABELS[status],
+      updatedAt: nowIso()
+    }
+    next.fallback = {
+      available: true,
+      reason: next.statusLabel,
+      hint: fallbackHint(status),
+      copyText: next.copyText,
+      sessionAddress: next.sessionAddress,
+      requestId: next.requestId,
+      operationId: next.operationId
+    }
+    return next
+  }
+
+  function withStep(record: AnalysisChatRecord, step: AnalysisChatStep): AnalysisChatRecord {
+    const steps = [...record.steps, { ...step, detail: sanitizeText(step.detail, 300) }].slice(-24)
+    return { ...record, steps, updatedAt: nowIso() }
+  }
+
+  async function verifyIdentity(
+    sessionId: string,
+    ws: AnalysisWorkspaceOption,
+    address: string
+  ): Promise<{ verified: boolean; method: string; detail: string }> {
+    if (!cli || !cli.available) {
+      return { verified: false, method: SHOW_METHOD, detail: 'Orca CLI 不可用，无法核对会话身份' }
+    }
+    const attempts = Math.max(1, Math.min(5, options.showAttempts ?? 3))
+    let lastDetail = '未取得 agent show 回执，无法确认会话身份'
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (attempt > 0 && options.sleep) await options.sleep(120)
+      const res = await safeCliRun(cli, ['agent', 'show', address, '--json'])
+      const env = parseEnvelope(res.stdout)
+      if (!env || !env.ok || !isObject(env.result)) {
+        lastDetail = res.stderr ? `agent show 失败：${sanitizeText(res.stderr, 200)}` : 'agent show 未返回可解析的会话信息'
+        continue
+      }
+      const result = env.result
+      const kind = asString(result.kind)
+      const shownId = normalizeSessionId(result.orcaSessionId)
+      if (kind === 'terminal') {
+        return { verified: false, method: SHOW_METHOD, detail: '目标会话是终端 Agent，不是原生对话；未提交消息' }
+      }
+      if (kind !== 'chat') {
+        lastDetail = `agent show 返回的会话类型不是 chat（${kind ?? '未知'}）`
+        continue
+      }
+      if (shownId !== sessionId) {
+        lastDetail = 'agent show 返回的会话 ID 与启动回执不一致'
+        continue
+      }
+      const places = Array.isArray(result.places) ? result.places : []
+      const inWorkspace = places.some((place) => {
+        if (!isObject(place)) return false
+        if (place.kind !== 'chat') return false
+        const placeWorktree = asString(place.worktreeId)
+        const placeWorkspace = asString(place.workspace)
+        return (
+          placeWorktree === ws.id ||
+          placeWorktree === ws.selector ||
+          placeWorkspace === ws.name ||
+          placeWorkspace === ws.id
+        )
+      })
+      if (!inWorkspace) {
+        lastDetail = `agent show 未确认该原生对话位于目标工作区 ${ws.name}`
+        continue
+      }
+      return {
+        verified: true,
+        method: SHOW_METHOD,
+        detail: `已确认 kind=chat、会话 ID 与目标工作区 ${ws.name} 一致`
+      }
+    }
+    return { verified: false, method: SHOW_METHOD, detail: lastDetail }
+  }
+
+  function applySendResult(
+    record: AnalysisChatRecord,
+    res: AnalysisCliResult,
+    fallbackRequestId?: string | null
+  ): AnalysisChatRecord {
+    const env = parseEnvelope(res.stdout)
+    if (!env) {
+      const detail = res.stderr
+        ? `发送回执无法解析：${sanitizeText(res.stderr, 200)}`
+        : res.exitCode === null
+          ? '无法启动 Orca CLI 发送请求'
+          : '发送回执为空或无法解析'
+      const keptRequestId = asString(fallbackRequestId)
+      return withStatus(withStep(record, { at: nowIso(), phase: 'send', result: 'unconfirmed', detail }), 'send_unconfirmed', {
+        error: { code: 'send_receipt_unreadable', message: detail },
+        requestId: keptRequestId,
+        retryKind: keptRequestId ? 'send' : 'none'
+      })
+    }
+    if (!env.ok) {
+      const code = env.error.code ?? 'send_error'
+      const message = sanitizeMessage(env.error.message ?? '发送命令失败')
+      const data = isObject(env.error.data) ? env.error.data : {}
+      const requestId =
+        asString(data.orchestrationRequestId) ??
+        asString(data.requestId) ??
+        asString(env.error.requestId) ??
+        asString(fallbackRequestId)
+      const step = { at: nowIso(), phase: 'send' as const, result: 'error', detail: `${code}: ${message}` }
+      if (DEFINITE_SEND_REJECT_CODES[code] && !requestId) {
+        return withStatus(withStep(record, step), 'send_rejected', {
+          error: { code, message },
+          retryKind: 'none',
+          retrySafe: false
+        })
+      }
+      return withStatus(withStep(record, step), 'send_unconfirmed', {
+        requestId,
+        retryKind: requestId ? 'send' : 'none',
+        retrySafe: false,
+        error: { code, message }
+      })
+    }
+    const result = isObject(env.result) ? env.result : null
+    const status = asString(result?.status)
+    if (status === 'refused') {
+      const code = asString(result?.code) ?? 'send_refused'
+      const message = sanitizeMessage(asString(result?.message) ?? '宿主拒绝发送')
+      return withStatus(withStep(record, { at: nowIso(), phase: 'send', result: 'refused', detail: `${code}: ${message}` }), 'send_rejected', {
+        error: { code, message },
+        retryKind: 'none'
+      })
+    }
+    if (status === 'accepted') {
+      const receipt = isObject(result?.receipt) ? result.receipt : null
+      const requestId = asString(receipt?.requestId)
+      const delivery = asString(receipt?.delivery) ?? 'accepted'
+      if (!requestId) {
+        const detail = '发送回执缺少请求 ID，无法继续核对结果；未重发'
+        const keptRequestId = asString(fallbackRequestId)
+        return withStatus(withStep(record, { at: nowIso(), phase: 'send', result: 'unconfirmed', detail }), 'send_unconfirmed', {
+          error: { code: 'receipt_missing_request_id', message: detail },
+          requestId: keptRequestId,
+          retryKind: keptRequestId ? 'send' : 'none'
+        })
+      }
+      const receiptSession = normalizeSessionId(receipt?.orcaSessionId)
+      if (receiptSession && receiptSession !== record.sessionId) {
+        const detail = '发送回执的会话 ID 与已确认目标不一致；未重发'
+        return withStatus(withStep(record, { at: nowIso(), phase: 'send', result: 'unconfirmed', detail }), 'send_unconfirmed', {
+          error: { code: 'receipt_session_mismatch', message: detail },
+          retryKind: 'none'
+        })
+      }
+      return withStatus(
+        withStep(record, { at: nowIso(), phase: 'send', result: 'accepted', detail: `已接收，请求 ID ${requestId}（${delivery}）` }),
+        'accepted',
+        {
+          accepted: true,
+          outcomeConfirmed: false,
+          succeeded: false,
+          requestId,
+          retryKind: 'none',
+          retrySafe: false,
+          error: null,
+          result: { outcome: delivery, turn: null }
+        }
+      )
+    }
+    const detail = '发送回执既未受理也未拒绝，结果未确认；未重发'
+    const keptRequestId = asString(fallbackRequestId)
+    return withStatus(withStep(record, { at: nowIso(), phase: 'send', result: 'unconfirmed', detail }), 'send_unconfirmed', {
+      error: { code: 'send_receipt_unrecognized', message: detail },
+      requestId: keptRequestId,
+      retryKind: keptRequestId ? 'send' : 'none'
+    })
+  }
+
+  async function completeAfterLaunch(
+    record: AnalysisChatRecord,
+    launchRes: AnalysisCliResult,
+    ws: AnalysisWorkspaceOption,
+    retained?: { operationId?: string | null; retrySafe?: boolean; existingSessionIds?: Set<string> }
+  ): Promise<AnalysisChatRecord> {
+    const retainedOp = retained?.operationId ?? record.operationId
+    const launchEnv = parseEnvelope(launchRes.stdout)
+
+    if (!launchEnv) {
+      const detail = launchRes.stderr
+        ? `启动回执无法解析：${sanitizeText(launchRes.stderr, 200)}`
+        : '启动回执为空或无法解析，无法确认是否已创建对话'
+      const retrySafe = Boolean(retained?.retrySafe && retainedOp)
+      return persistRecord(
+        withStatus(withStep(record, { at: nowIso(), phase: 'launch', result: 'unconfirmed', detail }), 'launch_unconfirmed', {
+          operationId: retainedOp,
+          retrySafe,
+          retryKind: retrySafe ? 'launch' : 'none',
+          error: { code: 'launch_receipt_unreadable', message: detail }
+        })
+      )
+    }
+
+    if (!launchEnv.ok) {
+      const code = launchEnv.error.code ?? 'launch_error'
+      const message = sanitizeMessage(launchEnv.error.message ?? '启动命令失败')
+      const data = isObject(launchEnv.error.data) ? launchEnv.error.data : {}
+      const operationId = asString(data.operationId) ?? retainedOp
+      const unknownOutcome =
+        Boolean(UNKNOWN_LAUNCH_CODES[code]) ||
+        data.launchOutcome === 'unknown' ||
+        data.retrySafe === true ||
+        Boolean(retained?.retrySafe && operationId)
+      if (unknownOutcome) {
+        const retrySafe = (data.retrySafe === true || Boolean(retained?.retrySafe)) && Boolean(operationId)
+        const detail = `${code}: ${message}${operationId ? `；操作 ID ${operationId}` : ''}`
+        return persistRecord(
+          withStatus(withStep(record, { at: nowIso(), phase: 'launch', result: 'unconfirmed', detail }), 'launch_unconfirmed', {
+            operationId,
+            retrySafe,
+            retryKind: retrySafe ? 'launch' : 'none',
+            error: { code, message: sanitizeMessage(message) }
+          })
+        )
+      }
+      return persistRecord(
+        withStatus(
+          withStep(record, { at: nowIso(), phase: 'launch', result: 'rejected', detail: `${code}: ${message}` }),
+          'launch_rejected',
+          {
+            error: { code, message: sanitizeMessage(message) },
+            retryKind: 'none',
+            retrySafe: false
+          }
+        )
+      )
+    }
+
+    const launchResult = isObject(launchEnv.result) ? launchEnv.result : null
+    const outcome = launchResult && isObject(launchResult.outcome) ? launchResult.outcome : null
+    const operationId = asString(launchResult?.operationId) ?? retainedOp
+    if (!outcome) {
+      const detail = '启动回执缺少 outcome，无法确认目标'
+      return persistRecord(
+        withStatus(withStep(record, { at: nowIso(), phase: 'launch', result: 'unconfirmed', detail }), 'launch_unconfirmed', {
+          operationId,
+          error: { code: 'launch_receipt_malformed', message: detail },
+          retryKind: 'none'
+        })
+      )
+    }
+    const kind = asString(outcome.kind)
+    if (kind === 'terminal') {
+      const detail = '宿主未创建原生对话而是打开了终端；未向该终端或现有 Worker 发送任何消息'
+      return persistRecord(
+        withStatus(withStep(record, { at: nowIso(), phase: 'launch', result: 'unexpected_terminal', detail }), 'launch_unexpected_terminal', {
+          operationId,
+          error: { code: 'unexpected_terminal', message: detail },
+          retryKind: 'none',
+          retrySafe: false
+        })
+      )
+    }
+    if (kind !== 'structured') {
+      const detail = `未知的启动结果类型（${kind ?? '缺失'}），无法确认目标`
+      return persistRecord(
+        withStatus(withStep(record, { at: nowIso(), phase: 'launch', result: 'unconfirmed', detail }), 'launch_unconfirmed', {
+          operationId,
+          error: { code: 'launch_outcome_unknown', message: detail },
+          retryKind: 'none',
+          retrySafe: false
+        })
+      )
+    }
+    const sessionId = normalizeSessionId(outcome.sessionId)
+    if (!sessionId) {
+      const detail = '启动回执返回了空会话 ID，未提交任何消息'
+      return persistRecord(
+        withStatus(withStep(record, { at: nowIso(), phase: 'launch', result: 'empty_session_id', detail }), 'launch_unconfirmed', {
+          operationId,
+          error: { code: 'empty_session_id', message: detail },
+          retryKind: 'none',
+          retrySafe: false
+        })
+      )
+    }
+    if (retained?.existingSessionIds?.has(sessionId)) {
+      const detail = '启动回执指向启动前已存在的会话，不能视为新建原生对话；未提交任何消息'
+      return persistRecord(
+        withStatus(withStep(record, { at: nowIso(), phase: 'identify', result: 'existing_session', detail }), 'launch_unconfirmed', {
+          operationId,
+          error: { code: 'existing_session_returned', message: detail },
+          retryKind: 'none',
+          retrySafe: false
+        })
+      )
+    }
+    const address = sessionAddressOf(sessionId)
+    record = withStep(record, {
+      at: nowIso(),
+      phase: 'launch',
+      result: 'structured',
+      detail: `已创建空原生对话 ${address}${operationId ? `，操作 ID ${operationId}` : ''}`
+    })
+
+    const identity = await verifyIdentity(sessionId, ws, address)
+    if (!identity.verified) {
+      return persistRecord(
+        withStatus(withStep(record, { at: nowIso(), phase: 'identify', result: 'unverified', detail: identity.detail }), 'launch_unconfirmed', {
+          operationId,
+          identity,
+          error: { code: 'identity_unverified', message: identity.detail },
+          retryKind: 'none',
+          retrySafe: false
+        })
+      )
+    }
+
+    record = await persistRecord(
+      withStatus(
+        withStep(record, { at: nowIso(), phase: 'identify', result: 'verified', detail: identity.detail }),
+        'sending',
+        {
+          sessionId,
+          sessionAddress: address,
+          operationId,
+          identity,
+          retrySafe: false,
+          retryKind: 'none'
+        }
+      )
+    )
+
+    if (!cli || !cli.available) {
+      return persistRecord(
+        withStatus(
+          withStep(record, { at: nowIso(), phase: 'send', result: 'unavailable', detail: 'Orca CLI 在提交前不可用，未发送消息' }),
+          'send_rejected',
+          {
+            error: { code: 'cli_unavailable', message: 'Orca CLI 在提交前不可用，未发送消息。' },
+            retryKind: 'none'
+          }
+        )
+      )
+    }
+
+    const sendRes = await safeCliRun(cli, ['agent', 'send', address, record.copyText, '--json'])
+    return persistRecord(applySendResult(record, sendRes))
+  }
+
+  async function executeStart(analysisId: string, input: AnalysisChatInput): Promise<AnalysisChatRecord> {
+    const copyText = buildCopyText(input)
+    const caps = await capabilities({ workspaceId: input.workspaceId })
+    const agent = normalizeAgent(input.agent)
+    const ws = caps.workspaces.find((w) => w.id === input.workspaceId) ?? null
+    const base = makeRecord(analysisId, input, ws, agent, copyText)
+    const blockedReasons: string[] = []
+    if (!caps.cli.available) blockedReasons.push('未发现 Orca CLI')
+    else if (caps.cli.supportsChatSurface === false) blockedReasons.push('当前 CLI 不支持原生 Chat 启动')
+    if (!caps.skill.available) blockedReasons.push(`缺少 ${ANALYSIS_SKILL_NAME} Skill`)
+    if (!caps.privateIndex.available) blockedReasons.push('插件私有索引/存储不可用')
+    if (!agent) blockedReasons.push('未指定有效的 Agent')
+    if (!ws) blockedReasons.push('未明确选择唯一的目标工作区')
+    if (!copyText.trim()) blockedReasons.push('缺少脱敏摘要或分析提示词')
+
+    if (blockedReasons.length > 0 || !cli || !cli.available || !agent || !ws) {
+      const detail = blockedReasons.length > 0 ? blockedReasons.join('；') : '能力条件未满足'
+      return withStatus(
+        withStep(base, { at: nowIso(), phase: 'capability', result: 'blocked', detail }),
+        'blocked',
+        {
+          error: { code: 'preconditions_not_met', message: `${detail}。未启动对话、未发送消息。` }
+        }
+      )
+    }
+
+    const launchArgs = ['agent', 'launch', '--agent', agent, '--worktree', ws.selector, '--surface', 'chat']
+    if (input.focus !== false) launchArgs.push('--focus')
+    launchArgs.push('--json')
+
+    let record = withStatus(
+      withStep(base, { at: nowIso(), phase: 'capability', result: 'ok', detail: `CLI ${caps.cli.version ?? '版本未知'}，Skill 与私有索引可用` }),
+      'launching',
+      {}
+    )
+    record = await persistRecord(record)
+    const existingSessionIds = await listExistingAgentSessions(orca, ws.id)
+    const launchRes = await safeCliRun(cli, launchArgs)
+    return completeAfterLaunch(record, launchRes, ws, { existingSessionIds })
+  }
+
+  async function start(input: AnalysisChatInput): Promise<AnalysisChatRecord> {
+    const analysisId = normalizeAnalysisId(input?.analysisId)
+    await ensureRecordsLoaded()
+    const pending = startInFlight.get(analysisId)
+    if (pending) return pending
+    const existing = records.get(analysisId)
+    if (existing) return existing
+    const task = executeStart(analysisId, input)
+    startInFlight.set(analysisId, task)
+    try {
+      return await task
+    } finally {
+      startInFlight.delete(analysisId)
+    }
+  }
+
+  async function wait(input: { analysisId: string; timeoutSec?: number }): Promise<AnalysisChatRecord> {
+    const analysisId = asString(input?.analysisId)
+    if (!analysisId) {
+      const err = new Error('缺少分析标识 analysisId') as Error & { code: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    await ensureRecordsLoaded()
+    const existing = records.get(analysisId)
+    if (!existing) {
+      const err = new Error('未找到该分析请求的会话关联') as Error & { code: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const queryable =
+      Boolean(existing.requestId) &&
+      (existing.status === 'accepted' ||
+        existing.status === 'running' ||
+        existing.status === 'send_unconfirmed' ||
+        existing.status === 'unconfirmed')
+    if (!queryable) return existing
+    if (!cli || !cli.available) {
+      return withStatus(
+        withStep(existing, { at: nowIso(), phase: 'wait', result: 'unavailable', detail: 'Orca CLI 不可用，无法查询回执' }),
+        'unconfirmed',
+        { error: { code: 'wait_cli_unavailable', message: 'Orca CLI 不可用，无法查询该请求的回执；未重发。' } }
+      )
+    }
+    const rawTimeout = Number(input?.timeoutSec)
+    const timeoutSec = Number.isFinite(rawTimeout) ? Math.max(1, Math.min(600, Math.floor(rawTimeout))) : 5
+    const requestId = existing.requestId!
+    const res = await safeCliRun(cli, ['agent', 'wait', requestId, '--timeout', String(timeoutSec), '--json'])
+    const env = parseEnvelope(res.stdout)
+    if (!env || !env.ok || !isObject(env.result)) {
+      const detail = res.stderr
+        ? `等待回执失败：${sanitizeText(res.stderr, 200)}`
+        : '等待回执无法解析'
+      return persistRecord(
+        withStatus(withStep(existing, { at: nowIso(), phase: 'wait', result: 'failed', detail }), 'unconfirmed', {
+          error: { code: 'wait_query_failed', message: `${detail}；未重发消息，可在 Orca 中查看该会话。` }
+        })
+      )
+    }
+    const result = env.result
+    const waitStatus = asString(result.status)
+    const reason = asString(result.reason)
+    const stage = asString(result.stage)
+    if (waitStatus === 'done') {
+      const outcome = asString(result.outcome) ?? 'unknown'
+      const turn = result.turn === 'shared' ? 'shared' : 'own'
+      if (outcome === 'success') {
+        return persistRecord(
+          withStatus(
+            withStep(existing, { at: nowIso(), phase: 'wait', result: 'done', detail: `回合结束：success（${turn}）` }),
+            'completed',
+            {
+              accepted: true,
+              outcomeConfirmed: true,
+              succeeded: true,
+              error: null,
+              result: { outcome, turn }
+            }
+          )
+        )
+      }
+      return persistRecord(
+        withStatus(
+          withStep(existing, { at: nowIso(), phase: 'wait', result: 'done', detail: `回合结束：${outcome}（${turn}）` }),
+          'failed',
+          {
+            accepted: true,
+            outcomeConfirmed: true,
+            succeeded: false,
+            error: { code: 'turn_failed', message: `回合已结束但未成功：${outcome}` },
+            result: { outcome, turn }
+          }
+        )
+      )
+    }
+    if (waitStatus === 'timed_out') {
+      return persistRecord(
+        withStatus(
+          withStep(existing, { at: nowIso(), phase: 'wait', result: 'timed_out', detail: `仍等待：${stage ?? 'unknown'}` }),
+          'running',
+          {
+            accepted: true,
+            outcomeConfirmed: false,
+            succeeded: false,
+            error: null,
+            result: { outcome: 'timed_out', turn: null, stage }
+          }
+        )
+      )
+    }
+    if (waitStatus === 'unproven') {
+      return persistRecord(
+        withStatus(
+          withStep(existing, { at: nowIso(), phase: 'wait', result: 'unproven', detail: `无法证明回合归属：${reason ?? 'unknown'}` }),
+          'unconfirmed',
+          {
+            outcomeConfirmed: false,
+            succeeded: false,
+            error: { code: 'unproven', message: `无法核对回合结果：${reason ?? 'unknown'}；未重发消息。` },
+            result: { outcome: 'unproven', turn: null, reason }
+          }
+        )
+      )
+    }
+    if (waitStatus === 'fenced') {
+      return persistRecord(
+        withStatus(
+          withStep(existing, { at: nowIso(), phase: 'wait', result: 'fenced', detail: `会话已切换：${reason ?? 'unknown'}` }),
+          'unconfirmed',
+          {
+            outcomeConfirmed: false,
+            succeeded: false,
+            error: { code: 'fenced', message: `会话内容已被替换，无法追踪该回合：${reason ?? 'unknown'}；未重发消息。` },
+            result: { outcome: 'fenced', turn: null, reason }
+          }
+        )
+      )
+    }
+    if (waitStatus === 'refused') {
+      return persistRecord(
+        withStatus(
+          withStep(existing, { at: nowIso(), phase: 'wait', result: 'refused', detail: `发送被拒绝：${reason ?? 'unknown'}` }),
+          'failed',
+          {
+            outcomeConfirmed: true,
+            succeeded: false,
+            error: { code: 'refused', message: `Agent 拒绝了该消息：${reason ?? 'unknown'}` },
+            result: { outcome: 'refused', turn: null, reason }
+          }
+        )
+      )
+    }
+    return persistRecord(
+      withStatus(
+        withStep(existing, { at: nowIso(), phase: 'wait', result: 'unconfirmed', detail: `未知等待状态：${waitStatus ?? '缺失'}` }),
+        'unconfirmed',
+        {
+          outcomeConfirmed: false,
+          succeeded: false,
+          error: { code: 'wait_unrecognized', message: '等待回执状态未知，无法确认结果；未重发消息。' },
+          result: { outcome: waitStatus ?? 'unknown', turn: null, reason }
+        }
+      )
+    )
+  }
+
+  async function executeReplay(record: AnalysisChatRecord): Promise<AnalysisChatRecord> {
+    if (!cli || !cli.available) return record
+    if (record.status === 'send_unconfirmed' && record.requestId && record.sessionAddress) {
+      const res = await safeCliRun(cli, [
+        'agent',
+        'send',
+        record.sessionAddress,
+        record.copyText,
+        '--json',
+        '--retry-request',
+        record.requestId
+      ])
+      const marked = withStep(record, {
+        at: nowIso(),
+        phase: 'replay',
+        result: 'send_replay',
+        detail: `按原请求 ID ${record.requestId} 重放发送，不生成新请求 ID`
+      })
+      return persistRecord(applySendResult(marked, res, record.requestId))
+    }
+    if (
+      record.status === 'launch_unconfirmed' &&
+      record.retrySafe &&
+      record.operationId &&
+      record.target.worktreeSelector
+    ) {
+      const ws: AnalysisWorkspaceOption = {
+        id: record.target.workspaceId ?? record.target.workspaceName ?? '',
+        name: record.target.workspaceName ?? record.target.workspaceId ?? '',
+        kind: 'worktree',
+        branch: null,
+        selector: record.target.worktreeSelector,
+        hostId: 'local'
+      }
+      const args = ['agent', 'launch', '--agent', record.target.agent, '--worktree', ws.selector, '--surface', 'chat']
+      if (record.target.focusRequested) args.push('--focus')
+      args.push('--retry-launch', record.operationId, '--json')
+      const res = await safeCliRun(cli, args)
+      const marked = withStep(record, {
+        at: nowIso(),
+        phase: 'replay',
+        result: 'launch_replay',
+        detail: `按原操作 ID ${record.operationId} 重放启动，不新建启动`
+      })
+      return completeAfterLaunch(marked, res, ws, { operationId: record.operationId, retrySafe: true })
+    }
+    return record
+  }
+
+  async function replay(input: { analysisId: string }): Promise<AnalysisChatRecord> {
+    const analysisId = asString(input?.analysisId)
+    if (!analysisId) {
+      const err = new Error('缺少分析标识 analysisId') as Error & { code: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    await ensureRecordsLoaded()
+    const existing = records.get(analysisId)
+    if (!existing) {
+      const err = new Error('未找到该分析请求的会话关联') as Error & { code: string }
+      err.code = 'invalid_params'
+      throw err
+    }
+    const pending = replayInFlight.get(analysisId)
+    if (pending) return pending
+    const task = executeReplay(existing)
+    replayInFlight.set(analysisId, task)
+    try {
+      return await task
+    } finally {
+      replayInFlight.delete(analysisId)
+    }
+  }
+
+  async function list(): Promise<AnalysisChatListOutput> {
+    await ensureRecordsLoaded()
+    const sorted = [...records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    return { records: sorted }
+  }
+
+  return { capabilities, start, wait, replay, list }
+}

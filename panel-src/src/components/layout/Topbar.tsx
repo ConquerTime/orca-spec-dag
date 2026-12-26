@@ -223,6 +223,17 @@ export default function Topbar() {
           <span>{fmtTime(fr.githubSyncedAt || fr.localAt)}</span>
         </button>
         <button
+          id="btn-analysis"
+          className="icon-btn analysis-entry-btn"
+          type="button"
+          title="AI 分析：检测能力并安全发起独立原生对话"
+          aria-label="AI 分析"
+          onClick={() => dashboardActions.openAnalysis()}
+        >
+          <Icon name="bot" size={13} />
+          <span>AI 分析</span>
+        </button>
+        <button
           id="btn-refresh"
           className={`icon-btn${state.refreshing ? ' spin' : ''}`}
           type="button"
