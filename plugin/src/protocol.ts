@@ -1592,6 +1592,139 @@ export type SnapshotTraceData = {
   filters: SnapshotTraceFilters
   access: 'verified' | 'unverified'
 }
+/** One participant lane in the collaboration sequence view. */
+export type SnapshotSequenceParticipantKind = 'human' | 'coordinator' | 'worker' | 'subagent' | 'unknown'
+
+export type SnapshotSequenceParticipant = {
+  participantId: string
+  kind: SnapshotSequenceParticipantKind
+  label: string
+  sessionId: string | null
+  dispatchId: string | null
+  runId: string | null
+  parentParticipantId: string | null
+  agentName: string | null
+  basis: string
+}
+
+export type SnapshotSequenceEndpoint = {
+  participantId: string
+  kind: SnapshotSequenceParticipantKind
+  label: string
+  confirmed: boolean
+  sessionId: string | null
+  dispatchId: string | null
+}
+
+export type SnapshotSequenceEventKind =
+  | 'dispatch'
+  | 'ask'
+  | 'reply'
+  | 'delegate'
+  | 'return'
+  | 'tool'
+  | 'error'
+  | 'compaction'
+
+export type SnapshotSequenceEventStatus = 'ok' | 'error' | 'in_progress' | 'missing'
+
+export type SnapshotSequenceAnchor = {
+  start: number | null
+  end: number | null
+  participantIds: string[]
+  sessionIds: string[]
+  dispatchIds: string[]
+  runIds: string[]
+}
+
+export type SnapshotSequenceEvent = {
+  eventId: string
+  kind: SnapshotSequenceEventKind
+  from: SnapshotSequenceEndpoint
+  to: SnapshotSequenceEndpoint
+  at: number | null
+  start: number | null
+  end: number | null
+  durationSec: number | null
+  status: SnapshotSequenceEventStatus
+  basis: string
+  source: string
+  sessionId: string | null
+  dispatchId: string | null
+  runId: string | null
+  taskId: string | null
+  callId: string | null
+  messageId: string | null
+  replyToEventId: string | null
+  retry: boolean
+  retryOf: string | null
+  retryBasis: string | null
+  followUpOf: string | null
+  toolFamily: string | null
+  toolCategory: string | null
+  toolName: string | null
+  standalone: boolean
+  replyDelaySec: number | null
+  gapKind: 'reply_interval_only' | null
+  idleSec: null
+  parallelWith: string[]
+  delegateEventId: string | null
+  confidence: 'observed' | 'inferred' | 'unknown'
+  timelineAnchor: SnapshotSequenceAnchor
+}
+
+export type SnapshotSequenceToolGroup = {
+  groupId: string
+  participantId: string
+  toolCategory: string
+  toolFamily: string
+  start: number | null
+  end: number | null
+  count: number
+  eventIds: string[]
+  defaultCollapsed: true
+}
+
+export type SnapshotSequenceParallelWindow = {
+  parallelId: string
+  start: number
+  end: number
+  durationSec: number
+  participantIds: string[]
+  dispatchIds: string[]
+  basis: string
+  detail: string
+  timelineAnchor: SnapshotSequenceAnchor
+}
+
+export type SnapshotSequenceFilters = {
+  participantId: string | null
+  sessionId: string | null
+  dispatchId: string | null
+  toolFamily: string | null
+  kinds: SnapshotSequenceEventKind[]
+  windowStart: number | null
+  windowEnd: number | null
+}
+
+export type SnapshotSequenceData = {
+  participants: SnapshotSequenceParticipant[]
+  events: SnapshotSequenceEvent[]
+  toolGroups: SnapshotSequenceToolGroup[]
+  parallelWindows: SnapshotSequenceParallelWindow[]
+  gaps: SnapshotTraceGap[]
+  filters: SnapshotSequenceFilters
+  access: 'verified' | 'unverified'
+  notes: string[]
+  window: { start: number | null; end: number | null }
+}
+export type SnapshotSequenceCore = {
+  participants: SnapshotSequenceParticipant[]
+  events: SnapshotSequenceEvent[]
+  parallelWindows: SnapshotSequenceParallelWindow[]
+  gaps: SnapshotTraceGap[]
+  notes: string[]
+}
 
 export type SnapshotEvidenceSelectionInput = {
   dispatchId?: string | null
@@ -1650,6 +1783,7 @@ export type SnapshotAccessCaller = {
 
 export type SnapshotEvidenceTrustTarget =
   | { kind: 'trace'; filters: SnapshotTraceFilters }
+  | { kind: 'sequence'; filters: SnapshotSequenceFilters }
   | { kind: 'evidence'; ref: string; selection: SnapshotEvidenceSelectionInput }
 
 /**
@@ -1658,7 +1792,7 @@ export type SnapshotEvidenceTrustTarget =
  * index contents are never authority; when no trusted port is available the Worker denies body.
  */
 export type SnapshotEvidenceTrustRequest = {
-  operation: 'trace' | 'evidence'
+  operation: 'trace' | 'sequence' | 'evidence'
   caller: SnapshotAccessCaller
   snapshot: {
     snapshotId: string
@@ -1712,7 +1846,7 @@ export type SnapshotTraceSessionRecord = {
   reason: string | null
 }
 
-export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns' | 'trace' | 'evidence'
+export type SnapshotQueryKind = 'summary' | 'tasks' | 'turns' | 'trace' | 'sequence' | 'evidence'
 
 export type SnapshotPageInfo = {
   kind: SnapshotQueryKind
@@ -1742,6 +1876,9 @@ export type SnapshotQueryInput = {
   radiusSec?: number | null
   windowStart?: number | null
   windowEnd?: number | null
+  participantId?: string | null
+  toolFamily?: string | null
+  sequenceKinds?: SnapshotSequenceEventKind[] | null
   ref?: string | null
   selection?: SnapshotEvidenceSelectionInput | null
   maxChars?: number | null
@@ -1752,6 +1889,7 @@ export type SnapshotQueryData =
   | SnapshotTasksData
   | SnapshotTurnsData
   | SnapshotTraceData
+  | SnapshotSequenceData
   | SnapshotEvidenceData
 
 export type SnapshotQueryResponse<T extends SnapshotQueryData = SnapshotQueryData> = {

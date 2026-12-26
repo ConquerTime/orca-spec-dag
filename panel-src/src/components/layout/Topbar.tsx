@@ -150,6 +150,16 @@ export default function Topbar() {
           >
             时间轴
           </button>
+          <button
+            id="mode-sequence"
+            className={`seg-btn${state.mode === 'sequence' ? ' active' : ''}`}
+            type="button"
+            role="tab"
+            title="协作时序图：按参与者核对派发、提问、回复、返回与并行依据"
+            onClick={() => dashboardActions.setMode('sequence')}
+          >
+            时序
+          </button>
         </div>
         <select
           id="run-select"
@@ -169,7 +179,7 @@ export default function Topbar() {
         </select>
       </div>
 
-      {state.mode !== 'overview' ? (
+      {state.mode !== 'overview' && state.mode !== 'sequence' ? (
         <div id="filter-bar" className="filters" aria-label="五态筛选">
           {filters.map((f) => (
             <button
@@ -188,7 +198,7 @@ export default function Topbar() {
       ) : null}
 
       <div className="tb-group tb-right">
-        {state.mode !== 'overview' ? (
+        {state.mode !== 'overview' && state.mode !== 'sequence' ? (
           <div className="search-wrap">
             <span id="search-ico" className="search-ico">
               <Icon name="search" size={12} />
@@ -267,7 +277,7 @@ export default function Topbar() {
         >
           <Icon name="settings" size={13} />
         </button>
-        {state.mode !== 'overview' ? (
+        {state.mode !== 'overview' && state.mode !== 'sequence' ? (
           <>
             <button
               id="btn-toggle-left"

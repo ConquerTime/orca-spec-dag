@@ -120,10 +120,15 @@ node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-dat
 node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
 node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId> --kind tool,error,compaction
+node plugin/bin/specdag-query.mjs sequence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --session <sessionId>
 node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400
 ```
 
-输出包含时区、数据时间、规则/数据/快照版本、去重用量与缺失原因；过期版本或索引版本不兼容会明确失败并给出初始化提示，不会静默改用新数据。独立只读 CLI 无法核验宿主调用身份：`summary`/`tasks`/`turns` 安全数值查询保持可用；`trace` 返回未核验空集合与 `host_verification_unavailable` 缺口；`evidence` 拒绝正文并返回缺口，不信任 `--requester`、`--analysis`、可读索引明文或任意日志根。受限追踪与证据正文需由 Worker/宿主侧的受控信任端口核验调用方身份与快照范围后开放，详见 [plugin/README.md](plugin/README.md)。
+输出包含时区、数据时间、规则/数据/快照版本、去重用量与缺失原因；过期版本或索引版本不兼容会明确失败并给出初始化提示，不会静默改用新数据。独立只读 CLI 无法核验宿主调用身份：`summary`/`tasks`/`turns` 安全数值查询保持可用；`trace`/`sequence` 返回未核验空集合与 `host_verification_unavailable` 缺口；`evidence` 拒绝正文并返回缺口，不信任 `--requester`、`--analysis`、可读索引明文或任意日志根。受限追踪、通信时序与证据正文需由 Worker/宿主侧的受控信任端口核验调用方身份与快照范围后开放，详见 [plugin/README.md](plugin/README.md)。
+
+### 协作时序图（顶栏「时序」）
+
+在面板顶栏切换到「时序」即可按参与者核对派发、提问、回复、委派、返回与并行依据：默认隐藏连续成功的工具明细（可按工具类别展开/折叠，失败与进行中单列），无法确认对端时显示「未知」，两个独立消息不会因时间相近被合并；测试失败后的另一条 Shell 命令不标重试，回复间隔仅显示实测间隔而不计为 Agent 停工。点击任意事件或「定位时段到时间轴」可返回原时间轴并高亮相同时段、展开对应派发。
 
 ### 构建面板
 

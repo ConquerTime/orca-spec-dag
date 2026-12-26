@@ -20,11 +20,11 @@ const TRACE_KINDS = ['tool', 'error', 'compaction', 'model_activity']
 const HOST_VERIFICATION_MESSAGE =
   '当前宿主无法核验调用方会话与授权范围；仅提供已脱敏摘要、任务与逐轮用量，不开放追踪与证据正文'
 
-const USAGE = `用法: specdag-query <summary|tasks|turns|trace|evidence> --snapshot <id> --revision <n> [选项]
+const USAGE = `用法: specdag-query <summary|tasks|turns|trace|sequence|evidence> --snapshot <id> --revision <n> [选项]
 
 说明:
   summary/tasks/turns 仅返回已脱敏的结构与数值查询，始终可用。
-  独立 CLI 没有可核验的宿主调用身份，trace 返回未核验空集合与缺口，evidence 拒绝正文；
+  独立 CLI 没有可核验的宿主调用身份，trace/sequence 返回未核验空集合与缺口，evidence 拒绝正文；
   --requester、--analysis、--orca-dir、--claude-root、--codex-root 仅为兼容/诊断保留，
   不建立信任，也不读取任意日志根。
 
@@ -35,10 +35,12 @@ const USAGE = `用法: specdag-query <summary|tasks|turns|trace|evidence> --snap
   --revision <n>      固定版本号；版本不一致或过期会明确失败，不会静默改用新数据
   --limit <n>         分页大小（默认 200，最大 5000；响应超过 500 KiB 时自动分页）
   --cursor <cursor>   上一页返回的 nextCursor
-  --dispatch <id>     turns/trace 筛选单个派发；evidence 作为对象选区
-  --session <id>      trace：筛选目标会话
+  --dispatch <id>     turns/trace/sequence 筛选单个派发；evidence 作为对象选区
+  --session <id>      trace/sequence：筛选目标会话
+  --participant <id>  sequence：筛选参与者（如 coordinator:会话、worker:派发）
+  --tool-family <f>   sequence：按工具类别/服务筛选（shell、test、file、web、mcp:服务）
   --turn <id>         trace：锚定可疑轮次；evidence：轮次选区
-  --kind <k[,k]>      trace：筛选 tool、error、compaction、model_activity
+  --kind <k[,k]>      trace：筛选 tool、error、compaction、model_activity；sequence：筛选事件类型
   --around <sec>      trace：按时间锚定附近事件（秒）
   --radius <sec>      trace：附近窗口半径（秒，默认 60）
   --window-start <s>  选区左边界（含，秒）
@@ -73,6 +75,8 @@ function parseArgs(argv) {
     'requester',
     'analysis',
     'session',
+    'participant',
+    'tool-family',
     'turn',
     'kind',
     'around',
@@ -279,6 +283,57 @@ function normalizeKinds(raw) {
   return out
 }
 
+const SEQUENCE_KINDS = ['dispatch', 'ask', 'reply', 'delegate', 'return', 'tool', 'error', 'compaction']
+
+function normalizeSequenceKinds(raw) {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : []
+  const out = []
+  for (const item of list) {
+    const k = String(item).trim()
+    if (SEQUENCE_KINDS.includes(k) && !out.includes(k)) out.push(k)
+  }
+  return out
+}
+
+function normalizeSequenceFilters(flags) {
+  return {
+    participantId: strFlag(flags.participant),
+    sessionId: strFlag(flags.session),
+    dispatchId: strFlag(flags.dispatch),
+    toolFamily: strFlag(flags['tool-family']),
+    kinds: normalizeSequenceKinds(flags.kind),
+    windowStart: numFlag(flags['window-start']),
+    windowEnd: numFlag(flags['window-end'])
+  }
+}
+
+function unverifiedSequenceResponse(meta, flags) {
+  const filters = normalizeSequenceFilters(flags)
+  const limit = normalizeLimit(flags.limit)
+  const offset = parseCursor(flags.cursor)
+  const page = buildPage('sequence', limit, offset, 0, 0)
+  const response = finalizeBytes({
+    meta,
+    kind: 'sequence',
+    page,
+    data: {
+      participants: [],
+      events: [],
+      toolGroups: [],
+      parallelWindows: [],
+      gaps: [{ code: 'host_verification_unavailable', message: HOST_VERIFICATION_MESSAGE }],
+      filters,
+      access: 'unverified',
+      notes: [],
+      window: { start: filters.windowStart, end: filters.windowEnd }
+    }
+  })
+  if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+    fail('response_too_large', '单次面板响应超过 500 KiB 预算，请缩小分页大小。')
+  }
+  return response
+}
+
 function normalizeTraceFilters(flags) {
   return {
     sessionId: strFlag(flags.session),
@@ -354,8 +409,15 @@ if (!opts.command) {
   process.exit(1)
 }
 const command = opts.command === 'usage' ? 'turns' : opts.command
-if (command !== 'summary' && command !== 'tasks' && command !== 'turns' && command !== 'trace' && command !== 'evidence') {
-  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、evidence）`)
+if (
+  command !== 'summary' &&
+  command !== 'tasks' &&
+  command !== 'turns' &&
+  command !== 'trace' &&
+  command !== 'sequence' &&
+  command !== 'evidence'
+) {
+  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、sequence、evidence）`)
 }
 const snapshotId = (opts.flags.snapshot || '').trim()
 if (!snapshotId) fail('invalid_params', '缺少 --snapshot <id>')
@@ -365,8 +427,8 @@ if (!Number.isInteger(revision) || revision < 1) {
   fail('invalid_params', '缺少固定版本 --revision <n>：旧版本不会被静默替换为最新数据，请重新固定范围。')
 }
 const dispatchId = opts.flags.dispatch !== undefined && String(opts.flags.dispatch).trim() ? String(opts.flags.dispatch).trim() : null
-if (dispatchId && command !== 'turns' && command !== 'trace' && command !== 'evidence') {
-  fail('invalid_params', '--dispatch 仅适用于 turns、trace 或 evidence 查询')
+if (dispatchId && command !== 'turns' && command !== 'trace' && command !== 'sequence' && command !== 'evidence') {
+  fail('invalid_params', '--dispatch 仅适用于 turns、trace、sequence 或 evidence 查询')
 }
 const db = openIndex(resolveDbPath(opts.flags))
 let response
@@ -388,6 +450,8 @@ try {
   const meta = JSON.parse(String(row.meta_json))
   if (command === 'trace') {
     response = unverifiedTraceResponse(meta, opts.flags)
+  } else if (command === 'sequence') {
+    response = unverifiedSequenceResponse(meta, opts.flags)
   } else if (command === 'evidence') {
     response = deniedEvidenceResponse(meta, opts.flags)
   } else if (command === 'summary') {

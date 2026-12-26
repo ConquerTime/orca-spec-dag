@@ -38,7 +38,17 @@ import type {
 } from '../../../plugin/src/protocol'
 
 export type FilterId = 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
-export type AppMode = 'overview' | 'spec' | 'run' | 'timeline'
+export type AppMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+
+export type TimelineFocus = {
+  start: number | null
+  end: number | null
+  participantIds: string[]
+  dispatchIds: string[]
+  sessionIds: string[]
+  runIds: string[]
+  nonce: number
+}
 export type OverviewFilter = 'all' | 'attention' | 'active' | 'completed'
 export type SelectedKind = 'spec' | 'node' | 'step' | null
 export type PreviewTab = 'spec' | 'result'
@@ -94,6 +104,7 @@ export type DashboardState = {
   timelineExpandedNodes: Record<string, boolean>
   timelineExpandedTasks: Record<string, boolean>
   timelineCollapsedSpecs: Record<string, boolean>
+  timelineFocus: TimelineFocus | null
 
   // Project overview (first-open home)
   overview: OverviewPayload | null
@@ -159,6 +170,7 @@ const initialState: DashboardState = {
   timelineExpandedNodes: {},
   timelineExpandedTasks: {},
   timelineCollapsedSpecs: {},
+  timelineFocus: null,
 
   overview: null,
   overviewLoading: false,
@@ -303,7 +315,7 @@ export function isCrossLinked(
 
 export function getDashboardMode(s: DashboardState = state): ViewMode {
   if (s.mode === 'timeline') return s.timelineRunId ? 'run' : 'spec'
-  if (s.mode === 'overview') return 'spec'
+  if (s.mode === 'overview' || s.mode === 'sequence') return 'spec'
   return s.mode
 }
 
@@ -761,11 +773,13 @@ async function boot(): Promise<void> {
     const theme: Theme = prefs.theme === 'light' ? 'light' : 'dark'
     if (prefs.theme) applyThemeClass(theme)
     const dashboard = previewData.dashboard || null
-    const previewMode: AppMode = previewData.timeline
-      ? 'timeline'
-      : previewData.overview && !previewData.steps
-        ? 'overview'
-        : 'spec'
+    const previewMode: AppMode = previewData.sequenceOpen
+      ? 'sequence'
+      : previewData.timeline
+        ? 'timeline'
+        : previewData.overview && !previewData.steps
+          ? 'overview'
+          : 'spec'
     const patch: Partial<DashboardState> = {
       theme: prefs.theme === 'light' ? 'light' : prefs.theme === 'dark' ? 'dark' : 'dark',
       leftCollapsed: typeof prefs.leftCollapsed === 'boolean' ? prefs.leftCollapsed : false,
@@ -795,7 +809,7 @@ async function boot(): Promise<void> {
     }
     if (previewData.timeline) {
       patch.timeline = previewData.timeline
-      patch.mode = 'timeline'
+      if (!previewData.sequenceOpen) patch.mode = 'timeline'
       patch.timelineRange = previewData.timeline.range || 'all'
     }
     setState({ ...patch, booted: true })
@@ -958,6 +972,7 @@ export const dashboardActions = {
       patch.timeline = null
       patch.specFilter = 'all'
     }
+    if (mode !== 'timeline') patch.timelineFocus = null
     if (mode === 'overview') {
       patch.overview = null
       patch.overviewError = null
@@ -1217,6 +1232,47 @@ export const dashboardActions = {
 
   setTimelineZoom(z: number) {
     setState({ timelineZoom: z })
+  },
+
+  clearTimelineFocus() {
+    setState({ timelineFocus: null })
+  },
+
+  async focusTimelineWindow(focus: {
+    start: number | null
+    end: number | null
+    participantIds?: string[]
+    dispatchIds?: string[]
+    sessionIds?: string[]
+    runIds?: string[]
+  }) {
+    const alreadyTimeline = state.mode === 'timeline'
+    const next: TimelineFocus = {
+      start: focus.start,
+      end: focus.end,
+      participantIds: focus.participantIds ?? [],
+      dispatchIds: focus.dispatchIds ?? [],
+      sessionIds: focus.sessionIds ?? [],
+      runIds: focus.runIds ?? [],
+      nonce: nextNonce()
+    }
+    const patch: Partial<DashboardState> = {
+      mode: 'timeline',
+      timelineFocus: next,
+      selectedSpecKey: null,
+      selectedNodeId: null,
+      selectedStepId: null,
+      stepPaneOpen: false
+    }
+    if (!alreadyTimeline) {
+      patch.timelineRunId = null
+      patch.timeline = null
+      patch.specFilter = 'all'
+    }
+    setState(patch)
+    if (!alreadyTimeline || !state.timeline) {
+      await loadDashboard(false)
+    }
   },
 
   toggleTimelineSpecCollapsed(specKey: string) {
