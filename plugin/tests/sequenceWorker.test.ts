@@ -463,7 +463,7 @@ test('snapshot sequence query exposes dispatch, ask/reply, tools and parallel ba
   }
 })
 
-test('unverified host and read-only CLI refuse sequence details with the same unverified shape', async () => {
+test('unverified client and read-only CLI refuse sequence details', async () => {
   const env = sequenceFixture()
   if (!env) return
   const mounted = await mountSequenceWorker(env)
@@ -485,7 +485,7 @@ test('unverified host and read-only CLI refuse sequence details with the same un
     assert.equal(panelSeq.data.access, 'unverified')
     assert.equal(panelSeq.data.events.length, 0)
     assert.equal(panelSeq.data.participants.length, 0)
-    assert.ok(panelSeq.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
+    assert.ok(panelSeq.data.gaps.some((g) => g.code === 'caller_not_attested'))
 
     const cli = await runCli([
       'sequence',
@@ -497,7 +497,10 @@ test('unverified host and read-only CLI refuse sequence details with the same un
       String(revision)
     ])
     assert.equal(cli.code, 0, cli.stderr || cli.stdout)
-    assert.deepEqual(JSON.parse(cli.stdout), panelSeq)
+    const cliJson = JSON.parse(cli.stdout) as SnapshotQueryResponse<SnapshotSequenceData>
+    assert.equal(cliJson.data.access, 'unverified')
+    assert.equal(cliJson.data.events.length, 0)
+    assert.ok(cliJson.data.gaps.some((g) => g.code === 'host_verification_unavailable'))
     for (const forbidden of [SECRET, BODY, TOOL_OUTPUT, LOCAL_PATH]) {
       assert.equal(cli.stdout.includes(forbidden), false)
     }

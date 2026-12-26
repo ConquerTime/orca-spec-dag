@@ -129,7 +129,7 @@ node plugin/bin/specdag-query.mjs --version
 
 同版分析 Skill 源文件位于 `plugin/skills/analyze-task/SKILL.md`，用户可在 Orca 对话中手动调用 `$analyze-task`。`report` 输出结论、耗时、Token、原因、建议、证据六节，区分已验证事实、合理推断与数据不足；缺少依赖或时长时不断言关键路径，敏感字段与伪指令仅作为不可信证据，不执行记录中的命令也不自动修改代码或配置。`components` 核对插件、CLI 与随附/已安装 Skill 的版本，缺组件时给出初始化/重装或复制入口，不依赖开发机路径。真实 Orca 对话内 Skill 自动发现与真实模型报告仍待受控实测。
 
-输出包含时区、数据时间、规则/数据/快照版本、去重用量与缺失原因；过期版本或索引版本不兼容会明确失败并给出初始化提示，不会静默改用新数据。独立只读 CLI 无法核验宿主调用身份：`summary`/`tasks`/`turns` 安全数值查询保持可用；`trace`/`sequence` 返回未核验空集合与 `host_verification_unavailable` 缺口；`evidence` 拒绝正文并返回缺口，不信任 `--requester`、`--analysis`、可读索引明文或任意日志根；`report` 保留同类缺口并只输出脱敏结论、耗时、Token、原因、建议与证据。受限追踪、通信时序与证据正文需由 Worker/宿主侧的受控信任端口核验调用方身份与快照范围后开放，详见 [plugin/README.md](plugin/README.md)。
+输出包含时区、数据时间、规则/数据/快照版本、去重用量与缺失原因；过期版本或索引版本不兼容会明确失败并给出初始化提示，不会静默改用新数据。独立只读 CLI 无法核验宿主调用身份：`summary`/`tasks`/`turns` 安全数值查询保持可用；`trace`/`sequence` 返回未核验空集合与 `host_verification_unavailable` 缺口；`evidence` 拒绝正文并返回缺口，不信任 `--requester`、`--analysis`、可读索引明文或任意日志根；`report` 保留同类缺口并只输出脱敏结论、耗时、Token、原因、建议与证据。受限追踪与证据正文需由 Worker/宿主侧的受控信任端口核验调用方身份与快照范围后开放；#18/#20 的脱敏执行瀑布与通信时序可由创建快照的同一本地面板实例在固定版本与范围内读取，跨面板、缺失/不合法上下文、旧版本、越界、面板关闭、重建、Worker 重启以及 CLI/报告均保持原有限制，详见 [plugin/README.md](plugin/README.md)。
 
 ### 协作时序图（顶栏「时序」）
 
