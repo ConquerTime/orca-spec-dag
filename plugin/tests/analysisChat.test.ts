@@ -364,6 +364,11 @@ test('analysis chat blocks when CLI, Skill, private index or workspace capabilit
       assert.equal(caps.workspaces.length, 0)
       assert.equal(caps.cli.hint?.includes('ORCA_CLI_COMMAND'), true)
       assert.equal(caps.skill.hint?.includes('analyze-task'), true)
+      assert.ok(caps.skill.hint?.includes('~/.agents/skills/analyze-task/SKILL.md'))
+      assert.equal(caps.skill.bundled?.available, true)
+      assert.equal(caps.skill.bundled?.version, '1.0.0')
+      assert.equal(caps.skill.copy?.source, 'skills/analyze-task/SKILL.md')
+      assert.ok(caps.skill.copy?.instruction.includes('复制'))
       assert.equal(caps.privateIndex.hint?.includes('plugins-data'), true)
       assert.ok(caps.initializationHints.length >= 4)
 

@@ -51,6 +51,15 @@
 - **宿主信任端口**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口，由 `WorkerRuntimeDeps.evidenceTrust` 在 Worker/宿主侧注入；面板载荷、`--requester`、`--analysis`、索引明文或日志根不得成为授权依据。真实 Orca 宿主尚无法证明调用方会话身份时保持未注入状态：`trace` 返回 `access: "unverified"` 的空集合与 `host_verification_unavailable` 缺口，`evidence` 拒绝正文并展示缺口，不新增自造密码协议。
 - **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 执行瀑布图在宿主核验通过的快照范围内使用受限 `trace` / `evidence` 取证，未核验时仅展示安全数值查询与缺口；#20 通信时序图遵循同一范围与版本校验，同样不通过可读索引导出证据正文。
 
+### 可追溯中文复盘与分析 Skill（`$analyze-task`）
+
+- 插件随附同版 Skill 源文件 `skills/analyze-task/SKILL.md`（frontmatter `version` 与 `orca-plugin.json` 一致）。用户在 Orca 对话中手动调用 `$analyze-task` 时，Skill 按「先读 `summary` → 按需查询 `tasks` / `turns` → 仅在宿主核验通过后读取 `trace` / `evidence`」的顺序调查，不一次倾倒全量日志。
+- 报告固定覆盖 **结论、耗时、Token、原因、建议、证据** 六节，每条重要结论标 `已验证事实`、`合理推断` 或 `数据不足` 并附对象/证据引用。缺少依赖、任务时长、完成状态或覆盖记录时，不得断言全局关键路径；宿主未核验时 `host_verification_unavailable` 等缺口原样保留。
+- Worker RPC `snapshot.report` 与只读 CLI `report` 基于同一 `snapshotId + revision` 返回相同 JSON 信封：`summary` / `tasks` / `turns` 安全数值查询 + 未核验追踪缺口。报告只做纯数据转换，不执行记录或日志中的任何命令，不自动修改代码、配置、派发或合并状态；建议以 Prompt / Skill / `AGENTS.md` 草案输出（`autoApplied: false`、`requiresHumanReview: true`），由人工评估后采用。
+- 任务标题等记录文本在索引与报告中双重脱敏、折叠换行并截断；密钥、授权头、绝对本机路径与原始正文不会进入报告或 CLI 输出。报告读取私有索引保持只读，业务库与插件配置哈希不变。
+- 同版发现：CLI 支持 `--version` 与 `components`，Worker 提供 `analysis.components`，`analysis.chat.capabilities` 同时返回随附 Skill 与已安装 Skill 的版本、兼容性与复制入口。缺插件清单、CLI、随附 Skill 或已安装 Skill 时给出初始化/重装或复制到 `~/.agents/skills/analyze-task/SKILL.md` 的中文提示；诊断输出只使用相对位置或 `~` 展示路径，不依赖开发机绝对路径。
+- 未实测项：真实 Orca 对话中由 Agent 自动发现并执行 `$analyze-task`、真实模型生成的报告与追问、受控真实宿主下的 `trace` / `evidence` 正例；当前以模拟宿主 Worker 公共请求响应、只读 CLI 与干净目录复制验证为准。
+
 ```bash
 # 只读查询固定快照（summary / tasks / turns / trace / evidence；usage 为 turns 别名）
 node plugin/bin/specdag-query.mjs summary --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n>
@@ -58,9 +67,12 @@ node plugin/bin/specdag-query.mjs tasks   --index-dir "<orcaAppData>/plugins-dat
 node plugin/bin/specdag-query.mjs turns   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --dispatch <dispatchId>
 node plugin/bin/specdag-query.mjs trace   --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --turn <turnId> --radius 60 --kind tool,error,compaction
 node plugin/bin/specdag-query.mjs evidence --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --ref <evidenceRef> --dispatch <dispatchId> --max-chars 400
+node plugin/bin/specdag-query.mjs report  --index-dir "<orcaAppData>/plugins-data" --snapshot <snapshotId> --revision <n> --question-type 综合复盘
+node plugin/bin/specdag-query.mjs components --home "$HOME"
+node plugin/bin/specdag-query.mjs --version
 ```
 
-CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` 返回未核验空集合与缺口、`evidence` 拒绝正文；摘要、任务、逐轮用量保持可用。
+CLI 仅以只读方式打开私有 SQLite 索引，不修改业务库、不重建索引、不发起分析对话；`--db <path>` 可直接指向索引文件，或用环境变量 `ORCA_SPEC_DAG_INDEX` / `ORCA_SPEC_DAG_INDEX_DIR`。独立 CLI 无法核验宿主调用身份，因此 `trace` 返回未核验空集合与缺口、`evidence` 拒绝正文，`report` 保留同类缺口且只输出脱敏结论、耗时、Token、原因、建议与证据；摘要、任务、逐轮用量保持可用。`components` 与 `--version` 用于干净环境核对插件、CLI 与随附/已安装 Skill 是否同版，并给出缺组件的初始化或复制入口。
 
 ## 本地校验命令
 

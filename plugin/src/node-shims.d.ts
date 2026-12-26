@@ -4,6 +4,8 @@
 declare var process: {
   platform: string
   env: Record<string, string | undefined>
+  execPath: string
+  cwd(): string
   getBuiltinModule?(id: string): unknown
 }
 
@@ -28,6 +30,7 @@ declare module 'node:fs' {
   ): Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>
   export function statSync(path: string): { size: number; mtimeMs: number; isDirectory(): boolean; isFile(): boolean }
   export function mkdirSync(path: string, options?: { recursive?: boolean }): void
+  export function cpSync(src: string, dest: string, options?: { recursive?: boolean }): void
   export function mkdtempSync(prefix: string): string
   export function writeFileSync(path: string, data: string, encoding?: 'utf8'): void
   export function appendFileSync(path: string, data: string, encoding?: 'utf8'): void

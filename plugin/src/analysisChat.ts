@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { resolveOrcaBinary } from './discovery.ts'
 import { sanitizeText } from './localOrchestration.ts'
+import { analyzeComponents, ANALYSIS_SKILL_NAME, type AnalyzeComponentsOptions } from './analysisComponents.mjs'
 import type {
   AnalysisChatCapabilities,
   AnalysisChatInput,
@@ -21,7 +22,7 @@ import type {
 
 export const ANALYSIS_INDEX_KEY = 'analysisIndex.v1'
 export const ANALYSIS_RECORDS_KEY = 'analysisChatRecords.v1'
-export const ANALYSIS_SKILL_NAME = 'analyze-task'
+export { ANALYSIS_SKILL_NAME }
 
 export type AnalysisCliResult = {
   exitCode: number | null
@@ -41,6 +42,7 @@ export type AnalysisChatServiceOptions = {
   homeDir?: string
   indexDir?: string
   skillPaths?: string[]
+  pluginRoot?: string
   showAttempts?: number
   sleep?: (ms: number) => Promise<void>
   now?: () => number
@@ -234,21 +236,6 @@ export function createDefaultAnalysisCliRunner(): AnalysisCliRunner {
   }
 }
 
-function displaySkillPath(path: string, home: string): string {
-  const cleanHome = home.replace(/[\\/]+$/, '')
-  if (cleanHome && path.startsWith(cleanHome)) return `~${path.slice(cleanHome.length)}`
-  return path.replace(/[\\/]+$/, '')
-}
-
-function skillCandidatePaths(home: string, override?: string[]): string[] {
-  if (override && override.length > 0) return override
-  return [
-    join(home, '.agents', 'skills', ANALYSIS_SKILL_NAME, 'SKILL.md'),
-    join(home, '.claude', 'skills', ANALYSIS_SKILL_NAME, 'SKILL.md'),
-    join(home, '.codex', 'skills', ANALYSIS_SKILL_NAME, 'SKILL.md')
-  ]
-}
-
 function parseVersion(stdout: string): string | null {
   const match = stdout.match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
   return match ? match[1] : null
@@ -340,13 +327,16 @@ export function createAnalysisChatService(
     }
     if (cliHint) hints.push(cliHint)
 
-    const candidates = skillCandidatePaths(home, options.skillPaths)
-    const checked = candidates.map((p) => displaySkillPath(p, home))
-    const skillAvailable = candidates.some((p) => existsSync(p))
-    const skillHint = skillAvailable
-      ? null
-      : `缺少 ${ANALYSIS_SKILL_NAME} Skill：请将 Skill 安装到 ~/.agents/skills/${ANALYSIS_SKILL_NAME}/SKILL.md（或对应 Agent 的 skills 目录）后重试；缺失时仍可复制摘要与提示词。`
-    if (skillHint) hints.push(skillHint)
+    const componentOptions: AnalyzeComponentsOptions = { homeDir: home }
+    if (options.pluginRoot) componentOptions.pluginRoot = options.pluginRoot
+    if (options.skillPaths) componentOptions.skillPaths = options.skillPaths
+    const components = analyzeComponents(componentOptions)
+    const installedSkill = components.skill.installed
+    const skillAvailable = installedSkill.available && installedSkill.compatible
+    const skillHint = components.skill.hint
+    for (const hint of components.hints) {
+      if (!hints.includes(hint)) hints.push(hint)
+    }
 
     let storageOk = true
     try {
@@ -394,8 +384,13 @@ export function createAnalysisChatService(
       skill: {
         available: skillAvailable,
         name: ANALYSIS_SKILL_NAME,
-        checked,
-        hint: skillHint
+        checked: components.skill.checked,
+        hint: skillHint,
+        version: installedSkill.version ?? components.skill.bundled.version,
+        compatible: installedSkill.compatible,
+        bundled: components.skill.bundled,
+        installed: installedSkill,
+        copy: components.skill.copy
       },
       privateIndex: {
         available: indexAvailable,
