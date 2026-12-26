@@ -44,12 +44,12 @@
 - 追踪明细优先覆盖 Claude 与 Codex；Antigravity 与 OMP 仅保留基础用量统计，并在 `trace.gaps` 中标注 `provider_trace_unsupported`（含已知 Token 小计），不编造工具或压缩事件。
 - 只读 CLI 提供同结构的 `trace` 与 `evidence` 命令，支持 `--dispatch`、`--session`、`--turn`、`--kind`、`--around`、`--radius`、`--window-start`、`--window-end`、`--ref`、`--max-chars`；`--requester`、`--analysis`、`--orca-dir`、`--claude-root`、`--codex-root` 仅为兼容保留，不建立信任也不读取来源日志。独立 CLI 与未注入信任端口的 Worker 返回一致的未核验/拒绝结构；受控可信模拟绑定下（测试注入 `evidenceTrust` 端口并由宿主测试调用者绑定面板）Worker 正例仍返回脱敏片段，其他面板被拒绝为 `caller_not_attested`。
 
-### 可复用范围与接口边界（供 #11 / #12 / #18 / #20）
+### 可复用范围与接口边界（供 #11 / #12 / #18 执行瀑布图 / #20 通信时序图）
 
-- **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览、历史回看与报告 Skill 可以直接复用，不应为它们扩大证据权限。
+- **安全数值查询**：`summary`、`tasks`、`turns` 只需要 `snapshotId + revision`，输出固定为脱敏结构/数值/缺失原因，不开放原始正文；面板、CLI、总览（#13）、历史回看（#23）与报告 Skill 可以直接复用，不应为它们扩大证据权限；未核验宿主时也只有这三类查询可用。
 - **受限追踪/证据**：统一通过 `snapshot.query` 的 `trace` / `evidence` 读取；范围先由快照固定（需求/Run/任务/派发 + 时间窗），再在范围内按派发、轮次、时间半径或选区收窄。证据引用不携带访问凭证，只绑定定位与版本；每次读取都重新校验宿主信任、快照版本、范围、选区与来源版本。
-- **宿主信任端口**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口，由 `WorkerRuntimeDeps.evidenceTrust` 在 Worker/宿主侧注入；面板载荷、`--requester`、`--analysis`、索引明文或日志根不得成为授权依据。真实 Orca 宿主尚无法证明调用方会话身份时保持未注入状态，继续拒绝正文并展示缺口，不新增自造密码协议。
-- **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 总览复用安全数值查询与现有快照范围；#20 历史回看遵循同一范围与版本校验，不通过可读索引导出证据正文。
+- **宿主信任端口**：`SnapshotEvidenceTrustPort.verify({ operation, caller, snapshot, target })` 是唯一授权入口，由 `WorkerRuntimeDeps.evidenceTrust` 在 Worker/宿主侧注入；面板载荷、`--requester`、`--analysis`、索引明文或日志根不得成为授权依据。真实 Orca 宿主尚无法证明调用方会话身份时保持未注入状态：`trace` 返回 `access: "unverified"` 的空集合与 `host_verification_unavailable` 缺口，`evidence` 拒绝正文并展示缺口，不新增自造密码协议。
+- **后续接入**：#11 的报告 Skill/CLI 在宿主能可靠传递会话身份前只使用安全数值查询和已脱敏摘要，并展示 `host_verification_unavailable` 缺口；#12 面板分析入口只能固定快照和读取安全数值查询，不得提交授权字段，未来接入分析会话身份时由宿主/Worker 实现信任端口；#18 执行瀑布图在宿主核验通过的快照范围内使用受限 `trace` / `evidence` 取证，未核验时仅展示安全数值查询与缺口；#20 通信时序图遵循同一范围与版本校验，同样不通过可读索引导出证据正文。
 
 ```bash
 # 只读查询固定快照（summary / tasks / turns / trace / evidence；usage 为 turns 别名）
