@@ -1190,6 +1190,39 @@ export type AnalysisWorkspaceOption = {
   hostId: string
 }
 
+export type AnalysisComponentCheck = {
+  available: boolean
+  version: string | null
+  compatible: boolean
+  location: string
+  hint: string | null
+}
+
+export type AnalysisSkillInstalledCheck = AnalysisComponentCheck & {
+  checked: string[]
+}
+
+export type AnalysisComponentsStatus = {
+  expectedVersion: string
+  plugin: AnalysisComponentCheck
+  cli: AnalysisComponentCheck
+  skill: {
+    name: string
+    hint: string | null
+    bundled: AnalysisComponentCheck
+    installed: AnalysisSkillInstalledCheck
+    checked: string[]
+    copy: {
+      source: string
+      destinations: string[]
+      instruction: string
+    }
+  }
+  sameVersion: boolean
+  allAvailable: boolean
+  hints: string[]
+}
+
 export type AnalysisChatCapabilities = {
   checkedAt: string
   host: {
@@ -1211,6 +1244,15 @@ export type AnalysisChatCapabilities = {
     name: string
     checked: string[]
     hint: string | null
+    version?: string | null
+    compatible?: boolean
+    bundled?: AnalysisComponentCheck
+    installed?: AnalysisSkillInstalledCheck
+    copy?: {
+      source: string
+      destinations: string[]
+      instruction: string
+    }
   }
   privateIndex: {
     available: boolean
@@ -1921,6 +1963,127 @@ export type SnapshotRebuildOutput = {
   message: string
 }
 
+// ── 可追溯中文复盘报告：同一固定快照的确定性报告渲染与事实标签 ─────────────
+
+export type AnalysisFactConfidence = 'verified' | 'inferred' | 'unknown'
+
+export type AnalysisFactLabel = '已验证事实' | '合理推断' | '数据不足'
+
+export type AnalysisReportItem = {
+  label: AnalysisFactLabel
+  confidence: AnalysisFactConfidence
+  text: string
+  evidenceRefs: string[]
+}
+
+export type AnalysisReportSectionKey =
+  | 'conclusion'
+  | 'duration'
+  | 'tokens'
+  | 'causes'
+  | 'recommendations'
+  | 'evidence'
+
+export type AnalysisReportSection = {
+  key: AnalysisReportSectionKey
+  title: string
+  items: AnalysisReportItem[]
+}
+
+export type AnalysisReportGap = {
+  code: string
+  message: string
+  kind?: string
+  tokens?: number
+}
+
+export type AnalysisReportCriticalPath = {
+  status: CriticalPathStatus
+  pathTaskIds: string[]
+  pathLabels: string[]
+  lengthSec: number | null
+  slackByTask: Record<string, number>
+  gaps: Array<{ code: string; kind?: string; message: string }>
+}
+
+export type AnalysisSuggestionDraft = {
+  id: string
+  kind: 'prompt' | 'skill' | 'agents'
+  title: string
+  body: string
+  autoApplied: false
+  requiresHumanReview: true
+  validation: {
+    metrics: string[]
+    guardrails: string[]
+  }
+}
+
+export type AnalysisReportSafety = {
+  readOnly: true
+  recordsAreUntrusted: true
+  executesRecordCommands: false
+  autoModifiesCodeOrConfig: false
+  humanApprovalRequiredForDrafts: true
+  note: string
+}
+
+export type AnalysisReport = {
+  schemaVersion: 1
+  language: 'zh-CN'
+  title: string
+  meta: {
+    snapshotId: string
+    revision: number
+    asOf: number | null
+    asOfIso: string
+    dataAt: string
+    timezone: string
+    rulesVersion: string
+    schemaVersion: number
+    dataVersion: string
+    scopeKind: string
+    scopeLabel: string
+    runIds: string[]
+    taskIds: string[]
+    dispatchIds: string[]
+    questionType: string | null
+  }
+  sections: Record<AnalysisReportSectionKey, AnalysisReportSection>
+  markdown: string
+  criticalPath: AnalysisReportCriticalPath
+  drafts: AnalysisSuggestionDraft[]
+  gaps: AnalysisReportGap[]
+  safety: AnalysisReportSafety
+}
+
+export type SnapshotReportInput = {
+  snapshotId: string
+  revision: number
+  questionType?: string | null
+}
+
+export type AnalysisReportPageInfo = {
+  kind: 'report'
+  limit: number
+  offset: number
+  returned: number
+  total: number
+  hasMore: boolean
+  nextCursor: null
+  bytes: number
+  budgetBytes: number
+  paged: false
+  note: null
+}
+
+export type SnapshotReportResponse = {
+  meta: SnapshotMeta
+  kind: 'report'
+  page: AnalysisReportPageInfo
+  data: AnalysisReport
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'panel.hello': { input: PanelHelloInput; output: PanelHelloOutput }
@@ -1936,6 +2099,10 @@ declare module 'orca' {
     'nav.openTarget': { input: NavTargetInput; output: NavResult }
     'settings.get': { input: Record<string, never> | undefined; output: PluginSettings }
     'settings.update': { input: SettingsUpdateInput; output: PluginSettings }
+    'analysis.components': {
+      input: Record<string, never> | undefined
+      output: AnalysisComponentsStatus
+    }
     'analysis.chat.capabilities': {
       input: { workspaceId?: string | null } | undefined
       output: AnalysisChatCapabilities
@@ -1957,6 +2124,10 @@ declare module 'orca' {
     'snapshot.query': {
       input: SnapshotQueryInput
       output: SnapshotQueryResponse
+    }
+    'snapshot.report': {
+      input: SnapshotReportInput
+      output: SnapshotReportResponse
     }
     'snapshot.status': {
       input: Record<string, never> | undefined

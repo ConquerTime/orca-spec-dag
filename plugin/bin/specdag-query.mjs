@@ -8,6 +8,8 @@
 import { existsSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { analyzeComponents, CLI_VERSION } from '../src/analysisComponents.mjs'
+import { buildAnalysisReport } from '../src/analysisReport.mjs'
 
 const EXPECTED_SCHEMA_VERSION = 1
 const EXPECTED_RULES_VERSION = 'metrics-2026-12.v1'
@@ -20,16 +22,19 @@ const TRACE_KINDS = ['tool', 'error', 'compaction', 'model_activity']
 const HOST_VERIFICATION_MESSAGE =
   '当前宿主无法核验调用方会话与授权范围；仅提供已脱敏摘要、任务与逐轮用量，不开放追踪与证据正文'
 
-const USAGE = `用法: specdag-query <summary|tasks|turns|trace|sequence|evidence> --snapshot <id> --revision <n> [选项]
+const USAGE = `用法: specdag-query <summary|tasks|turns|trace|sequence|evidence|report|components> [选项]
+       specdag-query --version
 
 说明:
   summary/tasks/turns 仅返回已脱敏的结构与数值查询，始终可用。
-  独立 CLI 没有可核验的宿主调用身份，trace/sequence 返回未核验空集合与缺口，evidence 拒绝正文；
+  独立 CLI 没有可核验的宿主调用身份，trace/sequence 返回未核验空集合与缺口，evidence 拒绝正文，
+  report 保留同类缺口且只输出脱敏报告；
   --requester、--analysis、--orca-dir、--claude-root、--codex-root 仅为兼容/诊断保留，
   不建立信任，也不读取任意日志根。
 
 选项:
   --db <path>         私有索引 SQLite 文件（默认 <orcaAppData>/plugins-data/specdag-index.sqlite）
+  --home <dir>        components：检查已安装 Skill 的主目录（默认当前用户 home）
   --index-dir <dir>   私有索引目录（其下读取 specdag-index.sqlite）
   --snapshot <id>     面板固定范围时返回的快照标识
   --revision <n>      固定版本号；版本不一致或过期会明确失败，不会静默改用新数据
@@ -46,6 +51,7 @@ const USAGE = `用法: specdag-query <summary|tasks|turns|trace|sequence|evidenc
   --window-start <s>  选区左边界（含，秒）
   --window-end <s>    选区右边界（不含，秒）
   --ref <ref>         evidence：待回源的事件引用
+  --question-type <t> report：问题类型（综合复盘 / 耗时 / Token / 编排 / 重复劳动 / 自定义）
   --max-chars <n>     evidence：片段裁剪上限（默认 400，范围 40-2000）
   --requester <id>    兼容保留；自报身份不建立授权
   --analysis <id>     兼容保留；仅持有分析标识不建立授权
@@ -67,6 +73,7 @@ function parseArgs(argv) {
   const valueFlags = new Set([
     'db',
     'index-dir',
+    'home',
     'snapshot',
     'revision',
     'limit',
@@ -85,6 +92,7 @@ function parseArgs(argv) {
     'window-end',
     'ref',
     'max-chars',
+    'question-type',
     'orca-dir',
     'claude-root',
     'codex-root'
@@ -403,21 +411,33 @@ function deniedEvidenceResponse(meta, flags) {
   return response
 }
 
-const opts = parseArgs(process.argv.slice(2))
+const rawArgv = process.argv.slice(2)
+if (rawArgv.length === 1 && (rawArgv[0] === '--version' || rawArgv[0] === '-v' || rawArgv[0] === 'version')) {
+  writeSync(1, `specdag-query ${CLI_VERSION}\n`)
+  process.exit(0)
+}
+const opts = parseArgs(rawArgv)
 if (!opts.command) {
   writeSync(1, USAGE)
   process.exit(1)
 }
 const command = opts.command === 'usage' ? 'turns' : opts.command
+if (command === 'components') {
+  const home = typeof opts.flags.home === 'string' && opts.flags.home.trim() ? opts.flags.home.trim() : undefined
+  const status = analyzeComponents({ homeDir: home })
+  writeSync(1, JSON.stringify({ ok: true, result: status }) + '\n')
+  process.exit(0)
+}
 if (
   command !== 'summary' &&
   command !== 'tasks' &&
   command !== 'turns' &&
   command !== 'trace' &&
   command !== 'sequence' &&
-  command !== 'evidence'
+  command !== 'evidence' &&
+  command !== 'report'
 ) {
-  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、sequence、evidence）`)
+  fail('invalid_params', `未知查询命令：${opts.command}（支持 summary、tasks、turns、trace、sequence、evidence、report、components）`)
 }
 const snapshotId = (opts.flags.snapshot || '').trim()
 if (!snapshotId) fail('invalid_params', '缺少 --snapshot <id>')
@@ -429,6 +449,9 @@ if (!Number.isInteger(revision) || revision < 1) {
 const dispatchId = opts.flags.dispatch !== undefined && String(opts.flags.dispatch).trim() ? String(opts.flags.dispatch).trim() : null
 if (dispatchId && command !== 'turns' && command !== 'trace' && command !== 'sequence' && command !== 'evidence') {
   fail('invalid_params', '--dispatch 仅适用于 turns、trace、sequence 或 evidence 查询')
+}
+if (command === 'report' && (opts.flags.limit !== undefined || opts.flags.cursor !== undefined)) {
+  fail('invalid_params', 'report 不接受 --limit/--cursor：报告始终基于完整固定快照生成')
 }
 const db = openIndex(resolveDbPath(opts.flags))
 let response
@@ -467,6 +490,32 @@ try {
       .all(snapshotId, storedRevision)
     const items = rows.map((r) => JSON.parse(String(r.payload_json)))
     response = paginateItems(meta, 'tasks', items, opts.flags)
+  } else if (command === 'report') {
+    const summary = JSON.parse(String(row.summary_json))
+    const taskRows = db
+      .prepare('SELECT payload_json FROM snapshot_tasks WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, storedRevision)
+    const turnRows = db
+      .prepare('SELECT payload_json FROM snapshot_turns WHERE snapshot_id = ? AND revision = ? ORDER BY ord ASC')
+      .all(snapshotId, storedRevision)
+    const tasks = taskRows.map((r) => JSON.parse(String(r.payload_json)))
+    const turns = turnRows.map((r) => JSON.parse(String(r.payload_json)))
+    // Standalone CLI cannot attest the caller identity or scope: keep trace/evidence gaps explicit.
+    const trace = {
+      access: 'unverified',
+      events: [],
+      gaps: [{ code: 'host_verification_unavailable', message: HOST_VERIFICATION_MESSAGE }]
+    }
+    const questionType =
+      typeof opts.flags['question-type'] === 'string' && opts.flags['question-type'].trim()
+        ? opts.flags['question-type'].trim()
+        : null
+    const report = buildAnalysisReport({ meta, summary, tasks, turns, trace, questionType })
+    const page = buildPage('report', 1, 0, 1, 1)
+    response = finalizeBytes({ meta, kind: 'report', page, data: report })
+    if (response.page.bytes > PANEL_RESPONSE_BUDGET_BYTES) {
+      fail('response_too_large', '报告响应超过 500 KiB 预算，无法返回；请缩小范围。')
+    }
   } else {
     const rows = dispatchId
       ? db
