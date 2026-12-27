@@ -117,6 +117,36 @@ export type StepLayoutOpts = {
   portH?: number
 }
 
+// Weak components, ordered by dependency layer. Shared ports only affect canvas packing.
+export function stepParts(topo: TopoLayers, ports: string[][] = []): string[][] {
+  const adjacent = new Map<string, string[]>()
+  for (const id of topo.layers.flat()) adjacent.set(id, [...topo.preds[id], ...topo.succs[id]])
+  for (const ids of ports) {
+    const [first, ...others] = ids.filter(id => adjacent.has(id))
+    for (const id of others) {
+      adjacent.get(first)!.push(id)
+      adjacent.get(id)!.push(first)
+    }
+  }
+  const parts: string[][] = []
+  const owner = new Map<string, string[]>()
+  for (const id of adjacent.keys()) {
+    if (!owner.has(id)) {
+      const part: string[] = []
+      parts.push(part)
+      const stack = [id]
+      while (stack.length) {
+        const next = stack.pop()!
+        if (owner.has(next)) continue
+        owner.set(next, part)
+        stack.push(...adjacent.get(next)!)
+      }
+    }
+    owner.get(id)!.push(id)
+  }
+  return parts
+}
+
 export function layoutStepDag(stepsPayload: StepDagInput, opts?: StepLayoutOpts): StepDagLayout {
   const NODE_W = opts?.nodeW || 214
   const NODE_H = opts?.nodeH || 74
@@ -136,47 +166,52 @@ export function layoutStepDag(stepsPayload: StepDagInput, opts?: StepLayoutOpts)
     nodes.map((n) => n.id),
     edges
   )
-  const maxCols = Math.max(1, ...topo.layers.map((l) => l.length), extIn.length, extOut.length)
-  const stageW = Math.max(420, PAD_X * 2 + maxCols * NODE_W + (maxCols - 1) * GAP_X)
+  const ports = [...extIn.map(e => e.targetIds), ...extOut.map(e => e.sourceIds)]
+  const parts = nodes.length > 10 || topo.layers.some(row => row.length > 4)
+    ? stepParts(topo, ports) : [topo.layers.flat()]
+  const blocks = parts.map(ids => {
+    const layers: string[][] = []
+    for (const id of ids) (layers[topo.layer[id]] ??= []).push(id)
+    const members = new Set(ids)
+    const incoming = extIn.filter(p => p.targetIds.some(id => members.has(id))).map(p => p.id)
+    const outgoing = extOut.filter(p => p.sourceIds.some(id => members.has(id))).map(p => p.id)
+    const width = Math.max(
+      Math.max(...layers.map(row => row.length), 1) * (NODE_W + GAP_X) - GAP_X,
+      Math.max(incoming.length, outgoing.length) * (PORT_W + 12) - 12
+    )
+    const height = layers.length * (NODE_H + GAP_Y) - GAP_Y +
+      (Number(!!incoming.length) + Number(!!outgoing.length)) * (PORT_H + GAP_Y)
+    return { layers, incoming, outgoing, width, height }
+  }).sort((a, b) => b.height - a.height || b.width - a.width)
 
-  let curY = PAD_Y
-  const extInPos: Record<string, Rect> = {}
-  if (extIn.length) {
-    const rowW = extIn.length * PORT_W + (extIn.length - 1) * 12
-    let sx = (stageW - rowW) / 2
-    for (const p of extIn) {
-      extInPos[p.id] = { x: sx, y: curY, w: PORT_W, h: PORT_H }
-      sx += PORT_W + 12
-    }
-    curY += PORT_H + 34
-  }
-
+  // Pack tall chains first and wrap detached steps instead of creating one very wide root layer.
+  const area = blocks.reduce((total, b) => total + (b.width + GAP_X) * (b.height + GAP_Y), 0)
+  const limit = Math.max(Math.sqrt(area * 1.4), ...blocks.map(b => b.width))
   const nodePos: Record<string, Rect> = {}
-  for (const row of topo.layers) {
-    const rowW = row.length * NODE_W + (row.length - 1) * GAP_X
-    let sx = (stageW - rowW) / 2
-    for (const id of row) {
-      nodePos[id] = { x: sx, y: curY, w: NODE_W, h: NODE_H }
-      sx += NODE_W + GAP_X
-    }
-    curY += NODE_H + GAP_Y
-  }
-
+  const extInPos: Record<string, Rect> = {}
   const extOutPos: Record<string, Rect> = {}
-  if (extOut.length) {
-    curY += 2
-    const rowW = extOut.length * PORT_W + (extOut.length - 1) * 12
-    let sx = (stageW - rowW) / 2
-    for (const p of extOut) {
-      extOutPos[p.id] = { x: sx, y: curY, w: PORT_W, h: PORT_H }
-      sx += PORT_W + 12
+  let x = PAD_X, y = PAD_Y, bottom = PAD_Y, right = PAD_X
+  for (const block of blocks) {
+    if (x > PAD_X && x - PAD_X + block.width > limit) {
+      x = PAD_X
+      y = bottom + GAP_Y
     }
-    curY += PORT_H + PAD_Y
-  } else {
-    curY += PAD_Y - GAP_Y + 12
+    let top = y
+    const place = (ids: string[], output: Record<string, Rect>, w: number, h: number, gap: number) => {
+      if (!ids.length) return
+      const start = x + (block.width - ids.length * (w + gap) + gap) / 2
+      ids.forEach((id, i) => { output[id] = { x: start + i * (w + gap), y: top, w, h } })
+      top += h + GAP_Y
+    }
+    place(block.incoming, extInPos, PORT_W, PORT_H, 12)
+    for (const layer of block.layers) place(layer, nodePos, NODE_W, NODE_H, GAP_X)
+    place(block.outgoing, extOutPos, PORT_W, PORT_H, 12)
+    bottom = Math.max(bottom, y + block.height)
+    right = Math.max(right, x + block.width)
+    x += block.width + GAP_X
   }
-
-  const stageH = Math.max(260, curY)
+  const stageW = right + PAD_X
+  const stageH = bottom + PAD_Y
   return { topo, stageW, stageH, nodePos, extInPos, extOutPos }
 }
 

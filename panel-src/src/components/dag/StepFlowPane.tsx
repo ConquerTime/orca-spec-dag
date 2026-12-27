@@ -2,14 +2,13 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type { Edge, Node, NodeTypes, EdgeTypes, NodeMouseHandler } from '@xyflow/react'
 import {
   MarkerType,
-  Position,
   ReactFlow,
   ReactFlowProvider,
   MiniMap,
   useReactFlow,
   useViewport
 } from '@xyflow/react'
-import type { SpecStepsPayload, SpecSwimlane, SubTaskNode } from '../../../../plugin/src/protocol'
+import type { SpecStepsPayload, SubTaskNode } from '../../../../plugin/src/protocol'
 import {
   dashboardActions,
   findNode,
@@ -17,6 +16,8 @@ import {
   useDashboardStore
 } from '../../store/useDashboardStore'
 import { computeChainHighlight, layoutStepDag } from '../../lib/dagLayout'
+import { focusSteps, groupSteps } from '../../lib/stepGroups'
+import StepGroups from './StepGroups'
 import { Icon } from '../icons/Icon'
 import StepFlowNode, { type StepFlowNodeType, type StepHighlight } from './nodes/StepFlowNode'
 import ExternalPortNode, { type ExtPortNodeType } from './nodes/ExternalPortNode'
@@ -72,6 +73,9 @@ function computeFocus(
 }
 
 type FlowHeaderProps = {
+  grouped: boolean
+  focused: boolean
+  onToggleView: () => void
   data: SpecStepsPayload
   node: SubTaskNode
   stepScope: 'current' | 'history'
@@ -85,6 +89,9 @@ type FlowHeaderProps = {
 }
 
 function StepHeadLegend({
+  grouped,
+  focused,
+  onToggleView,
   data,
   node,
   stepScope,
@@ -103,8 +110,8 @@ function StepHeadLegend({
       <div className="step-head">
         <div style={{ minWidth: 0 }}>
           <div className="step-head-sub">
-            {stepScope === 'current' ? '当前 Run 步骤' : '历史 Run 步骤'} · {data.nodes.length} 步 /{' '}
-            {data.edges.length} 边{data.hasCycle ? ' · 含环路' : ''}
+            {stepScope === 'current' ? '当前 Run' : '历史 Run'}{focused ? ' · 所选依赖组' : ''} · {data.nodes.length} 步 ·{' '}
+            {data.edges.length} 条依赖{data.hasCycle ? ' · 含环路' : ''}
           </div>
           <div className="step-head-title">
             {node.issueNumber ? `#${node.issueNumber} ` : node.isSpecLevelSlot ? '未归子票 · ' : ''}
@@ -149,35 +156,43 @@ function StepHeadLegend({
               ))}
             </select>
           ) : null}
-          <button
-            className={`icon-btn${miniMapOpen ? ' active' : ''}`}
-            id="step-minimap"
-            title={miniMapOpen ? '隐藏缩略图' : '显示缩略图'}
-            type="button"
-            onClick={onToggleMiniMap}
-          >
-            <Icon name="list" size={12} />
+          <button className="seg-btn sg-view" type="button" onClick={onToggleView}>
+            <Icon name={grouped ? 'layers' : focused ? 'chevron-left' : 'list'} size={12} />
+            {grouped ? '全图' : focused ? '返回分组' : '分组'}
           </button>
-          <button className="icon-btn" id="step-fit" title="适应视口" type="button" onClick={onFit}>
-            <Icon name="fit" size={12} />
-          </button>
-          <button className="icon-btn" id="step-zout" title="缩小" type="button" onClick={onZoomOut}>
-            <Icon name="zoom-out" size={12} />
-          </button>
-          <span
-            id="step-zlbl"
-            style={{
-              fontFamily: 'var(--font-mono)',
-              fontSize: 10,
-              minWidth: 32,
-              textAlign: 'center'
-            }}
-          >
-            {Math.round(zoom * 100)}%
-          </span>
-          <button className="icon-btn" id="step-zin" title="放大" type="button" onClick={onZoomIn}>
-            <Icon name="zoom-in" size={12} />
-          </button>
+          {!grouped && (
+            <>
+              <button
+                className={`icon-btn${miniMapOpen ? ' active' : ''}`}
+                id="step-minimap"
+                title={miniMapOpen ? '隐藏缩略图' : '显示缩略图'}
+                type="button"
+                onClick={onToggleMiniMap}
+              >
+                <Icon name="list" size={12} />
+              </button>
+              <button className="icon-btn" id="step-fit" title="适应视口" type="button" onClick={onFit}>
+                <Icon name="fit" size={12} />
+              </button>
+              <button className="icon-btn" id="step-zout" title="缩小" type="button" onClick={onZoomOut}>
+                <Icon name="zoom-out" size={12} />
+              </button>
+              <span
+                id="step-zlbl"
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: 10,
+                  minWidth: 32,
+                  textAlign: 'center'
+                }}
+              >
+                {Math.round(zoom * 100)}%
+              </span>
+              <button className="icon-btn" id="step-zin" title="放大" type="button" onClick={onZoomIn}>
+                <Icon name="zoom-in" size={12} />
+              </button>
+            </>
+          )}
           <button
             className="icon-btn"
             id="step-close"
@@ -189,7 +204,7 @@ function StepHeadLegend({
           </button>
         </div>
       </div>
-      <div className="step-legend">
+      {!grouped && <div className="step-legend">
         <span className="leg-item" title="普通执行边：生成 / 实现步骤衔接">
           <span className="leg-line normal" />
           <Icon name="code" size={10} />
@@ -215,27 +230,32 @@ function StepHeadLegend({
           <Icon name="arrow-up-right" size={10} />
         </span>
         <span style={{ marginLeft: 'auto' }}>双指捏合缩放 · 拖拽平移</span>
-      </div>
+      </div>}
     </>
   )
 }
 
 type StepFlowCanvasProps = {
   data: SpecStepsPayload
-  sp: SpecSwimlane
   node: SubTaskNode
 }
 
-function StepFlowCanvas({ data, sp, node }: StepFlowCanvasProps) {
+function StepFlowCanvas({ data: all, node }: StepFlowCanvasProps) {
+  const index = useMemo(() => groupSteps(all), [all])
+  const [grouped, setGrouped] = useState(() => index.wide || all.nodes.length > 10)
+  const [groupId, setGroupId] = useState<string | null>(null)
+  const group = groupId ? index.membership.get(groupId) : undefined
+  const data = useMemo(() => group ? focusSteps(all, group) : all, [all, group])
   const state = useDashboardStore()
   const rf = useReactFlow()
   const layout = useMemo(() => layoutStepDag(data), [data])
   const { zoom } = useViewport()
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null)
-  const [miniMapOpen, setMiniMapOpen] = useState<boolean>(() => data.nodes.length >= 6)
+  const [miniMapOpen, setMiniMapOpen] = useState(false)
   const didFitRef = useRef('')
 
-  const focusId = hoveredStepId || (state.selectedKind === 'step' ? state.selectedStepId : null)
+  const selected = state.selectedKind === 'step' ? state.selectedStepId : null
+  const focusId = hoveredStepId || (selected && layout.nodePos[selected] ? selected : null)
   const { ancSet, descSet } = useMemo(
     () => computeChainHighlight(focusId, layout.topo.preds, layout.topo.succs),
     [focusId, layout]
@@ -365,13 +385,17 @@ function StepFlowCanvas({ data, sp, node }: StepFlowCanvasProps) {
 
   const fitSignature = `${data.specKey}|${data.scope}|${data.activeRunId}|${data.nodes.length}|${layout.stageW}x${layout.stageH}`
   useEffect(() => {
+    if (grouped) {
+      didFitRef.current = ''
+      return
+    }
     if (didFitRef.current === fitSignature) return
     didFitRef.current = fitSignature
     const timer = setTimeout(() => {
       void rf.fitView({ padding: 0.12, maxZoom: 1, duration: 0 })
     }, 30)
     return () => clearTimeout(timer)
-  }, [fitSignature, rf])
+  }, [fitSignature, rf, grouped])
 
   useEffect(() => {
     if (hoveredStepId && !data.nodes.some((n) => n.id === hoveredStepId)) {
@@ -402,6 +426,13 @@ function StepFlowCanvas({ data, sp, node }: StepFlowCanvasProps) {
   return (
     <>
       <StepHeadLegend
+        grouped={grouped}
+        focused={!!group}
+        onToggleView={() => {
+          setHoveredStepId(null)
+          setGroupId(null)
+          setGrouped(!grouped)
+        }}
         data={data}
         node={node}
         stepScope={state.stepScope}
@@ -413,7 +444,13 @@ function StepFlowCanvas({ data, sp, node }: StepFlowCanvasProps) {
         onZoomIn={() => void rf.zoomIn({ duration: 150 })}
         onZoomOut={() => void rf.zoomOut({ duration: 150 })}
       />
-      <div className="step-flow-wrap">
+      <div className="sg-host" hidden={!grouped}>
+        <StepGroups index={index} selected={selected} onFocus={id => {
+          setGroupId(id)
+          setGrouped(false)
+        }} />
+      </div>
+      {!grouped && <div className="step-flow-wrap">
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -447,7 +484,7 @@ function StepFlowCanvas({ data, sp, node }: StepFlowCanvasProps) {
             />
           ) : null}
         </ReactFlow>
-      </div>
+      </div>}
     </>
   )
 }
@@ -497,7 +534,7 @@ export default function StepFlowPane() {
   return (
     <div id="step-pane" className="step-pane">
       <ReactFlowProvider>
-        <MemoStepFlowCanvas data={data} sp={sp} node={node} />
+        <MemoStepFlowCanvas key={`${data.specKey}:${node.id}:${data.scope}:${data.activeRunId}`} data={data} node={node} />
       </ReactFlowProvider>
     </div>
   )
