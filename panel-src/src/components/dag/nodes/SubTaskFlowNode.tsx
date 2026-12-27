@@ -81,7 +81,7 @@ export default function SubTaskFlowNode({ data }: NodeProps<SubTaskFlowNodeType>
   ]
     .filter(Boolean)
     .join(' ')
-  const label = n.issueNumber ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '集成' : n.id.slice(0, 6)
+  const label = n.issueNumber ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '未归子票' : n.id.slice(0, 6)
   const totTok = n.tokens.historicalTotal.total
   const curTok = n.tokens.currentRun.total
   const prov = n.tokens.provenance
@@ -133,18 +133,22 @@ export default function SubTaskFlowNode({ data }: NodeProps<SubTaskFlowNodeType>
           <Icon name={provenanceIcon(prov)} size={9} />
           {totTok > 0
             ? fmtTok(totTok)
-            : n.currentStepCount + n.historyStepCount > 0
-              ? `${n.currentStepCount}+${n.historyStepCount}`
-              : '—'}
+            : n.isSpecLevelSlot
+              ? '—'
+              : n.currentStepCount + n.historyStepCount > 0
+                ? `${n.currentStepCount}+${n.historyStepCount}`
+                : '—'}
         </span>
         <span>
-          {n.prs.length
-            ? `PR#${n.prs[0].number}`
-            : n.currentStepCount > 0
-              ? `${n.currentStepCount}步`
-              : n.historyStepCount > 0
-                ? `${n.historyStepCount}历`
-                : ''}
+          {n.isSpecLevelSlot
+            ? `${n.tokens.dispatchCountTotal} 次派发`
+            : n.prs.length
+              ? `PR#${n.prs[0].number}`
+              : n.currentStepCount > 0
+                ? `${n.currentStepCount}步`
+                : n.historyStepCount > 0
+                  ? `${n.historyStepCount}历`
+                  : ''}
         </span>
       </div>
       <Handle type="source" position={Position.Bottom} />

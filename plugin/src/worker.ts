@@ -1533,6 +1533,7 @@ export function createWorkerRuntime(
     transport.handle('spec.steps', async (input): Promise<SpecStepsPayload> => {
       const settings = await readPluginSettings(orca)
       if (input.mode === 'run' || input.specKey.startsWith('run:')) {
+        if (input.slotNodeId !== undefined) throw new Error('单 Run 不存在未匹配子票分组')
         const rid = input.runId ?? input.specKey.replace(/^run:/, '')
         const ctx = lastContext && lastContext.mode === 'run' && lastContext.runId === rid
           ? lastContext
@@ -1602,7 +1603,15 @@ export function createWorkerRuntime(
         }
       }
 
+      let slotTaskIds: Set<string> | undefined
+      if (input.slotNodeId !== undefined) {
+        const slot = ctx.dashboard.specs.find(s => s.specKey === spec.specKey)?.nodes
+          .find(n => n.isSpecLevelSlot && n.id === input.slotNodeId)
+        if (!slot?.taskIds || input.issueNumber != null) throw new Error('未匹配子票分组已变化，请刷新')
+        slotTaskIds = new Set(slot.taskIds)
+      }
       return projectSpecSteps({
+        slotTaskIds,
         specKey: spec.specKey,
         scope: input.scope,
         parentIssueNumber: spec.parentIssueNumber,

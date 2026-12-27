@@ -239,11 +239,11 @@ export default function TokenCard({
     <div className="token-card">
       <div className="token-split">
         <div className="tok-col">
-          <div className="k">Worker · 当前 Run ({ledger.dispatchCountCurrent}p)</div>
+          <div className="k">Worker · 当前 Run ({ledger.dispatchCountCurrent} 次派发)</div>
           <div className="v">{fmtTok(cur.total)}</div>
         </div>
         <div className="tok-col hist">
-          <div className="k">Worker · 历史累计 ({ledger.dispatchCountTotal}p)</div>
+          <div className="k">Worker · 历史累计 ({ledger.dispatchCountTotal} 次派发)</div>
           <div className="v">{fmtTok(hist.total)}</div>
         </div>
       </div>

@@ -97,7 +97,7 @@ function StepHeadLegend({
   onZoomOut
 }: FlowHeaderProps) {
   const histRuns = data.availableHistoryRuns || []
-  const activeHistory = historyRunId || data.activeRunId || ''
+  const activeHistory = historyRunId || (node.isSpecLevelSlot ? '' : data.activeRunId || '')
   return (
     <>
       <div className="step-head">
@@ -107,7 +107,7 @@ function StepHeadLegend({
             {data.edges.length} 边{data.hasCycle ? ' · 含环路' : ''}
           </div>
           <div className="step-head-title">
-            {node.issueNumber ? `#${node.issueNumber} ` : ''}
+            {node.issueNumber ? `#${node.issueNumber} ` : node.isSpecLevelSlot ? '未归子票 · ' : ''}
             {node.title}
           </div>
         </div>
@@ -141,6 +141,7 @@ function StepHeadLegend({
               value={activeHistory}
               onChange={(e) => dashboardActions.setStepHistoryRunId(e.target.value)}
             >
+              {node.isSpecLevelSlot && <option value="">全部历史</option>}
               {histRuns.map((r) => (
                 <option key={r.runId} value={r.runId}>
                   {r.runId.slice(0, 10)} ({r.taskCount})
@@ -514,7 +515,7 @@ function EmptyStepHeader({
   historyRunId: string | null
 }) {
   const histRuns = data.availableHistoryRuns || []
-  const activeHistory = historyRunId || data.activeRunId || ''
+  const activeHistory = historyRunId || (node.isSpecLevelSlot ? '' : data.activeRunId || '')
   return (
     <>
       <div className="step-head">
@@ -524,7 +525,7 @@ function EmptyStepHeader({
             {data.edges.length} 边{data.hasCycle ? ' · 含环路' : ''}
           </div>
           <div className="step-head-title">
-            {node.issueNumber ? `#${node.issueNumber} ` : ''}
+            {node.issueNumber ? `#${node.issueNumber} ` : node.isSpecLevelSlot ? '未归子票 · ' : ''}
             {node.title}
           </div>
         </div>
@@ -554,6 +555,7 @@ function EmptyStepHeader({
               value={activeHistory}
               onChange={(e) => dashboardActions.setStepHistoryRunId(e.target.value)}
             >
+              {node.isSpecLevelSlot && <option value="">全部历史</option>}
               {histRuns.map((r) => (
                 <option key={r.runId} value={r.runId}>
                   {r.runId.slice(0, 10)} ({r.taskCount})

@@ -69,7 +69,7 @@ export default function TimeMetricsCard({ m }: { m: TimeMetrics | null | undefin
           <div className="v">{m.avgParallelism === null ? '—' : m.avgParallelism.toFixed(2)}</div>
         </div>
         <div className="kv">
-          <div className="k">Dispatch 次数</div>
+          <div className="k">派发次数</div>
           <div className="v">{m.dispatchCount}</div>
         </div>
         <div className="kv">

@@ -93,7 +93,7 @@ function criticalPathForNodes(
       const durationSec = typeof total === 'number' && Number.isFinite(total) ? total : null
       return {
         id: n.id,
-        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '集成' : n.id.slice(0, 6),
+        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '未归子票' : n.id.slice(0, 6),
         title: n.title,
         deps: n.deps,
         missingDeps: missingDepsByNode.get(n.id) ?? [],
@@ -1440,7 +1440,7 @@ export function projectSpecDashboard(opts: {
           id: `slot-${sp.specKey}`,
           specKey: sp.specKey,
           issueNumber: null,
-          title: `集成与核查步骤 (${specLevelCurTasks.length}/${allSlotTs.length})`,
+          title: `当前 ${specLevelCurTasks.length} 项 · 累计 ${allSlotTs.length} 项`,
           ...(allSlotTs.length > 0 ? { taskIds: allSlotTs.map((t) => t.id) } : {}),
           status: adjudicateNodeStatus({
             githubState: null,
@@ -1908,6 +1908,7 @@ export function projectRunDashboard(opts: {
 
 export function projectSpecSteps(opts: {
   specKey: string
+  slotTaskIds?: ReadonlySet<string>
   scope: 'current' | 'history'
   parentIssueNumber: number | null
   currentRunId: string | null
@@ -1922,10 +1923,13 @@ export function projectSpecSteps(opts: {
   settings: PluginSettings
 }): SpecStepsPayload {
   const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
+  const slot = opts.slotTaskIds
+  const belongs = (task: LocalTaskRecord) => !slot || slot.has(task.id)
   const availableHistoryRuns = opts.historicalRunIds
     .map((id) => {
       const r = opts.bundle.runs.get(id)
-      const tcnt = (opts.bundle.tasksByRun.get(id) ?? []).length
+      const tasks = opts.bundle.tasksByRun.get(id) ?? []
+      const tcnt = slot ? tasks.filter(belongs).length : tasks.length
       return r ? { runId: r.id, objective: r.objective, taskCount: tcnt, createdAt: r.createdAt } : null
     })
     .filter((x): x is NonNullable<typeof x> => x !== null)
@@ -1934,7 +1938,7 @@ export function projectSpecSteps(opts: {
     opts.scope === 'current'
       ? (opts.currentRunId ? [opts.currentRunId] : [])
       : opts.selectedHistoryRunId
-        ? [opts.selectedHistoryRunId]
+        ? opts.historicalRunIds.filter(id => id === opts.selectedHistoryRunId)
         : opts.historicalRunIds
 
   const rawTasks: LocalTaskRecord[] = []
@@ -1950,9 +1954,7 @@ export function projectSpecSteps(opts: {
         const hits = matchTaskToSubIssues(t, ds, opts.subIssueNums, opts.prToSubIssues, opts.parentIssueNumber)
         return hits.includes(opts.issueNumber!)
       })
-    : opts.specKey.startsWith('gh-')
-      ? rawTasks
-      : rawTasks
+    : rawTasks.filter(belongs)
 
   const activeSet = new Set(selectedTasks.map((t) => t.id))
   const edgesRaw: Array<[string, string]> = []
@@ -2095,7 +2097,7 @@ export function projectSpecSteps(opts: {
     specKey: opts.specKey,
     scope: opts.scope,
     runIds: targetRunIds,
-    activeRunId: opts.scope === 'current' ? opts.currentRunId : (opts.selectedHistoryRunId ?? targetRunIds[0] ?? null),
+    activeRunId: slot && targetRunIds.length !== 1 ? null : targetRunIds[0] ?? null,
     availableHistoryRuns,
     issueNumber: opts.issueNumber,
     nodes,
@@ -2126,6 +2128,7 @@ export function computeSyncPatch(
     return { rev, freshness: next.freshness, reloadRequired: true }
   }
 
+  const prevSpecs = new Map(prev.specs.map(s => [s.specKey, s]))
   const prevNodes = new Map<string, SubTaskNode>()
   for (const s of prev.specs) {
     for (const n of s.nodes) prevNodes.set(`${s.specKey}::${n.id}`, n)
@@ -2133,12 +2136,27 @@ export function computeSyncPatch(
 
   const changedNodes: SyncPatchNodeUpdate[] = []
   for (const s of next.specs) {
+    const before = prevSpecs.get(s.specKey)
+    if (!before || before.nodes.length !== s.nodes.length || before.currentRunId !== s.currentRunId ||
+        JSON.stringify(before.historicalRunIds) !== JSON.stringify(s.historicalRunIds)) {
+      return { rev, freshness: next.freshness, reloadRequired: true }
+    }
     for (const n of s.nodes) {
       const old = prevNodes.get(`${s.specKey}::${n.id}`)
       if (!old) {
         return { rev, freshness: next.freshness, reloadRequired: true }
       }
       if (
+        (n.isSpecLevelSlot && (
+          old.title !== n.title ||
+          old.reworkCount !== n.reworkCount ||
+          old.pendingCount !== n.pendingCount ||
+          old.maxTurns !== n.maxTurns ||
+          JSON.stringify(old.taskIds) !== JSON.stringify(n.taskIds) ||
+          JSON.stringify({ ...old.time, asOf: undefined }) !== JSON.stringify({ ...n.time, asOf: undefined })
+        )) ||
+        old.tokens.dispatchCountCurrent !== n.tokens.dispatchCountCurrent ||
+        old.tokens.dispatchCountTotal !== n.tokens.dispatchCountTotal ||
         old.status !== n.status ||
         old.localState !== n.localState ||
         old.agentState !== n.agentState ||
@@ -2163,7 +2181,15 @@ export function computeSyncPatch(
           flags: n.flags,
           currentStepCount: n.currentStepCount,
           historyStepCount: n.historyStepCount,
-          tokens: n.tokens
+          tokens: n.tokens,
+          time: n.time,
+          ...(n.isSpecLevelSlot ? {
+            title: n.title,
+            taskIds: n.taskIds,
+            reworkCount: n.reworkCount,
+            pendingCount: n.pendingCount,
+            maxTurns: n.maxTurns
+          } : {})
         })
       }
     }

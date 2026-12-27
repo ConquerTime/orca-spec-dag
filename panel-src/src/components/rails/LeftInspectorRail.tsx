@@ -338,10 +338,15 @@ export default function LeftInspectorRail() {
       ) : null}
       <div className="pane-section">
         <div className="section-title">
-          <span>子任务 · {node.issueNumber ? `#${node.issueNumber}` : 'TASK'}</span>
+          <span>{node.isSpecLevelSlot ? '未匹配子票的任务' : `子任务 · ${node.issueNumber ? '#' + node.issueNumber : 'TASK'}`}</span>
             <span>{sp.shortLabel.slice(0, 12)}</span>
           </div>
           <div className="detail-title">{node.title}</div>
+          {node.isSpecLevelSlot && (
+            <p className="si-muted">
+              历史 {node.historyStepCount} 项已计入累计。这些任务未匹配到本需求的子票，可能包含其他需求的工作。一个任务可多次派发。
+            </p>
+          )}
           <div className="meta-row">
             <span className={`tag tag-${node.status}`}>
               <Icon name={statusIcon(node.status)} size={10} />

@@ -654,6 +654,10 @@ async function loadDashboard(forceRefresh?: boolean, options?: { skipDefaultSele
     // 导航和项目选择已有数据，总览统计可以在页面内继续加载。
     setState({ dashboard: dash, ...(state.mode === 'overview' ? { booted: true, overviewLoading: true } : {}) })
     reconcileSelection(false)
+    if (state.booted && state.stepPaneOpen && state.selectedSpecKey && state.selectedNodeId &&
+        findNode(dash, state.selectedSpecKey, state.selectedNodeId)?.isSpecLevelSlot) {
+      void loadSteps(true)
+    }
     // Only pick a default when there is no requested target at all. An invalid
     // explicit target keeps its own key + notice instead of swapping to another spec.
     if (
@@ -1150,23 +1154,30 @@ async function loadMoreTimelineWaterfall(dispatchId: string): Promise<void> {
   }
 }
 
-async function loadSteps(): Promise<void> {
+let stepsRequest = 0
+async function loadSteps(background = false): Promise<void> {
   const sp = findSpec(state.dashboard, state.selectedSpecKey)
   const node = sp ? findNode(state.dashboard, sp.specKey, state.selectedNodeId) : null
   if (!sp || !node) return
-  setState({ stepLoading: true })
+  const request = ++stepsRequest
+  const current = () => request === stepsRequest && state.selectedSpecKey === sp.specKey && state.selectedNodeId === node.id
+  if (!background) setState({ stepLoading: true })
   try {
     const payload = await rpc('spec.steps', {
       specKey: sp.specKey,
       scope: state.stepScope,
       issueNumber: node.issueNumber,
+      ...(node.isSpecLevelSlot ? { slotNodeId: node.id } : {}),
       historyRunId: state.stepHistoryRunId,
       ...getEntityParams(),
       mode: getDashboardMode(),
       runId: state.runId
     })
+    if (!current()) return
     setState({ stepsPayload: payload })
+    if (background) reconcileSelection(true)
   } catch {
+    if (!current()) return
     setState({
       stepsPayload: {
         specKey: sp.specKey,
@@ -1184,7 +1195,7 @@ async function loadSteps(): Promise<void> {
       }
     })
   } finally {
-    setState({ stepLoading: false })
+    if (request === stepsRequest) setState({ stepLoading: false })
   }
 }
 
@@ -1490,7 +1501,15 @@ function applyPatchNodes(dash: DashboardPayload, updates: SyncPatchNodeUpdate[])
         flags: u.flags,
         currentStepCount: u.currentStepCount,
         historyStepCount: u.historyStepCount,
-        tokens: u.tokens
+        tokens: u.tokens,
+        ...(u.time ? { time: u.time } : {}),
+        ...(n.isSpecLevelSlot ? {
+          title: u.title ?? n.title,
+          taskIds: u.taskIds ?? n.taskIds,
+          reworkCount: u.reworkCount ?? n.reworkCount,
+          pendingCount: u.pendingCount ?? n.pendingCount,
+          maxTurns: u.maxTurns ?? n.maxTurns
+        } : {})
       }
     })
     return specChanged ? { ...sp, nodes } : sp
@@ -1516,6 +1535,9 @@ function applySyncPatch(patch: SyncPatchEvent): void {
   }
   setState({ dashboard: next })
   reconcileSelection(true)
+  if (state.stepPaneOpen && patch.changedNodes?.some(u =>
+    u.specKey === state.selectedSpecKey && u.nodeId === state.selectedNodeId && u.taskIds !== undefined
+  )) void loadSteps(true)
   if (state.mode === 'timeline') {
     void loadTimeline()
   } else if (state.mode === 'overview') {
@@ -2123,6 +2145,7 @@ export const dashboardActions = {
     }
     if (state.selectedSpecKey && state.selectedNodeId) {
       setState({ stepPaneOpen: true })
+      void loadSteps()
       persistPrefs()
       return
     }

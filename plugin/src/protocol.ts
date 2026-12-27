@@ -767,6 +767,8 @@ export type DashboardLoadInput = {
 
 export type SpecStepsInput = {
   specKey: string
+  /** 未匹配子票的汇总节点需显式指定，缺省保留整轮查询。 */
+  slotNodeId?: string
   scope: 'current' | 'history'
   issueNumber?: number | null
   historyRunId?: string | null
@@ -818,6 +820,13 @@ export type SettingsUpdateInput = Partial<{
 }>
 
 export type SyncPatchNodeUpdate = {
+  /** 分组成员、计数和计时按同一个投影版本更新。 */
+  title?: string
+  taskIds?: string[]
+  time?: TimeMetrics
+  reworkCount?: number
+  pendingCount?: number
+  maxTurns?: number
   specKey: string
   nodeId: string
   status: NodeStatus

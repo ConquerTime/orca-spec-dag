@@ -312,7 +312,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
       nodes.push({
         id: n.id,
         specKey: lane.specKey,
-        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '集成' : n.id.slice(0, 6),
+        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '未归子票' : n.id.slice(0, 6),
         title: n.title,
         status: n.status,
         issueNumber: n.issueNumber,
