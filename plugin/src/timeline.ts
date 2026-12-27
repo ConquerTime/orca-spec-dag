@@ -1,3 +1,4 @@
+import { forSpec } from './attribution.ts'
 // Timeline projection: project-level / single-Run execution-time overview.
 // Reuses already-projected Spec swimlanes for row identity & status sovereignty,
 // then attaches window-clipped timing metrics derived from local dispatch windows.
@@ -116,6 +117,8 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
   let totalNodeCount = 0
 
   for (const lane of opts.dashboard.specs) {
+    const bundle = forSpec(opts.bundle, lane.specKey)
+    taskClassCache.clear()
     const isRunLane = lane.specKey.startsWith('run:')
     const laneRunIds = isRunLane
       ? (lane.currentRunId ? [lane.currentRunId] : [])
@@ -125,13 +128,13 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     const laneTasks: LocalTaskRecord[] = []
     const laneDispatches: LocalDispatchRecord[] = []
     for (const rid of laneRunIds) {
-      laneTasks.push(...(opts.bundle.tasksByRun.get(rid) ?? []))
-      laneDispatches.push(...(opts.bundle.dispatchesByRun.get(rid) ?? []))
+      laneTasks.push(...(bundle.tasksByRun.get(rid) ?? []))
+      laneDispatches.push(...(bundle.dispatchesByRun.get(rid) ?? []))
     }
 
     // Classify every task in scope (including hidden historical tasks) so rework status is consistent.
     for (const t of laneTasks) {
-      const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+      const ds = bundle.dispatchesByTask.get(t.id) ?? []
       classifyTask(t, ds)
     }
 
@@ -151,7 +154,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     const laneDurations = computeRequirementDurations({
       scope: isRunLane ? 'run' : 'requirement',
       evidence: lane.timeEvidence,
-      runCreatedAts: laneRunIds.map((rid) => opts.bundle.runs.get(rid)?.createdAt ?? null),
+      runCreatedAts: laneRunIds.map((rid) => bundle.runs.get(rid)?.createdAt ?? null),
       taskCompletedAts: laneTasks.map((t) => t.completedAt),
       dispatches: laneInputs,
       nowSec,
@@ -185,7 +188,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     } else if (subIssueNums.size > 0) {
       const hitsByTask = new Map<string, number[]>()
       for (const t of laneTasks) {
-        const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+        const ds = bundle.dispatchesByTask.get(t.id) ?? []
         hitsByTask.set(t.id, matchTaskToSubIssues(t, ds, subIssueNums, prToSubIssues, lane.parentIssueNumber))
       }
       for (const n of lane.nodes) {
@@ -219,8 +222,8 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     for (const n of lane.nodes) {
       totalNodeCount++
       const tasksForNode = (nodeTasks.get(n.id) ?? []).slice().sort((a, b) => {
-        const sa = earliestStart(opts.bundle.dispatchesByTask.get(a.id) ?? [])
-        const sb = earliestStart(opts.bundle.dispatchesByTask.get(b.id) ?? [])
+        const sa = earliestStart(bundle.dispatchesByTask.get(a.id) ?? [])
+        const sb = earliestStart(bundle.dispatchesByTask.get(b.id) ?? [])
         if (sa !== sb) return sa - sb
         return a.id.localeCompare(b.id)
       })
@@ -228,7 +231,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
       const taskKeys: string[] = []
 
       for (const t of tasksForNode) {
-        const ds = (opts.bundle.dispatchesByTask.get(t.id) ?? [])
+        const ds = (bundle.dispatchesByTask.get(t.id) ?? [])
           .slice()
           .sort((a, b) => dispatchStart(a) - dispatchStart(b) || a.dispatchId.localeCompare(b.dispatchId))
         const cls = classifyTask(t, ds)
@@ -237,7 +240,9 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
           return toTimedDispatchInput(d, w === 'rework', w)
         })
         nodeInputs.push(...taskInputs)
-        const taskKey = `${t.runId}::${t.id}`
+        const baseKey = `${t.runId}::${t.id}`
+        const taskKey = tasksByKey[baseKey] && tasksByKey[baseKey].dispatches.some(x => !ds.some(d => d.dispatchId === x.id))
+          ? baseKey + '::' + lane.specKey : baseKey
         taskKeys.push(taskKey)
         if (!tasksByKey[taskKey]) {
           const dispatches: TimelineDispatch[] = ds.map((d) => {
@@ -312,7 +317,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
       nodes.push({
         id: n.id,
         specKey: lane.specKey,
-        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '集成' : n.id.slice(0, 6),
+        label: n.issueNumber !== null ? `#${n.issueNumber}` : n.isSpecLevelSlot ? '未归子票' : n.id.slice(0, 6),
         title: n.title,
         status: n.status,
         issueNumber: n.issueNumber,
@@ -330,6 +335,7 @@ export function projectTimeline(opts: TimelineProjectionOpts): TimelinePayload {
     })
     const laneCoordinator = computeCoordinatorLedger(opts.tokenResult, {
       runIds: laneRunIds,
+      mixedRuns: bundle.mixedRuns,
       workerTotal: laneTokens.bucket.total,
       windowStart,
       windowEnd,

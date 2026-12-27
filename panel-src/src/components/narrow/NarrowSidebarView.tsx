@@ -1,3 +1,4 @@
+import { CollaborationHint } from '../sequence/CollaborationView'
 import type { AlertItem } from '../../../../plugin/src/protocol'
 import { resolveAlertJumpTarget } from '../../../../plugin/src/navigation'
 import {
@@ -58,6 +59,7 @@ export default function NarrowSidebarView() {
 
   return (
     <section id="narrow-shell" className="narrow-view" aria-label="侧栏聚焦视图">
+      <CollaborationHint narrow />
       <div className="narrow-hero">
         <div className="narrow-hero-top">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>

@@ -781,6 +781,8 @@ export const HOST_VERIFICATION_MESSAGE =
 const EMPTY_CALLER: SnapshotAccessCaller = { panelId: null, surface: null, contributionId: null }
 
 export type SnapshotQueryOptions = {
+  /** Scoped to this snapshot by the Worker, read only after the normal access check. */
+  linkedSequence?: { version: string; core: SnapshotSequenceCore; activity: SnapshotSequenceData['activity'] }
   /** Resolve raw session sources for restricted evidence reads; paths/content stay in memory. */
   readTraceSources?: (sessionIds: string[]) => Map<string, SessionTraceSource>
   /** Host-attested caller context (from PanelRequestContext); never supplied by panel input. */
@@ -1301,7 +1303,8 @@ export async function querySnapshot(
           input
         })
       }
-      const stored = readStoredSequence(db, snapshotId, storedRevision)
+      const pinned = options?.linkedSequence?.version === meta.versions.dataVersion ? options.linkedSequence : null
+      const stored = pinned?.core ?? readStoredSequence(db, snapshotId, storedRevision)
       if (!stored) {
         return paginateSequence({
           meta,
@@ -1335,8 +1338,18 @@ export async function querySnapshot(
           input
         })
       }
-      const filtered = filterSequenceEvents(stored.events, filters)
-      const toolGroups = groupSuccessfulToolEvents(filtered)
+      const filtered =
+        pinned &&
+        !input.dispatchId &&
+        !input.sessionId &&
+        !input.participantId &&
+        !input.toolFamily &&
+        !input.sequenceKinds &&
+        input.windowStart == null &&
+        input.windowEnd == null
+          ? stored.events
+          : filterSequenceEvents(stored.events, filters)
+      const toolGroups = pinned ? [] : groupSuccessfulToolEvents(filtered)
       const parallelWindows = stored.parallelWindows.filter((w) => {
         if (filters.participantId !== null && !w.participantIds.includes(filters.participantId)) return false
         if (filters.dispatchId !== null && !w.dispatchIds.includes(filters.dispatchId)) return false
@@ -1344,7 +1357,7 @@ export async function querySnapshot(
         if (filters.windowEnd !== null && w.start >= filters.windowEnd) return false
         return true
       })
-      return paginateSequence({
+      const response = paginateSequence({
         meta,
         participants: stored.participants,
         events: filtered,
@@ -1357,6 +1370,13 @@ export async function querySnapshot(
         coverage: stored.coverage,
         input
       })
+      if (pinned) {
+        const data = response.data as SnapshotSequenceData
+        data.activity = pinned.activity
+        data.toolGroups = groupSuccessfulToolEvents(data.events)
+        return finalizeBytes(response)
+      }
+      return response
     }
     if (kind === 'selection') {
       const filters = {

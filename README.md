@@ -2,6 +2,7 @@
 
 面向多 Agent 并行研发场景的通用 Orca 只读插件：自动联接 **Orca Bot & Items / 项目 worktree 会话**、**GitHub 原生图（Sub-issues / `blockedBy` / PR）** 与 **本机只读 SQLite / 四端会话日志**，为管理者提供双层拓扑 DAG、项目级时间轴与精确 Token 归因工作台。
 
+- **[协作分析](docs/COLLABORATION.md)** 从总览或顶栏查看仍阻塞的任务、修复交接、调度与正式答疑。点「查看交接记录」逐条核对，点击间隔切到「任务时间轴」对照同期工作，或用「分析这一项」预览脱敏材料。诊断本身不调用模型。
 - **Bot 优先、项目可选**：顶栏选择器分组展示 Bot（置顶优先）与 Orca 项目；既支持 Bot Item 管理交付，也支持直接在项目 worktree 下开普通会话沟通需求，按同一链路（会话 → Run → Spec → 拆任务 → 执行）发现与监看。
 - **零项目硬编码、零手工快照**：不依赖任何手工交接 JSON，自动从任意 Bot / 项目推导 GitHub 仓库与 Spec 泳道；无 GitHub 仓库时自动降级为纯本地 Run/Task 视图。
 - **业务状态零写入**：所有 SQLite 连接严格使用 `{ readOnly: true }`；不提供启动、停止、重跑、改依赖、发消息或合并/关闭等任何写操作。
@@ -21,6 +22,7 @@ plugin/                        # 可直接被 Orca 加载的插件目录
 ├── src/
 │   ├── protocol.ts            # 前后端共享 TypeScript 契约（IPC 类型）
 │   ├── discovery.ts           # Bot / Item / Repo / Agent / Worktree 自动发现与 Spec 分流
+│   ├── attribution.ts         # 派发来源、混合 Run 隔离与业务子票匹配
 │   ├── sessions.ts            # 会话归属判定、项目会话 Spec 推断、Bot 会话补挂
 │   ├── githubSync.ts          # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
 │   ├── localOrchestration.ts  # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
@@ -86,6 +88,7 @@ flowchart LR
   - 文本引用经 GitHub GraphQL 校验存在性并归一到根母票；GitHub 不可用时仅采用显式标记与 `linkedIssue`。
   - 有 `linkedIssue` 但尚无 Run 的 worktree 会话生成「待拆解」Spec；其余活跃或 24 小时内结束的无 Run 会话展示为「沟通中」轻量列表（最多 20 条，不进入 DAG / 时间轴 / Token 账单）。
 - **Bot 视图**：Bot Item 仍是 Spec 主账本；Bot 普通会话的 Run 命中已校验母票时，补挂到已有 Spec 或新建 Bot 会话 Spec；无母票的临时 Run 仅进入底层 Run 视角，避免污染主视图。
+- **需求统计范围**按派发确定。Bot 视图按原生 Item 来源、事项链接和可验证的派发链归集。已关闭事项参与核对，不重新出现在活跃列表。单独打开 Run 仍能看到整轮。需求侧栏展开「派发归属」可核对纳入、排除及待核实数量，具体派发可查看来源依据和业务票线索。详见[统计口径](docs/METRICS.md)。
 - **Token 归因**：项目会话与 Bot 会话的协调者窗口、Worker Dispatch 统一复用现有 `sessionId + 时间窗` 去重链路，不新增口径。
 
 四端 Token 归因链路：`dispatch_contexts.assignee_orca_session_id` → `agent_session_records.providerHandleChain` → 四端真实日志文件；按 `message.id` / `total_token_usage` 签名 / `step_index` / `message.usage` 去重，并严格区分 5 级归因口径。

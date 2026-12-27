@@ -1,3 +1,4 @@
+import { attributeItems } from '../src/attribution.ts'
 import { strict as assert } from 'node:assert'
 import { test } from 'orca/testing'
 import type { DiscoveredSpec } from '../src/discovery.ts'
@@ -10,6 +11,7 @@ import {
   computeFoldMeta,
   computeSyncPatch,
   layoutTopoDag,
+  matchTaskToSubIssues,
   projectRunDashboard,
   projectSpecDashboard
 } from '../src/projection.ts'
@@ -738,4 +740,57 @@ test('task alerts carry the concrete requirement nodeId and nodes expose linked 
   assert.equal(failed!.nodeId, 'gh-101')
   assert.equal(failed!.specKey, 'acme/alpha#100')
   assert.equal(failed!.taskId, 't_fail')
+})
+
+test('业务归属优先用工作区绑定，跨票引用、多目标和冲突均不重复记账', () => {
+  const t = makeTask({ id: 't', runId: 'r', title: '涉及 #101', status: 'done' })
+  const d = makeDisp({ dispatchId: 'd', taskId: 't', runId: 'r' })
+  const match = () => matchTaskToSubIssues(t, [d], new Set([101, 102]), new Map([[7, [102]]]), 100)
+  d.attribution = { item: 1, basis: 'origin', issue: 102, pr: null }
+  assert.deepEqual(match(), [102])
+  d.attribution.issue = null
+  d.attribution.pr = 7
+  assert.deepEqual(match(), [102])
+  d.attribution.issue = 101
+  assert.deepEqual(match(), [])
+  d.attribution.pr = null
+  d.attribution.issue = 407
+  assert.deepEqual(match(), [])
+  d.attribution.issue = null
+  t.title = '核对 #101 和 #102'
+  assert.deepEqual(match(), [])
+  t.title = '407 · 退款'
+  t.specHint = '参考 #101'
+  d.worktreeName = 'fix-407-refund'
+  assert.deepEqual(match(), [])
+})
+
+test('原生归属只沿可核对的同 Run 派发链继承，缺来源、循环、越界与冲突均待核实', () => {
+  const ds = [
+    { dispatchId: 'root', originRef: 'bot-item:a' },
+    { dispatchId: 'follow', followUpOfDispatchId: 'root' },
+    { dispatchId: 'retry', retryOfDispatchId: 'follow' },
+    { dispatchId: 'bad', creatorDispatchId: 'root' },
+    { dispatchId: 'cycle1', retryOfDispatchId: 'cycle2' },
+    { dispatchId: 'cycle2', retryOfDispatchId: 'cycle1' },
+    { dispatchId: 'lost', originRef: 'bot-item:missing' },
+    { dispatchId: 'conflict', originRef: 'bot-item:a' },
+    { dispatchId: 'unbound', runId: 'second' },
+    { dispatchId: 'across', runId: 'second', followUpOfDispatchId: 'root' }
+  ].map(o => makeDisp({ runId: 'first', taskId: o.dispatchId, ...o }))
+  const runs = ['first', 'second']
+  const raw: LocalRunsBundle = {
+    available: true, note: '', runs: new Map(runs.map(id => [id, {
+      id, objective: '', coordinatorSessionId: null, createdAt: null, updatedAt: null
+    }])), allDispatches: ds, boundTerminalByDispatch: new Map(),
+    dispatchesByRun: new Map(runs.map(r => [r, ds.filter(d => d.runId === r)])),
+    dispatchesByTask: new Map(ds.map(d => [d.taskId, [d]])),
+    tasksByRun: new Map(runs.map(r => [r, ds.filter(d => d.runId === r).map(d =>
+      makeTask({ id: d.taskId, runId: r, title: '#101', status: 'done' }))]))
+  }
+  const spec = { specKey: 'a', itemNumber: 1, currentRunId: 'first', historicalRunIds: ['second'] } as DiscoveredSpec
+  const out = attributeItems(raw, [{ uid: 'a', number: 1 },
+    { uid: 'b', number: 2, links: [{ kind: 'dispatch', ref: 'conflict' }] }], [spec], [])
+  assert.deepEqual(out.allDispatches.map(d => d.dispatchId), ['root', 'follow', 'retry'])
+  assert.deepEqual(out.bySpec?.get('a')?.coverage, { origin: 1, inherited: 2, link: 0, pending: 7, other: 0, run: 0 })
 })

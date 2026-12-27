@@ -6,7 +6,7 @@ import { existsSync, watch, type FSWatcher } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { RunOption } from './protocol.ts'
+import type { RunOption, DispatchAttribution, ItemCoverage } from './protocol.ts'
 import type { SessionLocation } from './discovery.ts'
 
 export type SqliteRow = Record<string, unknown>
@@ -35,6 +35,7 @@ export type LocalRunRecord = {
 export type LocalTaskRecord = {
   id: string
   runId: string
+  readyAt?: number | null
   parentId: string | null
   title: string
   status: string
@@ -48,6 +49,9 @@ export type LocalTaskRecord = {
 }
 
 export type LocalDispatchRecord = {
+  attribution?: DispatchAttribution
+  originRef?: string | null
+  creatorDispatchId?: string | null
   dispatchId: string
   taskId: string
   runId: string
@@ -68,6 +72,10 @@ export type LocalDispatchRecord = {
 }
 
 export type LocalRunsBundle = {
+  hasOriginColumn?: boolean
+  coverage?: ItemCoverage
+  bySpec?: Map<string, LocalRunsBundle>
+  mixedRuns?: Set<string>
   available: boolean
   note: string
   runs: Map<string, LocalRunRecord>
@@ -307,10 +315,34 @@ export function findRunIdsByDispatchIds(dbPath: string, dispatchIds: string[]): 
   return [...found]
 }
 
+// A follow-up may have an origin without its own Item link. Index all origins once per discovery.
+export function itemRuns(dbPath: string): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  const db = openReadOnlyDb(dbPath)
+  if (!db) return out
+  try {
+    if (!tableHasColumn(db, 'dispatch_contexts', 'origin_ref')) return out
+    const rows = db.prepare(
+      "SELECT DISTINCT origin_ref, run_id FROM dispatch_contexts WHERE origin_ref GLOB 'bot-item:*' AND run_id != 'run_unbound'"
+    ).all()
+    for (const row of rows) {
+      const uid = String(row.origin_ref).slice('bot-item:'.length)
+      const ids = out.get(uid) ?? []
+      ids.push(String(row.run_id))
+      out.set(uid, ids)
+    }
+  } finally {
+    db.close()
+  }
+  return out
+}
+
 function mapDispatchRow(row: SqliteRow): LocalDispatchRecord {
   const dispatchedAt = typeof row.dispatched_at === 'string' ? row.dispatched_at : null
   const completedAt = typeof row.completed_at === 'string' ? row.completed_at : null
   return {
+    originRef: typeof row.origin_ref === 'string' ? row.origin_ref : null,
+    creatorDispatchId: typeof row.creator_dispatch_id === 'string' ? row.creator_dispatch_id : null,
     dispatchId: String(row.dispatch_id ?? row.id ?? ''),
     taskId: String(row.task_id ?? ''),
     runId: String(row.run_id ?? ''),
@@ -383,10 +415,11 @@ export function loadRunsBundle(dbPath: string, runIds: string[]): LocalRunsBundl
         })
       }
 
+      const readyColumn = tableHasColumn(conn, 'tasks', 'ready_at') ? 'ready_at' : 'NULL'
       const taskRows = conn
         .prepare(
           `SELECT id, run_id, parent_id, task_title, display_name, substr(spec, 1, 600) AS spec_hint,
-                  status, deps, substr(result, 1, 1200) AS result_hint, created_at, completed_at
+                  status, deps, substr(result, 1, 1200) AS result_hint, created_at, completed_at, ${readyColumn} AS ready_at
            FROM tasks WHERE run_id IN (${ph}) ORDER BY created_at ASC`
         )
         .all(...chunk)
@@ -398,6 +431,7 @@ export function loadRunsBundle(dbPath: string, runIds: string[]): LocalRunsBundl
         const rec: LocalTaskRecord = {
           id: String(t.id),
           runId,
+          readyAt: parseTsSec(t.ready_at),
           parentId: typeof t.parent_id === 'string' ? t.parent_id : null,
           title,
           status: String(t.status ?? 'pending'),
@@ -412,9 +446,13 @@ export function loadRunsBundle(dbPath: string, runIds: string[]): LocalRunsBundl
         out.tasksByRun.set(runId, arr)
       }
 
+      out.hasOriginColumn = tableHasColumn(conn, 'dispatch_contexts', 'origin_ref')
+      const origin = out.hasOriginColumn ? 'dc.origin_ref' : 'NULL'
+      const creator = tableHasColumn(conn, 'dispatch_contexts', 'creator_dispatch_id') ? 'dc.creator_dispatch_id' : 'NULL'
       const dispRows = conn
         .prepare(
           `SELECT dc.id AS dispatch_id, dc.task_id, dc.run_id, dc.assignee_orca_session_id,
+                  ${origin} AS origin_ref, ${creator} AS creator_dispatch_id,
                   dc.creator_orca_session_id, dc.status, dc.dispatched_at, dc.completed_at,
                   dc.retry_of_dispatch_id, dc.follow_up_of_dispatch_id,
                   wd.worktree_id, wd.agent_terminal_handle, wd.last_error,

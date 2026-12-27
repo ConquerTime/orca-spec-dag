@@ -96,15 +96,23 @@ test('worker bills Worker and coordinator separately from the parent-ticket samp
       'utf8'
     )
 
+    let mixed = false
     const fakeCli = {
       async runJson<T>(args: string[]): Promise<T | null> {
         if (args[0] === 'bot' && args[1] === 'list') {
           return { bots: [{ id: 'b1', name: 'alpha-bot', specialty: 'Maintains acme/alpha' }] } as T
         }
         if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          if (mixed && args.includes('--cursor')) {
+            return { items: [
+              { uid: 'closed', number: 3, status: 'done', title: '母票 #300', links: [{ kind: 'dispatch', ref: 'ctx_d' }] }
+            ] } as T
+          }
           return {
+            ...(mixed && args.includes('--all') ? { nextCursor: 'more' } : {}),
             items: [
               {
+                uid: 'alpha',
                 number: 1,
                 title: 'Alpha delivery（母票 #100）',
                 status: 'in_progress',
@@ -114,7 +122,8 @@ test('worker bills Worker and coordinator separately from the parent-ticket samp
                   { kind: 'dispatch', ref: 'ctx_a' },
                   { kind: 'dispatch', ref: 'ctx_c' }
                 ]
-              }
+              },
+              ...(mixed ? [{ uid: 'beta', number: 2, title: '母票 #200', status: 'in_progress' }] : [])
             ]
           } as T
         }
@@ -140,7 +149,7 @@ test('worker bills Worker and coordinator separately from the parent-ticket samp
           } as T
         }
         if (args[0] === 'worktree' && args[1] === 'list') {
-          return { worktrees: [{ id: 'repo1::/work/alpha', repoId: 'repo1', displayName: 'alpha', branch: 'refs/heads/spec/100' }] } as T
+          return { worktrees: [{ id: 'repo1::/work/alpha', linkedIssue: 101, repoId: 'repo1', displayName: 'alpha', branch: 'refs/heads/spec/100' }] } as T
         }
         return null
       }
@@ -248,6 +257,75 @@ test('worker bills Worker and coordinator separately from the parent-ticket samp
     assert.equal(projectTimeline.lanes.length, 0)
     assert.equal(projectTimeline.coordinator?.bucket.total ?? 0, 0)
 
+    // A shared Run must not charge another Item just because its task text references #100.
+    mixed = true
+    const db = new sqlite.DatabaseSync(join(orcaDir, 'orchestration.db'))
+    db.exec(`
+      ALTER TABLE dispatch_contexts ADD COLUMN origin_ref TEXT;
+      ALTER TABLE dispatch_contexts ADD COLUMN creator_dispatch_id TEXT;
+      UPDATE dispatch_contexts SET origin_ref='bot-item:alpha' WHERE id='ctx_a';
+      UPDATE dispatch_contexts SET origin_ref='bot-item:beta' WHERE id='ctx_b';
+      UPDATE dispatch_contexts SET creator_dispatch_id='ctx_c' WHERE id='ctx_d';
+      UPDATE tasks SET parent_id='task_c' WHERE id='task_d';
+    `)
+    db.close()
+    const target = { entityKind: 'bot' as const, botName: 'alpha-bot' }
+    const board = await worker.request('dashboard.load', { ...target, mode: 'spec', forceRefresh: true })
+    const alpha = board.specs.find(s => s.itemNumber === 1)!
+    assert.equal(alpha.tokens.historicalTotal.total, 110000)
+    assert.equal(board.specs.find(s => s.itemNumber === 2)?.tokens.historicalTotal.total, 50000)
+    assert.equal(board.specs.some(s => s.itemNumber === 3), false)
+    assert.equal(board.summary.historicalTotalTokens, 160000)
+    const scope = { ...target, specKey: alpha.specKey, range: 'all' as const }
+    const time = await worker.request('timeline.load', scope)
+    assert.equal(time.lanes.find(l => l.specKey === scope.specKey)?.tokens?.bucket.total, 110000)
+    assert.equal(time.tokens?.bucket.total, 160000)
+    const overview = await worker.request('overview.load', scope)
+    assert.equal(overview.requirements.find(r => r.itemNumber === 1)?.dispatchCount, 2)
+    const detail = await worker.request('requirement.detail', scope)
+    assert.equal(detail.usage.known.workerTotal, 110000)
+    const steps = await worker.request('spec.steps', { ...scope, scope: 'history' })
+    assert.deepEqual(steps.nodes.map(n => n.id), ['task_a'])
+    const snap = await worker.request('snapshot.create', { ...scope, kind: 'requirement' })
+    assert.deepEqual(snap.meta.scope.dispatchIds, ['ctx_a', 'ctx_c'])
+    const report = await worker.request('snapshot.report', { snapshotId: snap.meta.snapshotId, revision: snap.meta.versions.revision })
+    assert.match(report.data.sections.conclusion.items.map(i => i.text).join(' '), /已排除其他事项 2 次/)
+    const selection = await worker.request('snapshot.create', {
+      ...scope, kind: 'selection', windowStart: at(9, 0), windowEnd: at(10, 15)
+    })
+    assert.deepEqual(selection.meta.scope.dispatchIds, ['ctx_a', 'ctx_c'])
+    const collab = await worker.request('collaboration.load', scope, { panel: 'spec-dag' })
+    assert.equal(collab.included, 2)
+    assert.equal(collab.usage.bucket.total, 110000)
+    assert.equal(alpha.coordinatorUsage?.bucket.total, 0)
+    assert.equal(alpha.coordinatorUsage?.status, 'unknown')
+    assert.equal(board.summary.coordinatorApproxTokens, 30000)
+    assert.equal(collab.coordinator, null)
+    const raw = await worker.request('timeline.load', { runId: 'run_r1', range: 'all' })
+    assert.equal(raw.tokens?.bucket.total, 140000)
+
+    // The same task can change owner. The original owner must not see its other dispatch.
+    const split = new sqlite.DatabaseSync(join(orcaDir, 'orchestration.db'))
+    split.exec(`
+      UPDATE dispatch_contexts SET task_id='task_a' WHERE id='ctx_b';
+      DELETE FROM tasks WHERE id='task_b';
+      UPDATE dispatch_contexts SET origin_ref='bot-item:alpha' WHERE id='ctx_d';
+      INSERT INTO worker_dispatches(dispatch_id,worktree_id) VALUES ('ctx_a','repo1::/work/alpha');
+      INSERT INTO dispatch_contexts(id,task_id,run_id,creator_dispatch_id)
+        VALUES ('ctx_review','task_d','run_r2','ctx_c');
+    `)
+    split.close()
+    const updated = await worker.request('dashboard.load', { ...target, mode: 'spec', forceRefresh: true })
+    assert.deepEqual(updated.specs.find(s => s.itemNumber === 1)?.attribution,
+      { origin: 1, link: 1, inherited: 1, run: 0, other: 1, pending: 1 })
+    const selected = { ...scope, runId: 'run_r1', taskId: 'task_a' }
+    const task = await worker.request('task.detail', selected)
+    assert.deepEqual(task.dispatches.map(d => d.dispatchId), ['ctx_a'])
+    assert.equal(task.dispatches[0].attribution?.issue, 101)
+    const pinned = await worker.request('snapshot.create', { ...selected, kind: 'task' })
+    assert.deepEqual(pinned.meta.scope.dispatchIds, ['ctx_a'])
+    await assert.rejects(worker.request('snapshot.create', { ...selected, kind: 'dispatch', dispatchId: 'ctx_b' }))
+    await assert.rejects(worker.request('snapshot.create', { ...selected, kind: 'task', specKey: 'stale' }))
     await worker.deactivate()
   } finally {
     runtimeHolder.current?.dispose()

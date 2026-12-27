@@ -66,6 +66,11 @@ function seedFixtureEnv() {
     )
     oconn.prepare('INSERT INTO worker_dispatches VALUES (?,?,?,?,?)').run('ctx_1', 'proj::/masked/wt-101', 'term-101', null, '2026-12-25 01:05:00')
     oconn.prepare('INSERT INTO worker_bound_terminals VALUES (?,?,?)').run('term-101', 'ctx_1', 'pane-1')
+    for (const rid of ['run_active', 'run_old']) {
+      oconn.prepare('INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+        'extra_' + rid, rid, null, '集中核验', null, 'Spec #100', 'completed', '[]', '', '2026-12-25 01:25:00', '2026-12-25 01:26:00'
+      )
+    }
     oconn.close()
 
     const sconn = new sqlite.DatabaseSync(join(orcaDir, 'agent-session-domain.db'))
@@ -283,6 +288,21 @@ test('worker end-to-end RPCs, redaction, IPC budgets, and watcher teardown', asy
 
     const histSteps = await worker.request('spec.steps', { specKey: dash.specs[0].specKey, scope: 'history', issueNumber: 101, botName: 'alpha-bot' })
     assert.equal(histSteps.nodes.length, 1)
+
+    const slot = dashSpec.nodes.find(n => n.isSpecLevelSlot)!
+    const target = { specKey: dashSpec.specKey, slotNodeId: slot.id, issueNumber: null, botName: 'alpha-bot' }
+    const slotSteps = await worker.request('spec.steps', { ...target, scope: 'current' })
+    assert.deepEqual(slotSteps.nodes.map(n => n.id), ['extra_run_active'])
+    assert.equal(slotSteps.availableHistoryRuns[0].taskCount, 1)
+    const oldSlot = await worker.request('spec.steps', { ...target, scope: 'history', historyRunId: 'run_old' })
+    assert.deepEqual(oldSlot.nodes.map(n => n.id), ['extra_run_old'])
+    const allHistory = await worker.request('spec.steps', { ...target, scope: 'history' })
+    assert.deepEqual(allHistory.nodes.map(n => n.id), ['extra_run_old'])
+    const outside = await worker.request('spec.steps', { ...target, scope: 'history', historyRunId: 'run_active' })
+    assert.equal(outside.nodes.length, 0)
+    await assert.rejects(worker.request('spec.steps', { ...target, slotNodeId: 'slot-other', scope: 'current' }))
+    const whole = await worker.request('spec.steps', { specKey: dashSpec.specKey, scope: 'current', botName: 'alpha-bot' })
+    assert.equal(whole.nodes.length, 3)
 
     // Task detail redacts secrets and local paths
     const detail = await worker.request('task.detail', { runId: 'run_active', taskId: 'task_1' })

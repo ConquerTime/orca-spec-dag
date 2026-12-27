@@ -93,6 +93,7 @@ export type OrcaCliRunner = {
 export type RunLookup = {
   findLatestRunByCoordinatorSession(sessionId: string): RunOption | null
   findRunById(runId: string): RunOption | null
+  runsForItem?(uid: string): string[]
   findRunIdsByDispatchIds(dispatchIds: string[]): string[]
 }
 
@@ -188,7 +189,8 @@ export function createDefaultOrcaCliRunner(): OrcaCliRunner {
     runJson<T>(args: string[]): Promise<T | null> {
       const bin = resolveOrcaBinary()
       if (!bin) return Promise.resolve(null)
-      const fullArgs = args.includes('--json') ? args : [...args, '--json']
+      const local = args.includes('--environment') ? args : [...args, '--environment', 'local']
+      const fullArgs = local.includes('--json') ? local : [...local, '--json']
       return new Promise((done) => {
         execFile(bin, fullArgs, { timeout: 12000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
           if (err || !stdout) {
@@ -214,8 +216,28 @@ export async function listBots(cli: OrcaCliRunner): Promise<RawBot[]> {
 
 export async function listBotItems(botName: string, cli: OrcaCliRunner): Promise<RawBotItem[]> {
   if (!botName.trim()) return []
-  const res = await cli.runJson<{ items?: RawBotItem[] }>(['bot', 'item', 'list', '--bot', botName])
-  return Array.isArray(res?.items) ? res!.items : []
+  const items = new Map<number, RawBotItem>()
+  const seen = new Set<string>()
+  const args = ['bot', 'item', 'list', '--bot', botName, '--environment', 'local', '--all', '--limit', '100']
+  let cursor = ''
+  do {
+    const page = await cli.runJson<{ items?: RawBotItem[]; nextCursor?: string }>(
+      cursor ? [...args, '--cursor', cursor] : args
+    )
+    if (!Array.isArray(page?.items)) {
+      if (cursor) throw new Error('Bot 事项分页读取失败，请刷新后重试')
+      return []
+    }
+    for (const item of page.items) if (!items.has(item.number)) items.set(item.number, item)
+    cursor = page.nextCursor || ''
+    if (seen.has(cursor)) throw new Error('Bot 事项分页游标重复，请刷新后重试')
+    seen.add(cursor)
+  } while (cursor)
+  return [...items.values()]
+}
+
+export function openBotItems(items: RawBotItem[]): RawBotItem[] {
+  return items.filter(i => !['done', 'canceled', 'cancelled', 'closed'].includes(i.status ?? ''))
 }
 
 export async function listAgents(cli: OrcaCliRunner): Promise<RawAgent[]> {
@@ -580,6 +602,8 @@ export function discoverBotSpecs(
     const linkedRunIds = dispatchIds.length > 0
       ? runLookup.findRunIdsByDispatchIds(dispatchIds).filter((id) => id && id !== 'run_unbound')
       : []
+
+    if (item.uid) linkedRunIds.push(...(runLookup.runsForItem?.(item.uid) ?? []))
 
     // If still no current Run, promote most recently updated dispatch-linked run with tasks
     if (!currentRun && linkedRunIds.length > 0) {

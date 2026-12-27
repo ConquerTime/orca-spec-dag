@@ -5,6 +5,7 @@ import type {
   AlertSeverity,
   CoordinatorGap,
   CoordinatorUsageLedger,
+  DispatchAttribution,
   DispatchSignalCode,
   DispatchWorkload,
   EntityKind,
@@ -34,6 +35,7 @@ export type RequirementDetailLoadInput = {
 }
 
 export type RequirementDetailTaskDispatch = {
+  attribution?: DispatchAttribution
   dispatchId: string
   runId: string
   status: string

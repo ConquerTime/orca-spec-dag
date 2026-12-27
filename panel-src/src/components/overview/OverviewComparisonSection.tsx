@@ -359,7 +359,21 @@ function GroupResultCard({ group }: { group: ComparisonGroupResult }) {
           <span className="v" data-ov-compare-value={`${group.key}:durationMedian`}>
             {fmtDurLong(group.durationSec.median)}
           </span>
-          <span className="s">P90 {fmtDurLong(group.durationSec.p90)} · n={group.durationSec.count}</span>
+          {group.readyWait && (
+            <span className="s">
+              {group.readyWait.count
+                ? '就绪至首派中位 ' +
+                  fmtDurLong(group.readyWait.median) +
+                  ' · P90 ' +
+                  fmtDurLong(group.readyWait.p90) +
+                  ' · n=' +
+                  group.readyWait.count
+                : '就绪至首派未知，缺少时间证据'}
+            </span>
+          )}
+          <span className="s">
+            P90 {fmtDurLong(group.durationSec.p90)} · n={group.durationSec.count}
+          </span>
           <span className="s" data-ov-compare-value={`${group.key}:dispatchSumMedian`}>
             累计派发中位 {fmtDurLong(group.dispatchSumSec.median)} · P90 {fmtDurLong(group.dispatchSumSec.p90)}
           </span>
@@ -458,14 +472,23 @@ function GroupResultCard({ group }: { group: ComparisonGroupResult }) {
   )
 }
 
-export default function OverviewComparisonSection({ ov, active }: { ov: OverviewPayload; active: boolean }) {
+type CompareSource = Pick<OverviewPayload, 'entityKind' | 'botName' | 'projectKey' | 'timezone' | 'range' | 'asOf'>
+export default function OverviewComparisonSection({
+  ov,
+  active,
+  collaboration
+}: {
+  ov: CompareSource
+  active: boolean
+  collaboration?: import('../../../../plugin/src/protocol').CollaborationRef
+}) {
   const [draftA, setDraftA] = useState<GroupDraft>(() => defaultDraft('优化前'))
   const [draftB, setDraftB] = useState<GroupDraft>(() => defaultDraft('优化后'))
   const [payload, setPayload] = useState<ComparisonPayload | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const hydratedRef = useRef(false)
-  const requested = useRef<OverviewPayload | null>(null)
+  const requested = useRef<CompareSource | null>(null)
 
   const entity = useMemo(
     () => ({
@@ -483,6 +506,7 @@ export default function OverviewComparisonSection({ ov, active }: { ov: Overview
     try {
       const res = await rpc('comparison.load', {
         ...entity,
+        collaboration,
         groupA: groupInputForDraft(draftAInput, ov.asOf),
         groupB: groupInputForDraft(draftBInput, ov.asOf)
       })
@@ -658,18 +682,22 @@ export default function OverviewComparisonSection({ ov, active }: { ov: Overview
                   <li key={i}>{s}</li>
                 ))}
               </ol>
-              <div className="ov-compare-ai-row">
-                <button
-                  type="button"
-                  className="ov-btn"
-                  data-ov-compare-ai="1"
-                  disabled={!payload.ai.question}
-                  onClick={openAiAnalysis}
-                >
-                  <Icon name="zap" size={11} /> 交给 AI 解释差异与验证建议
-                </button>
-                <span className="ov-compare-muted">在新原生 Chat 中解释差异；确认卡会显示范围与摘要，不代表已生成报告。</span>
-              </div>
+              {!collaboration && (
+                <div className="ov-compare-ai-row">
+                  <button
+                    type="button"
+                    className="ov-btn"
+                    data-ov-compare-ai="1"
+                    disabled={!payload.ai.question}
+                    onClick={openAiAnalysis}
+                  >
+                    <Icon name="zap" size={11} /> 交给 AI 解释差异与验证建议
+                  </button>
+                  <span className="ov-compare-muted">
+                    在新原生 Chat 中解释差异；确认卡会显示范围与摘要，不代表已生成报告。
+                  </span>
+                </div>
+              )}
               <details className="ov-compare-report">
                 <summary>确定性对比报告（{payload.report.title}）</summary>
                 <pre data-ov-compare-report="1">{payload.report.markdown}</pre>

@@ -3,6 +3,14 @@
 // mid byte-offset JSONL tailer with L2 cache, slow GitHub GraphQL cache),
 // read-only host navigation, and strict IPC byte budgets.
 
+import { attributeItems, forSpec } from './attribution.ts'
+import { buildCollaboration, activityOverlap, brief, buildReplay } from './collaboration.ts'
+import { type CollaborationScope, type CollaborationRef } from './protocol_collaboration.ts'
+import { projectRuns, readThreads, restrictedBundle } from './collaborationSource.ts'
+import { hashId } from './traceUtils.mjs'
+import { median, p90 } from './stats.mjs'
+import { projectTaskQuality } from './quality.ts'
+import { resolveSnapshotTimezone } from './snapshotCore.ts'
 import { join } from 'node:path'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
@@ -12,6 +20,7 @@ import {
   inferBotRepo,
   listAgents,
   listBotItems,
+  openBotItems,
   listBots,
   listRepos,
   listWorktrees,
@@ -38,6 +47,7 @@ import {
   findRunIdsByDispatchIds,
   getDbFingerprint,
   listRunsSummary,
+  itemRuns,
   loadRelatedDispatchesBySessions,
   loadRunSpecSignals,
   loadRunsBundle,
@@ -348,6 +358,17 @@ export function createWorkerRuntime(
   const idleTeardownMs = deps?.idleTeardownMs ?? DEFAULT_IDLE_TEARDOWN_MS
   const watchDebounceMs = deps?.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
 
+  function noUsage(): TokenCollectionResult {
+    return {
+      byDispatch: new Map(),
+      byCoordinatorSessionRun: new Map(),
+      coveragePct: 0,
+      cacheHits: 0,
+      totalSessions: 0,
+      collectedAt: ''
+    }
+  }
+
   async function collectWorkerTokens(opts: {
     dispatches: LocalDispatchRecord[]
     coordinatorWindows: CoordinatorWindowInput[]
@@ -437,6 +458,8 @@ export function createWorkerRuntime(
   }
 
   function forgetPanelBindings(panelId?: string | null): void {
+    for (const [id, entry] of linkedSequences) if (!panelId || entry.owner === panelId) linkedSequences.delete(id)
+    for (const [id, entry] of diagnoses) if (!panelId || entry.owner.id === panelId) diagnoses.delete(id)
     if (!panelId) {
       panelBindings.clear()
       return
@@ -694,7 +717,9 @@ export function createWorkerRuntime(
 
   function makeRunLookup(runs: RunOption[]) {
     const byId = new Map(runs.map((r) => [r.id, r]))
+    const origins = itemRuns(orchDbPath)
     return {
+      runsForItem: (uid: string) => origins.get(uid) ?? [],
       findLatestRunByCoordinatorSession(sessionId: string): RunOption | null {
         let best: RunOption | null = null
         for (const r of runs) {
@@ -717,6 +742,7 @@ export function createWorkerRuntime(
     botName?: string
     projectKey?: string
     forceRefresh?: boolean
+    metadataOnly?: boolean
     allowBackgroundGh?: boolean
   }): Promise<CachedContext> {
     const entityKind: EntityKind =
@@ -808,7 +834,7 @@ export function createWorkerRuntime(
       }
       botItemChats = getBotItemChatsMap()
 
-      const discoveredBot = discoverBotSpecs(targetBot, items, runLookup, settings)
+      const discoveredBot = discoverBotSpecs(targetBot, openBotItems(items), runLookup, settings)
       specs = discoveredBot.specs
       coordinationItems = discoveredBot.coordinationItems
       repoInfo = discoveredBot.repoInfo
@@ -877,13 +903,21 @@ export function createWorkerRuntime(
     ])
 
     const asOf = Math.round(Date.now() / 1000)
-    const bundle = loadRunsBundle(orchDbPath, targetRunIds)
-    const coordWindows = buildCoordinatorWindows(bundle, asOf)
-    const tokenResult = await collectWorkerTokens({
-      dispatches: bundle.allDispatches,
-      coordinatorWindows: coordWindows,
-      allowRescan: opts.forceRefresh
-    })
+    const rawBundle = loadRunsBundle(orchDbPath, targetRunIds)
+    const directory = entityKind === 'bot'
+      ? cachedItemsByBot.get(entityName) ?? []
+      : [...cachedItemsByBot.values()].flat()
+    // 无来源列的老项目仍按已核验的项目会话发现，不用跨 Bot 的链接覆盖项目账单。
+    const bundle = entityKind === 'project' && !rawBundle.hasOriginColumn
+      ? rawBundle : attributeItems(rawBundle, directory, specs, cachedWorktrees)
+    const coordWindows = buildCoordinatorWindows(rawBundle, asOf)
+    const tokenResult = opts.metadataOnly
+      ? noUsage()
+      : await collectWorkerTokens({
+          dispatches: bundle.allDispatches,
+          coordinatorWindows: coordWindows,
+          allowRescan: opts.forceRefresh
+        })
     const localHeadShas = await readLocalHeadShas(
       host.workspaces,
       extractOpenPrBranches(ghRes.graph),
@@ -954,11 +988,12 @@ export function createWorkerRuntime(
       dashboard,
       fingerprint: getDbFingerprint(orchDbPath)
     }
-    lastContext = ctx
+    if (!opts.metadataOnly) lastContext = ctx
     return ctx
   }
 
   async function buildRunContext(opts: {
+    metadataOnly?: boolean
     runId?: string
     forceRefresh?: boolean
   }): Promise<CachedContext> {
@@ -974,11 +1009,13 @@ export function createWorkerRuntime(
     const asOf = Math.round(Date.now() / 1000)
     const bundle = loadRunsBundle(orchDbPath, selectedRunId ? [selectedRunId] : [])
     const coordWindows = buildCoordinatorWindows(bundle, asOf)
-    const tokenResult = await collectWorkerTokens({
-      dispatches: bundle.allDispatches,
-      coordinatorWindows: coordWindows,
-      allowRescan: opts.forceRefresh
-    })
+    const tokenResult = opts.metadataOnly
+      ? noUsage()
+      : await collectWorkerTokens({
+          dispatches: bundle.allDispatches,
+          coordinatorWindows: coordWindows,
+          allowRescan: opts.forceRefresh
+        })
 
     rev++
     const freshness: SyncFreshness = {
@@ -1030,7 +1067,7 @@ export function createWorkerRuntime(
       dashboard,
       fingerprint: getDbFingerprint(orchDbPath)
     }
-    lastContext = ctx
+    if (!opts.metadataOnly) lastContext = ctx
     return ctx
   }
 
@@ -1230,7 +1267,7 @@ export function createWorkerRuntime(
       for (const bot of bots) {
         const items = await listBotItems(bot.name, cli)
         cachedItemsByBot.set(bot.name, items)
-        const disc = discoverBotSpecs(bot, items, runLookup, settings)
+        const disc = discoverBotSpecs(bot, openBotItems(items), runLookup, settings)
         const activeRunCount = disc.specs.filter((s) => Boolean(s.currentRunId)).length
         entries.push({
           kind: 'bot',
@@ -1242,7 +1279,7 @@ export function createWorkerRuntime(
           repoSource: disc.repoInfo.source,
           paused: Boolean(bot.paused),
           activeRunCount,
-          activeItemCount: items.length
+          activeItemCount: openBotItems(items).length
         })
       }
 
@@ -1369,7 +1406,48 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    transport.handle('comparison.load', async (input): Promise<ComparisonPayload> => {
+    transport.handle('comparison.load', async (input, context): Promise<ComparisonPayload> => {
+      if (input.collaboration) {
+        const data = getDiagnosis(input.collaboration.version, context.panel)
+        if (!data.findings.some((f) => f.id === input.collaboration!.finding)) throw new Error('无法核对原发现')
+        const { ctx, bundle, summary, settings } = data
+        const { tasks, pendingTokens, pendingEvents } = buildComparisonTaskInputs({
+          dashboard: ctx.dashboard,
+          bundle,
+          tokenResult: ctx.tokenResult,
+          ghGraph: ctx.ghGraph,
+          settings
+        })
+        const result = buildComparison({
+          groupA: input.groupA,
+          groupB: input.groupB,
+          tasks,
+          pendingTokens,
+          pendingEvents,
+          nowSec: summary.asOf,
+          projectKey: ctx.projectKey,
+          projectLabel: '当前诊断对象的历史样本',
+          timezone: summary.timezone
+        })
+        for (const group of [result.groups.A, result.groups.B]) {
+          const intervals = group.samples.flatMap((sample) => {
+            if (!sample.qualityCounted) return []
+            const ready = bundle.tasksByRun.get(sample.runId)?.find((t) => t.id === sample.taskId)?.readyAt
+            const first = bundle.dispatchesByTask.get(sample.taskId)?.find((d) => d.runId === sample.runId)?.startTs
+            if (
+              ready == null ||
+              first == null ||
+              ready > first ||
+              first < (group.windowStart ?? 0) ||
+              first >= (group.windowEnd ?? summary.asOf)
+            )
+              return []
+            return [first - ready]
+          })
+          group.readyWait = { count: intervals.length, median: median(intervals), p90: p90(intervals) }
+        }
+        return result
+      }
       const settings = await readPluginSettings(orca)
       const entityKind: EntityKind =
         input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
@@ -1466,6 +1544,7 @@ export function createWorkerRuntime(
     transport.handle('spec.steps', async (input): Promise<SpecStepsPayload> => {
       const settings = await readPluginSettings(orca)
       if (input.mode === 'run' || input.specKey.startsWith('run:')) {
+        if (input.slotNodeId !== undefined) throw new Error('单 Run 不存在未匹配子票分组')
         const rid = input.runId ?? input.specKey.replace(/^run:/, '')
         const ctx = lastContext && lastContext.mode === 'run' && lastContext.runId === rid
           ? lastContext
@@ -1535,7 +1614,15 @@ export function createWorkerRuntime(
         }
       }
 
+      let slotTaskIds: Set<string> | undefined
+      if (input.slotNodeId !== undefined) {
+        const slot = ctx.dashboard.specs.find(s => s.specKey === spec.specKey)?.nodes
+          .find(n => n.isSpecLevelSlot && n.id === input.slotNodeId)
+        if (!slot?.taskIds || input.issueNumber != null) throw new Error('未匹配子票分组已变化，请刷新')
+        slotTaskIds = new Set(slot.taskIds)
+      }
       return projectSpecSteps({
+        slotTaskIds,
         specKey: spec.specKey,
         scope: input.scope,
         parentIssueNumber: spec.parentIssueNumber,
@@ -1561,6 +1648,19 @@ export function createWorkerRuntime(
         const err = new Error(`未找到任务详情：${input.runId} / ${input.taskId}`) as Error & { code: string }
         err.code = 'action_failed'
         throw err
+      }
+
+      if (input.specKey && !input.specKey.startsWith('run:')) {
+        const ctx = lastContext?.mode === 'spec' &&
+            (!input.botName || lastContext.botName === input.botName) &&
+            (!input.projectKey || lastContext.projectKey === input.projectKey)
+          ? lastContext : await buildSpecContext({ botName: input.botName, projectKey: input.projectKey })
+        const view = forSpec(ctx.bundle, input.specKey)
+        if (!ctx.specs.some(s => s.specKey === input.specKey && [s.currentRunId, ...s.historicalRunIds].includes(input.runId)) ||
+            !view.tasksByRun.get(input.runId)?.some(t => t.id === input.taskId)) {
+          throw new Error('该任务不在当前需求范围内，请刷新')
+        }
+        raw.dispatches = view.dispatchesByTask.get(input.taskId) ?? []
       }
 
       const tokenResult =
@@ -1615,6 +1715,7 @@ export function createWorkerRuntime(
         }
         return {
           dispatchId: d.dispatchId,
+          attribution: d.attribution,
           status: d.status,
           provider: m?.provider ?? 'unknown',
           model: m?.model ?? d.dockModel ?? 'unknown',
@@ -1723,6 +1824,291 @@ export function createWorkerRuntime(
   disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
   disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
 
+  // Only the creating panel can resolve a diagnosis. No prompt or log bodies in this cache.
+  async function diagnose(scope: CollaborationScope) {
+    const settings = await readPluginSettings(orca)
+    const entityKind = scope.entityKind ?? (scope.projectKey ? 'project' : 'bot')
+    const cached = lastContext
+    const ctx = scope.runId
+      ? cached?.bundle.runs.has(scope.runId)
+        ? cached
+        : await buildRunContext({ runId: scope.runId, metadataOnly: true })
+      : cached?.mode === 'spec' &&
+          cached.entityKind === entityKind &&
+          (entityKind === 'project'
+            ? scope.projectKey === cached.projectKey
+            : !scope.botName || scope.botName === cached.botName)
+        ? cached
+        : await buildSpecContext({ ...scope, entityKind, allowBackgroundGh: false, metadataOnly: true })
+    if (
+      scope.runId
+        ? !ctx.bundle.runs.has(scope.runId)
+        : entityKind === 'project'
+          ? !scope.projectKey || ctx.projectKey !== scope.projectKey
+          : scope.botName && ctx.botName !== scope.botName
+    )
+      throw new Error('分析对象已失效，请重选范围')
+    const extra =
+      entityKind === 'project' && scope.projectKey && !scope.runId ? projectRuns(orchDbPath, scope.projectKey) : []
+    const ids = scope.runId ? [scope.runId] : [...new Set([...ctx.bundle.runs.keys(), ...(extra ?? [])])]
+    const excludedSessions = new Set(await analysisChat.sessionIds())
+    const frozenAt = Date.now()
+    let bundle = scope.specKey ? forSpec(ctx.bundle, scope.specKey) : ctx.bundle
+    if (scope.runId) {
+      bundle = loadRunsBundle(orchDbPath, ids)
+    } else if (entityKind === 'project' && extra?.length) {
+      // 额外 Run 只用于项目分母，不得使已被剔除的派发重回需求样本。
+      const full = loadRunsBundle(orchDbPath, ids)
+      const kept = new Set(bundle.allDispatches.map(d => d.dispatchId))
+      for (const d of full.allDispatches) if (!ctx.bundle.runs.has(d.runId)) kept.add(d.dispatchId)
+      bundle = restrictedBundle({ ...full, mixedRuns: bundle.mixedRuns }, kept, new Set(ids))
+    }
+    const threads = readThreads(orchDbPath, ids)
+    const nowSec = frozenAt / 1000
+    const frozenScope = { ...scope, entityKind }
+    const model = buildCollaboration({
+      scope: frozenScope,
+      dashboard: ctx.dashboard,
+      bundle,
+      settings,
+      tokenResult: ctx.tokenResult,
+      nowSec,
+      excludedSessions,
+      threads
+    })
+    if (!extra) model.summary.denominator = null
+    const selectedIds = new Set(model.dispatches.map(d => d.dispatchId))
+    const subset = restrictedBundle(bundle, selectedIds)
+    const units = new Map<string, string>()
+    for (const lane of ctx.dashboard.specs) {
+      if (scope.specKey && lane.specKey !== scope.specKey) continue
+      const laneBundle = restrictedBundle(forSpec(bundle, lane.specKey), selectedIds)
+      const taskList = [lane.currentRunId, ...lane.historicalRunIds].flatMap((r) =>
+        r ? (laneBundle.tasksByRun.get(r) ?? []) : []
+      )
+      if (!taskList.length) continue
+      const quality = projectTaskQuality({
+        lane,
+        tasks: taskList,
+        bundle: laneBundle,
+        settings,
+        ghGraph: ctx.ghGraph,
+        tokenResult: ctx.tokenResult
+      })
+      for (const u of quality.values()) units.set(u.unitKey, u.firstPass)
+    }
+    const quality = {
+      total: units.size,
+      known: [...units.values()].filter((v) => v !== 'excluded').length,
+      passed: [...units.values()].filter((v) => v === 'passed').length
+    }
+    const summary = {
+      ...model.summary,
+      quality,
+      timezone: resolveSnapshotTimezone(scope.timezone),
+      rules: 'collaboration-v2',
+      dataAt: ctx.tokenResult.collectedAt || null,
+      version: 'collab-' + hashId(frozenAt + '-' + Math.random())
+    }
+    return { summary, findings: model.findings, scope: frozenScope, ctx, bundle: subset, settings, frozenAt }
+  }
+
+  type Diagnosis = Awaited<ReturnType<typeof diagnose>>
+  const pendingDiagnosis = new Map<string, Promise<Diagnosis>>()
+  const linkedSequences = new Map<
+    string,
+    {
+      owner: string
+      version: string
+      core: import('./protocol.ts').SnapshotSequenceCore
+      activity: ReturnType<typeof activityOverlap>
+    }
+  >()
+  const diagnoses = new Map<string, { owner: ValidPluginPanel; data: Diagnosis; key: string }>()
+  function getDiagnosis(version: string, panel: unknown) {
+    const entry = diagnoses.get(version)
+    const caller = validPluginPanel(panel)
+    if (
+      disposed ||
+      !entry ||
+      !caller ||
+      caller.id !== entry.owner.id ||
+      caller.surface !== entry.owner.surface ||
+      caller.contributionId !== entry.owner.contributionId
+    )
+      throw new Error('诊断版本已失效或不属于当前面板，请重新诊断')
+    return entry.data
+  }
+
+  disposables.push(
+    transport.handle('collaboration.load', async (input, context) => {
+      const guard = captureSnapshotCreateGuard(context)
+      if (!guard.panel) throw new Error('无法核验当前面板')
+      const id = JSON.stringify([guard, { ...input, forceRefresh: undefined }, rev])
+      if (!input.forceRefresh) {
+        for (const entry of [...diagnoses.values()].reverse()) {
+          if (entry.key === id && Date.now() - entry.data.frozenAt < 3000) return entry.data.summary
+        }
+      }
+      const job = pendingDiagnosis.get(id) ?? diagnose(input)
+      pendingDiagnosis.set(id, job)
+      try {
+        const data = await job
+        ensureSnapshotCreateFresh(guard)
+        diagnoses.set(data.summary.version, {
+          owner: guard.panel,
+          data,
+          key: JSON.stringify([guard, { ...input, forceRefresh: undefined }, rev])
+        })
+        while (diagnoses.size > 12) diagnoses.delete(diagnoses.keys().next().value!)
+        return data.summary
+      } finally {
+        pendingDiagnosis.delete(id)
+      }
+    })
+  )
+
+  disposables.push(
+    transport.handle('collaboration.replay', async (input, context) => {
+      const { bundle, summary, findings } = getDiagnosis(input.version, context.panel)
+      return buildReplay(bundle, summary, findings)
+    })
+  )
+
+  disposables.push(
+    transport.handle('collaboration.detail', async (input, context) => {
+      const { findings } = getDiagnosis(input.version, context.panel)
+      const f = findings.find((item) => item.id === input.finding)
+      if (input.finding !== undefined && !f) throw new Error('所选发现不在此范围')
+      const cursor = (index: number) => index + '-' + hashId(JSON.stringify([input.version, input.finding, index]))
+      const index = input.cursor ? parseInt(input.cursor, 10) : 0
+      if (!Number.isSafeInteger(index) || index < 0 || (input.cursor && cursor(index) !== input.cursor))
+        throw new Error('分页范围已变化')
+      const end = index + 50
+      return {
+        rows: f ? f.rows.slice(index, end) : [],
+        findings: f ? [] : findings.slice(index, end).map(brief),
+        next: end < (f ? f.rows.length : findings.length) ? cursor(end) : null
+      }
+    })
+  )
+
+  function findingSnapshot(ref: CollaborationRef, panel: unknown, row?: number) {
+    const { ctx, scope, bundle, summary, findings, settings, frozenAt } = getDiagnosis(ref.version, panel)
+    const finding = findings.find((f) => f.id === ref.finding)
+    if (!finding) throw new Error('发现不存在或已过期')
+    const chosen = row === undefined ? finding.rows : [finding.rows[row]]
+    if (!chosen[0]) throw new Error('原链路已失效')
+    const subset = restrictedBundle(bundle, new Set(chosen.flatMap((r) => r.ids)))
+    const runIds = [...subset.runs.keys()]
+    if (!runIds.length) throw new Error('派发范围不可用')
+    const runId = runIds.length === 1 ? runIds[0] : null
+    const specs = ctx.dashboard.specs
+      .filter(
+        (s) =>
+          (!scope.specKey || s.specKey === scope.specKey) &&
+          [s.currentRunId, ...s.historicalRunIds].some((r) => r && subset.runs.has(r))
+      )
+      .map((s) => ({
+        ...s,
+        currentRunId: s.currentRunId && subset.runs.has(s.currentRunId) ? s.currentRunId : null,
+        historicalRunIds: s.historicalRunIds.filter((r) => subset.runs.has(r))
+      }))
+    const anchors = chosen.flatMap((r) => [r.at, r.until]).filter((t): t is number => t !== null)
+    const start =
+      row !== undefined && anchors.length ? Math.max(summary.start ?? 0, Math.min(...anchors) - 300) : summary.start
+    const end = row !== undefined && anchors.length ? Math.min(summary.end, Math.max(...anchors) + 300) : summary.end
+    if (start !== null && end <= start) throw new Error('事件在所选时段外，请扩大时段后重新核对')
+    const allowed = new Set(subset.allDispatches.map((d) => d.assigneeSessionId).filter(Boolean))
+    const shared = row === undefined ? [] : loadRelatedDispatchesBySessions(orchDbPath, [...allowed])
+    for (const d of shared)
+      if (!subset.allDispatches.some((s) => s.dispatchId === d.dispatchId)) allowed.delete(d.assigneeSessionId)
+    const built = buildSnapshotData({
+      scope: {
+        kind: runId ? 'run' : 'project',
+        runId,
+        entityKind: scope.entityKind,
+        botName: scope.botName,
+        projectKey: scope.projectKey,
+        timezone: summary.timezone
+      },
+      collaborationWindow: { start, end, label: '协作分析 · ' + finding.title },
+      dashboard: { ...ctx.dashboard, specs },
+      bundle: subset,
+      settings,
+      ghGraph: ctx.ghGraph,
+      nowSec: summary.asOf,
+      tokenResult: {
+        ...ctx.tokenResult,
+        coordinatorWindows: [],
+        coordinatorPending: [],
+        byCoordinatorSessionRun: new Map()
+      },
+      readTraceSources:
+        row === undefined
+          ? undefined
+          : (ids) =>
+              tailer.readTraceSources(
+                ids.filter((id) => allowed.has(id)),
+                frozenAt
+              )
+    })
+    const samples = chosen
+      .slice(0, 6)
+      .map(
+        (r, i) =>
+          '事项 ' +
+          (i + 1) +
+          ' · ' +
+          r.relation +
+          ' · ' +
+          r.outcome +
+          ' · ' +
+          (r.at === null ? '时间未知' : new Date(r.at * 1000).toISOString())
+      )
+    const notes = [
+      finding.title,
+      finding.fact,
+      finding.gap,
+      finding.action,
+      '验证方法 · ' + finding.verify,
+      '选定时段 ' +
+        (start === null ? '起点不限' : new Date(start * 1000).toISOString()) +
+        ' 至 ' +
+        new Date(end * 1000).toISOString() +
+        ' · ' +
+        summary.rules,
+      '流程依据（展示 ' + samples.length + ' / ' + chosen.length + '）',
+      ...samples,
+      '仅核对此项。请列出事实与反证、未知条件、一项试验和停止条件。',
+      '引用 ' + ref.version + ' / ' + ref.finding
+    ].join('\n')
+    const windows = subset.allDispatches.map((d) => ({
+      dispatchId: d.dispatchId,
+      start: Math.max(start ?? 0, d.startTs ?? end),
+      end: Math.min(end, d.endTs ?? end)
+    }))
+    return { built, notes, windows }
+  }
+
+  disposables.push(
+    transport.handle('collaboration.evidence', async (input, context) => {
+      const panel = validPluginPanel(context.panel)
+      if (!panel || !Number.isSafeInteger(input.row) || input.row < 0) throw new Error('无法核验链路')
+      const { built, windows } = findingSnapshot(input, panel, input.row)
+      const created = persistSnapshot(snapshotIndexDir, built)
+      rememberPanelBinding(created.meta.snapshotId, panel, created.meta)
+      linkedSequences.set(created.meta.snapshotId, {
+        owner: panel.id,
+        version: built.dataVersion,
+        core: built.sequence,
+        activity: activityOverlap(windows, built.trace)
+      })
+      while (linkedSequences.size > 3) linkedSequences.delete(linkedSequences.keys().next().value!)
+      return created
+    })
+  )
+
   async function resolveSnapshotContext(input: SnapshotCreateInput) {
     const timezone = input.timezone ?? null
     if (input.kind === 'selection') {
@@ -1745,7 +2131,7 @@ export function createWorkerRuntime(
       const projectKey =
         input.projectKey ??
         (entityKind === 'project' && lastContext?.mode === 'spec' ? lastContext.projectKey ?? undefined : undefined)
-      const ctx = input.runId
+      const ctx = input.runId && (!input.specKey || input.specKey.startsWith('run:'))
         ? await buildRunContext({ runId: input.runId, forceRefresh: false })
         : await buildSpecContext({
             entityKind,
@@ -1772,7 +2158,8 @@ export function createWorkerRuntime(
         readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
       })
     }
-    if (input.kind === 'requirement' || input.kind === 'project') {
+    if (input.kind === 'requirement' || input.kind === 'project' ||
+        ((input.kind === 'task' || input.kind === 'dispatch') && input.specKey && !input.specKey.startsWith('run:'))) {
       const entityKind: EntityKind =
         input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
           ? 'project'
@@ -1874,6 +2261,7 @@ export function createWorkerRuntime(
         contributionId: context?.panel?.contributionId ?? null
       }
       const result = await querySnapshot(snapshotIndexDir, input, {
+        linkedSequence: linkedSequences.get(input.snapshotId),
         readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds),
         caller,
         verifyEvidenceAccess: (request) => queryTrust.verify(request)
@@ -1927,7 +2315,25 @@ export function createWorkerRuntime(
       }
       if (disposed) throw staleSnapshotCreateError()
       const guard = captureSnapshotCreateGuard(context)
-      const built = await resolveSnapshotContext(scopeInput)
+      if (input.collaboration) {
+        const { scope } = getDiagnosis(input.collaboration.version, context.panel)
+        const kind = scope.runId ? 'run' : scope.specKey ? 'requirement' : 'project'
+        if (
+          scopeInput.kind !== kind ||
+          (scopeInput.runId ?? null) !== (scope.runId ?? null) ||
+          (scopeInput.specKey ?? null) !== (scope.specKey ?? null) ||
+          scopeInput.taskId ||
+          scopeInput.dispatchId ||
+          (scopeInput.entityKind && scopeInput.entityKind !== scope.entityKind) ||
+          (scopeInput.botName ?? null) !== (scope.botName ?? null) ||
+          (scopeInput.projectKey ?? null) !== (scope.projectKey ?? null) ||
+          (scopeInput.windowStart != null && scopeInput.windowStart !== scope.windowStart) ||
+          (scopeInput.windowEnd != null && scopeInput.windowEnd !== scope.windowEnd)
+        )
+          throw new Error('分析对象与原发现不匹配')
+      }
+      const finding = input.collaboration ? findingSnapshot(input.collaboration, context.panel) : null
+      const built = finding?.built ?? (await resolveSnapshotContext(scopeInput))
       ensureSnapshotCreateFresh(guard)
       const created = persistSnapshot(snapshotIndexDir, built)
       const snapshotId = created.meta.snapshotId
@@ -1950,12 +2356,14 @@ export function createWorkerRuntime(
         })) as SnapshotQueryResponse<SnapshotSelectionData>
         selectionSummary = selectionReportProjection(selectionResp.data)
       }
-      const summary = buildAnalysisSummaryText({
-        meta: created.meta,
-        summary: summaryData,
-        tasks,
-        selection: selectionSummary
-      })
+      const summary =
+        (finding ? finding.notes + '\n' : '') +
+        buildAnalysisSummaryText({
+          meta: created.meta,
+          summary: summaryData,
+          tasks,
+          selection: selectionSummary
+        })
       const now = Date.now()
       return {
         analysisId: `analysis-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,

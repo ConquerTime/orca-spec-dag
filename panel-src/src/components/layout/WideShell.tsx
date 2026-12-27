@@ -9,7 +9,7 @@ import CenterDagView from '../dag/CenterDagView'
 import TimelineView from '../timeline/TimelineView'
 import OverviewView from '../overview/OverviewView'
 import RequirementDetailView from '../detail/RequirementDetailView'
-import SequenceView from '../sequence/SequenceView'
+import CollaborationView from '../sequence/CollaborationView'
 
 export default function WideShell() {
   const state = useDashboardStore()
@@ -58,13 +58,24 @@ export default function WideShell() {
     )
   }
 
-  if (state.mode === 'sequence') {
+  const collaboration = state.mode === 'sequence' || state.mode === 'collaboration'
+  const workspace =
+    collaboration || state.returnToCollaboration ? (
+      <main
+        key="collaboration"
+        id={collaboration ? 'wide-layout' : undefined}
+        style={collaboration ? undefined : { display: 'none' }}
+        className="wide-layout sequence-layout"
+        aria-label="协作分析"
+      >
+        <CollaborationView key={state.entityKind + (state.projectKey || state.botName || '')} />
+      </main>
+    ) : null
+  if (collaboration) {
     return (
       <div id="wide-shell">
         <Topbar />
-        <main id="wide-layout" className="wide-layout sequence-layout" aria-label="协作时序图">
-          <SequenceView />
-        </main>
+        {workspace}
         <SettingsPopover />
       </div>
     )
@@ -73,6 +84,7 @@ export default function WideShell() {
   return (
     <div id="wide-shell">
       <Topbar />
+      {workspace}
       <div id="wide-layout" className={layoutCls}>
         <aside id="left-col" className="side-col left-col" aria-label="选中详情与成本账单">
           <LeftInspectorRail />

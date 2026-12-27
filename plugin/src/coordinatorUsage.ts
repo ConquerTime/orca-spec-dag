@@ -81,6 +81,7 @@ export function buildCoordinatorWindows(bundle: LocalRunsBundle, asOf: number): 
 }
 
 export type CoordinatorLedgerInput = {
+  mixedRuns?: Set<string>
   runIds: Iterable<string>
   workerTotal: number
   /** Optional timeline analysis window `[windowStart, windowEnd)`; dashboard bills omit it. */
@@ -112,6 +113,17 @@ export function computeCoordinatorLedger(
 ): CoordinatorUsageLedger {
   const scope = new Set<string>()
   for (const id of opts.runIds) if (id) scope.add(id)
+  const mixed = [...scope].filter(id => opts.mixedRuns?.has(id))
+  if (mixed.length) {
+    const clean = computeCoordinatorLedger(tokenResult, {
+      ...opts, runIds: [...scope].filter(id => !opts.mixedRuns?.has(id)), mixedRuns: undefined
+    })
+    clean.status = clean.runs.length && clean.status !== 'unknown' ? 'partial' : 'unknown'
+    clean.sharePct = null
+    clean.notes.unshift(`${mixed.length} 个 Run 含其他事项或归属待核实，协调者用量仅在整轮列示，未分摊到需求`)
+    for (const id of mixed) clean.gaps.push({ ...gapReasonOf('mixed_items', id, null, 0, 0), amountKnown: false })
+    return clean
+  }
   const windowStart = opts.windowStart ?? null
   const windowEnd = opts.windowEnd ?? null
   const bounded = windowStart !== null || windowEnd !== null

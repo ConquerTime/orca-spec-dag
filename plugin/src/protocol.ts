@@ -86,7 +86,7 @@ export type AlertKind =
 export type ViewMode = 'spec' | 'run'
 
 /** 面板视角；用于显式跳转和上次视角恢复，兼容旧入口的 mode 字段。 */
-export type NavigationMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+export type NavigationMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence' | 'collaboration'
 
 export type PluginSettings = {
   botRepoMap: Record<string, string>
@@ -364,6 +364,7 @@ export type CoordinatorApproxSummary = {
 }
 
 export type CoordinatorGapReason =
+  | 'mixed_items'
   | 'missing_start'
   | 'missing_end'
   | 'missing_source'
@@ -425,7 +426,17 @@ export type FoldMeta = {
   pendingQueueIds: string[]
 }
 
+export type DispatchAttribution = {
+  item: number | null
+  basis: 'origin' | 'link' | 'inherited' | 'run' | 'conflict' | 'unknown'
+  issue: number | null
+  inferredIssue?: number
+  pr: number | null
+}
+export type ItemCoverage = Record<'origin' | 'link' | 'inherited' | 'run' | 'other' | 'pending', number>
+
 export type SpecSwimlane = {
+  attribution?: ItemCoverage
   specKey: string
   title: string
   shortLabel: string
@@ -574,6 +585,7 @@ export type SpecStepsPayload = {
 }
 
 export type TaskDetailDispatch = {
+  attribution?: DispatchAttribution
   dispatchId: string
   status: string
   provider: string
@@ -730,6 +742,8 @@ export type PendingFocus = {
   /** 旧入口只含 specKey / issueNumber 时继续等价于 spec 视角与 gh-<issueNumber> 节点。 */
   mode?: ViewMode
   appMode?: NavigationMode
+  collaborationId?: string
+  collaborationRange?: TimelineRange
   entityKind?: EntityKind
   botName?: string
   projectKey?: string
@@ -765,6 +779,8 @@ export type DashboardLoadInput = {
 
 export type SpecStepsInput = {
   specKey: string
+  /** 未匹配子票的汇总节点需显式指定，缺省保留整轮查询。 */
+  slotNodeId?: string
   scope: 'current' | 'history'
   issueNumber?: number | null
   historyRunId?: string | null
@@ -776,6 +792,9 @@ export type SpecStepsInput = {
 }
 
 export type TaskDetailInput = {
+  specKey?: string | null
+  botName?: string
+  projectKey?: string
   runId: string
   taskId: string
 }
@@ -816,6 +835,13 @@ export type SettingsUpdateInput = Partial<{
 }>
 
 export type SyncPatchNodeUpdate = {
+  /** 分组成员、计数和计时按同一个投影版本更新。 */
+  title?: string
+  taskIds?: string[]
+  time?: TimeMetrics
+  reworkCount?: number
+  pendingCount?: number
+  maxTurns?: number
   specKey: string
   nodeId: string
   status: NodeStatus
@@ -984,6 +1010,7 @@ export type TimelineLoadInput = {
   range: TimelineRange
 }
 
+export * from './protocol_collaboration.ts'
 export * from './protocol_overview.ts'
 export * from './protocol_requirement.ts'
 export * from './protocol_analysis.ts'

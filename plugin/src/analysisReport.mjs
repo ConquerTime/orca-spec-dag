@@ -454,13 +454,19 @@ export function buildAnalysisReport(input) {
     addItem(
       'conclusion',
       'verified',
-      `Worker 合计 ${formatTokens(workerTotal)} Token${topText}；协调者${coordinator?.estimated ? '估算' : '用量'} ${formatTokens(coordinatorTotal)} Token 单列${coordinator ? '' : '（当前范围不单独计入）'}。`,
+      `Worker 合计 ${formatTokens(workerTotal)} Token${topText}；协调者${coordinator?.status === 'unknown' ? '用量未知' : `已知小计 ${formatTokens(coordinatorTotal)} Token 单列`}${coordinator ? '' : '（当前范围不单独计入）'}。`,
       ['tokens:worker', ...(coordinator ? ['tokens:coordinator'] : [])]
     )
   } else {
     addItem('conclusion', 'unknown', '数据不足：Worker Token 用量未知，不能按零值处理。', ['tokens:worker'])
   }
 
+  const attribution = summary.itemAttribution
+  if (attribution) {
+    addItem('conclusion', 'verified',
+      `派发归属（item-v1）按原生来源 ${attribution.origin} 次、事项链接 ${attribution.link} 次、继承 ${attribution.inherited} 次、推断 ${attribution.run} 次统计。已排除其他事项 ${attribution.other} 次，待核实 ${attribution.pending} 次。`,
+      ['itemAttribution'])
+  }
   const labelByKey = new Map(tasks.map((t) => [t.taskKey, safeLabel(t)]))
   if (criticalPath.status === 'complete') {
     const labels = criticalPath.pathLabels

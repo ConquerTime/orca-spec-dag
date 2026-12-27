@@ -1,3 +1,4 @@
+import { forSpec } from './attribution.ts'
 // Project overview projection: the first-open home surface. Built only from local
 // dashboard / timeline / token facts for the selected project and window. No model
 // calls, no external network requests; browsing and refreshing stay local.
@@ -456,13 +457,14 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
   const rankFacts = new Map<string, { order: number; facts: Record<OverviewRankMetric, RankMetricFact> }>()
 
   dashboard.specs.forEach((spec, idx) => {
+    const bundle = forSpec(opts.bundle, spec.specKey)
     const lane = timeline.lanes.find((l) => l.specKey === spec.specKey) ?? null
     const laneNodes = lane?.nodes ?? []
 
     const reworkSeen = new Set<string>()
     let reworkTokens = 0
     for (const rid of specRunIds.get(spec.specKey) ?? []) {
-      for (const d of opts.bundle.dispatchesByRun.get(rid) ?? []) {
+      for (const d of bundle.dispatchesByRun.get(rid) ?? []) {
         if (!d.dispatchId || reworkSeen.has(d.dispatchId)) continue
         if (!reworkDispatchIds.has(d.dispatchId)) continue
         reworkSeen.add(d.dispatchId)
@@ -525,7 +527,7 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
 
     const windowDispatchIds = new Set<string>()
     for (const rid of specRunIds.get(spec.specKey) ?? []) {
-      for (const d of opts.bundle.dispatchesByRun.get(rid) ?? []) {
+      for (const d of bundle.dispatchesByRun.get(rid) ?? []) {
         if (!d.dispatchId || windowDispatchIds.has(d.dispatchId)) continue
         const norm = normalizeDispatchTime(toTimedDispatchInput(d, false), nowSec)
         if (dispatchOverlapsWindow(norm, windowStart, windowEnd, nowSec)) windowDispatchIds.add(d.dispatchId)
@@ -535,16 +537,17 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     const workerTokens = lane?.tokens?.bucket.total ?? 0
     const coordinatorTokens = lane?.coordinator?.bucket.total ?? 0
     const turns = lane?.tokens?.bucket.turns ?? 0
-    const specTasks = (specRunIds.get(spec.specKey) ?? []).flatMap((rid) => opts.bundle.tasksByRun.get(rid) ?? [])
+    const specTasks = (specRunIds.get(spec.specKey) ?? []).flatMap((rid) => bundle.tasksByRun.get(rid) ?? [])
     const quality = computeRequirementQuality({
       lane: spec,
       tasks: specTasks,
-      bundle: opts.bundle,
+      bundle,
       tokenResult: opts.tokenResult,
       ghGraph: opts.ghGraph,
       settings: opts.settings
     }).summary
     const req: OverviewRequirement = {
+      mixedCoordinator: lane?.coordinator?.gaps.some(g => g.reason === 'mixed_items'),
       specKey: spec.specKey,
       title: spec.title,
       shortLabel: spec.shortLabel,
@@ -584,11 +587,11 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
     }
     const specScopeDispatchIds = new Set<string>()
     for (const rid of specRunIds.get(spec.specKey) ?? []) {
-      for (const d of opts.bundle.dispatchesByRun.get(rid) ?? []) {
+      for (const d of bundle.dispatchesByRun.get(rid) ?? []) {
         if (d.dispatchId) specScopeDispatchIds.add(d.dispatchId)
       }
     }
-    const repeatedCalls = countRepeatedCalls(specTasks, opts.bundle, specScopeDispatchIds)
+    const repeatedCalls = countRepeatedCalls(specTasks, bundle, specScopeDispatchIds)
     let durationValue: number | null = null
     let durationBasis: string | null = null
     if (
@@ -699,8 +702,9 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
   const peerTaskInputs: PeerBenchmarkTaskInput[] = []
   const seenPeerTasks = new Set<string>()
   for (const spec of dashboard.specs) {
+    const bundle = forSpec(opts.bundle, spec.specKey)
     for (const rid of specRunIds.get(spec.specKey) ?? []) {
-      for (const task of opts.bundle.tasksByRun.get(rid) ?? []) {
+      for (const task of bundle.tasksByRun.get(rid) ?? []) {
         if (!task.id) continue
         const key = `${rid}::${task.id}`
         if (seenPeerTasks.has(key)) continue
@@ -710,7 +714,7 @@ export function buildOverview(opts: OverviewBuildInput): OverviewPayload {
           specLabel: spec.shortLabel,
           runId: rid,
           task,
-          dispatches: opts.bundle.dispatchesByTask.get(task.id) ?? [],
+          dispatches: bundle.dispatchesByTask.get(task.id) ?? [],
           taskType: taskTypeByKey.get(key) ?? 'unclassified'
         })
       }

@@ -3,7 +3,7 @@ import { test } from 'orca/testing'
 import type { DiscoveredSpec } from '../src/discovery.ts'
 import type { GhRepoGraph } from '../src/githubSync.ts'
 import type { HostSnapshot, LocalDispatchRecord, LocalRunsBundle, LocalTaskRecord } from '../src/localOrchestration.ts'
-import { projectRunDashboard, projectSpecDashboard } from '../src/projection.ts'
+import { computeSyncPatch, projectRunDashboard, projectSpecDashboard } from '../src/projection.ts'
 import { projectTimeline } from '../src/timeline.ts'
 import {
   clipRanges,
@@ -376,7 +376,7 @@ test('projectTimeline builds Spec groups, clips to range, and aggregates project
   assert.equal(lane.nodes.length, 4)
   assert.deepEqual(
     lane.nodes.map((n) => n.label),
-    ['#101', '#102', '#103', '集成']
+    ['#101', '#102', '#103', '未归子票']
   )
 
   // Project summary: 4200s active, peak 2, rework 1200s -> 28.6%, two completed subtasks.
@@ -441,6 +441,32 @@ test('projectTimeline builds Spec groups, clips to range, and aggregates project
   // Spec-level slot catches unmapped task.
   const slot = lane.nodes.find((n) => n.isSpecLevelSlot)!
   assert.equal(slot.metrics.activeSec, 300)
+})
+
+test('集成分组新增任务、单独增加派发和移除分组时，不能只刷新卡片角标', () => {
+  const {dashboard} = makeTimelineFixture()
+  const next = structuredClone(dashboard)
+  const slot = next.specs[0].nodes.find(n => n.isSpecLevelSlot)!
+  slot.taskIds!.push('extra')
+  slot.currentStepCount++
+  slot.title = '当前 2 项 · 累计 2 项'
+  slot.time!.dispatchCount++
+  slot.tokens.dispatchCountCurrent++
+  slot.tokens.dispatchCountTotal++
+  const patch = computeSyncPatch(dashboard, next, 2)
+  const update = patch.changedNodes?.find(n => n.nodeId === slot.id)
+  assert.equal(update?.title, slot.title)
+  assert.deepEqual(update?.time, slot.time)
+  assert.deepEqual(update?.taskIds, slot.taskIds)
+  assert.equal(update?.currentStepCount, 2)
+  const again = structuredClone(next)
+  const same = again.specs[0].nodes.find(n => n.isSpecLevelSlot)!
+  same.tokens.dispatchCountTotal++
+  same.time!.dispatchCount++
+  const dispatch = computeSyncPatch(next, again, 3)
+  assert.deepEqual(dispatch.changedNodes?.find(n => n.nodeId === same.id)?.time, same.time)
+  again.specs[0].nodes = again.specs[0].nodes.filter(n => !n.isSpecLevelSlot)
+  assert.equal(computeSyncPatch(next, again, 4).reloadRequired, true)
 })
 
 test('projectTimeline clips spans and metrics to the selected window', () => {

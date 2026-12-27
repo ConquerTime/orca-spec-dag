@@ -1,16 +1,14 @@
-import type {
-  CoordinatorApproxSummary,
-  CoordinatorUsageLedger,
-  DualTokenLedger
-} from '../../../../plugin/src/protocol'
+import type { CoordinatorApproxSummary, CoordinatorUsageLedger, DualTokenLedger } from '../../../../plugin/src/protocol'
 import { coordinatorGapTip, fmtAbsTs, fmtTok, provTip } from '../../lib/format'
 import { Icon, provenanceIcon } from '../icons/Icon'
 
 export default function TokenCard({
   ledger,
   coordApprox,
-  coordUsage
+  coordUsage,
+  summary = false
 }: {
+  summary?: boolean
   ledger: DualTokenLedger
   coordApprox: CoordinatorApproxSummary | null
   coordUsage?: CoordinatorUsageLedger | null
@@ -20,18 +18,8 @@ export default function TokenCard({
   const isExact = ledger.provenance === 'exact_exclusive' || ledger.provenance === 'exact_window_split'
   const coord = coordUsage ?? null
   const coordExtended = Boolean(coord?.runs.some((r) => r.extendedToAsOf))
-  return (
-    <div className="token-card">
-      <div className="token-split">
-        <div className="tok-col">
-          <div className="k">Worker · 当前 Run ({ledger.dispatchCountCurrent}p)</div>
-          <div className="v">{fmtTok(cur.total)}</div>
-        </div>
-        <div className="tok-col hist">
-          <div className="k">Worker · 历史累计 ({ledger.dispatchCountTotal}p)</div>
-          <div className="v">{fmtTok(hist.total)}</div>
-        </div>
-      </div>
+  const breakdown = (
+    <>
       <div className="tok-grid">
         <div className="kv">
           <div className="k">非缓存 Input</div>
@@ -76,14 +64,18 @@ export default function TokenCard({
         <Icon name={provenanceIcon(ledger.provenance)} size={12} />
         <span>{provTip(ledger.provenance)}</span>
       </div>
+    </>
+  )
+  const coordinator = (
+    <>
       {coord ? (
         <div className="coord-bill" style={{ marginTop: 6 }}>
-          <div className="section-title" style={{ marginBottom: 4 }}>
-            <span>协调者估算（与 Worker 分列）</span>
-            <span className="sec-right-mono">
-              协调占比 {coord.sharePct === null ? '—' : `${coord.sharePct}%`}
-            </span>
-          </div>
+          {!summary && (
+            <div className="section-title" style={{ marginBottom: 4 }}>
+              <span>协调者估算（与 Worker 分列）</span>
+              <span className="sec-right-mono">协调占比 {coord.sharePct === null ? '—' : `${coord.sharePct}%`}</span>
+            </div>
+          )}
           {coord.status === 'unassigned' ? (
             <div className="prov-row">
               <Icon name="help" size={12} />
@@ -91,18 +83,20 @@ export default function TokenCard({
             </div>
           ) : (
             <>
-              <div className="token-split">
-                <div className="tok-col">
-                  <div className="k">协调者估算</div>
-                  <div className="v">
-                    {coord.status === 'unknown' && coord.bucket.total === 0 ? '未知' : fmtTok(coord.bucket.total)}
+              {!summary && (
+                <div className="token-split">
+                  <div className="tok-col">
+                    <div className="k">协调者估算</div>
+                    <div className="v">
+                      {coord.status === 'unknown' && coord.bucket.total === 0 ? '未知' : fmtTok(coord.bucket.total)}
+                    </div>
+                  </div>
+                  <div className="tok-col hist">
+                    <div className="k">Worker + 协调者</div>
+                    <div className="v">{fmtTok(coord.combinedTotal)}</div>
                   </div>
                 </div>
-                <div className="tok-col hist">
-                  <div className="k">Worker + 协调者</div>
-                  <div className="v">{fmtTok(coord.combinedTotal)}</div>
-                </div>
-              </div>
+              )}
               <div className="kv">
                 <div className="k">估算区间</div>
                 <div className="v">
@@ -166,6 +160,95 @@ export default function TokenCard({
           </span>
         </div>
       ) : null}
+    </>
+  )
+  if (summary) {
+    const missing =
+      !hist.total &&
+      (ledger.provenance === 'unknown_missing' || (ledger.provenance === 'unassigned' && ledger.dispatchCountTotal > 0))
+    const available = coord && coord.status !== 'unassigned' && !(coord.status === 'unknown' && !coord.bucket.total)
+    const combined = available && !missing
+    const estimate = available
+      ? coord.bucket.total
+      : !coord && coordApprox?.bucket.total
+        ? coordApprox.bucket.total
+        : null
+    return (
+      <div className="si-bill">
+        <div className="si-line si-main">
+          <span>
+            {combined ? (coord.status === 'partial' ? '已知合计（含估算）' : '合计（含估算）') : 'Worker 累计'}
+          </span>
+          <strong>{missing ? '未知' : fmtTok(combined ? coord.combinedTotal : hist.total)}</strong>
+        </div>
+        {combined && coord.combinedTotal > 0 && (
+          <div className="si-bar si-tokens" aria-hidden="true">
+            <i style={{ flex: coord.workerTotal }} />
+            <i style={{ flex: coord.bucket.total }} />
+          </div>
+        )}
+        {combined ? (
+          <div className="si-pair">
+            <div>
+              <span>Worker 累计</span>
+              <b title={hist.total.toLocaleString()}>{fmtTok(hist.total)}</b>
+            </div>
+            <div>
+              <span>协调者估算</span>
+              <b>{fmtTok(coord.bucket.total)}</b>
+            </div>
+          </div>
+        ) : (
+          <div className="si-line">
+            <span>协调者估算</span>
+            <b>{estimate === null ? '未知' : fmtTok(estimate)}</b>
+          </div>
+        )}
+        <div className="si-line">
+          <span>当前 Run 的 Worker · {ledger.dispatchCountCurrent} 次派发</span>
+          <b>{missing ? '未知' : fmtTok(cur.total)}</b>
+        </div>
+        <div className="si-line">
+          <span>返工投入 · {ledger.reworkStepsTotal} 次派发</span>
+          <b>{missing ? '未知' : fmtTok(ledger.reworkTokensTotal)}</b>
+        </div>
+        {!missing && ledger.unknownTokensTotal ? (
+          <div className="si-line">
+            <span>工作类型待判定</span>
+            <b>{fmtTok(ledger.unknownTokensTotal)}</b>
+          </div>
+        ) : null}
+        {!isExact && <div className="si-caution">{provTip(ledger.provenance)}</div>}
+        <details>
+          <summary>Worker 分项 · {ledger.dispatchCountTotal} 次派发</summary>
+          {missing ? <div className="si-muted">缺少用量记录，无法核对分项。</div> : breakdown}
+        </details>
+        {(coord || estimate !== null) && (
+          <details>
+            <summary>
+              协调者明细{combined && coord.sharePct !== null ? ' · 占 ' + coord.sharePct + '%' : ''}
+              {coord?.gaps.length ? <span className="si-caution"> · {coord.gaps.length} 项缺口</span> : null}
+            </summary>
+            {coordinator}
+          </details>
+        )}
+      </div>
+    )
+  }
+  return (
+    <div className="token-card">
+      <div className="token-split">
+        <div className="tok-col">
+          <div className="k">Worker · 当前 Run ({ledger.dispatchCountCurrent} 次派发)</div>
+          <div className="v">{fmtTok(cur.total)}</div>
+        </div>
+        <div className="tok-col hist">
+          <div className="k">Worker · 历史累计 ({ledger.dispatchCountTotal} 次派发)</div>
+          <div className="v">{fmtTok(hist.total)}</div>
+        </div>
+      </div>
+      {breakdown}
+      {coordinator}
     </div>
   )
 }

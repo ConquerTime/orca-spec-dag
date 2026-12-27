@@ -13,7 +13,7 @@ import type {
 } from '../../../../plugin/src/protocol'
 import { rpc } from '../../bridge/orcaBridge'
 import { dashboardActions, useDashboardStore, type AnalysisEntryTarget } from '../../store/useDashboardStore'
-import { fmtAbsTs, fmtDurLong, fmtTime, fmtTok, provCls, provTip, statusTip, workloadTip } from '../../lib/format'
+import { attributionText, fmtAbsTs, fmtDurLong, fmtTime, fmtTok, provCls, provTip, statusTip, workloadTip } from '../../lib/format'
 import { copyToClipboard } from '../../lib/clipboard'
 import { Icon, alertIcon } from '../icons/Icon'
 import AnalysisEntryButtons from '../analysis/AnalysisEntryButtons'
@@ -489,9 +489,9 @@ export default function RequirementDetailView() {
         </div>
         <div className="rd-tile">
           <span className="rd-tile-k">协调者估算（单列）</span>
-          <span className="rd-tile-v amber">{fmtExact(usage.known.coordinatorTotal)}</span>
+          <span className="rd-tile-v amber">{coordinator?.status === 'unknown' ? '未知' : fmtExact(usage.known.coordinatorTotal)}</span>
           <span className="rd-tile-sub">
-            占合计 {pctText(usage.coordinatorSharePct)}
+            {coordinator?.gaps.some(g => g.reason === 'mixed_items') ? '混合 Run 未分摊' : `占合计 ${pctText(usage.coordinatorSharePct)}`}
             {coordinator?.estimated ? ' · 区间估算' : ''}
           </span>
         </div>
@@ -624,6 +624,7 @@ export default function RequirementDetailView() {
                         {d.model || '模型未知'} · {d.turns} 轮 ·{' '}
                         {d.tokensKnown ? `${fmtExact(d.tokensTotal)} Token` : 'Token 未知'}
                       </span>
+                      {d.attribution && <span className="rd-dispatch-basis">{attributionText(d.attribution)}</span>}
                       {d.missingReason ? <span className="rd-dispatch-warn">{d.missingReason}</span> : null}
                       {d.classificationBasis ? <span className="rd-dispatch-basis">{d.classificationBasis}</span> : null}
                     </div>
@@ -660,7 +661,7 @@ export default function RequirementDetailView() {
           </div>
           <div className="rd-usage-col">
             <div className="rd-box-title">协调者（单独估算，不并入 Worker）</div>
-            <div className="rd-usage-total amber">{fmtExact(usage.known.coordinatorTotal)} Token</div>
+            <div className="rd-usage-total amber">{coordinator?.status === 'unknown' ? '未知' : `${fmtExact(usage.known.coordinatorTotal)} Token`}</div>
             {coordinator ? (
               <div className="rd-usage-rows">
                 <span>新增输入 {fmtExact(coordinator.bucket.input)}</span>

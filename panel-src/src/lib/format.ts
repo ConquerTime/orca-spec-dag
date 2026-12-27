@@ -1,6 +1,7 @@
 // Pure display formatters and human-readable tooltip copy (migrated from app.js).
 
 import type {
+  DispatchAttribution,
   DispatchSignalCode,
   DispatchWorkload,
   RequirementTimeMetrics,
@@ -51,6 +52,18 @@ export function fmtDurLong(sec: number | null | undefined): string {
   return h ? `${d}d ${h}h` : `${d}d`
 }
 
+// 侧栏需要保留跨天历时的分钟差，避免路径长度和实测历时显示成相同的值。
+export function fmtRailDuration(sec: number | null): string {
+  if (sec === null || !Number.isFinite(sec)) return '未知'
+  const value = Math.abs(Math.round(sec))
+  const days = Math.floor(value / 86400)
+  const hours = Math.floor(value / 3600) % 24
+  const minutes = Math.floor(value / 60) % 60
+  const parts = [days && days + '天', hours && hours + '小时', minutes && minutes + '分']
+  if (value < 3600 && value % 60) parts.push(value % 60 + '秒')
+  return (sec < 0 ? '−' : '') + (parts.filter(Boolean).join(' ') || '0秒')
+}
+
 export function fmtDate(d: Date, withYear?: boolean): string {
   if (!(d instanceof Date) || Number.isNaN(d.getTime())) return '—'
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -77,6 +90,7 @@ export function timelineRangeLabel(range: TimelineRange | string): string {
 export function coordinatorGapTip(reason: string): string {
   return (
     ({
+      mixed_items: '混合 Run 的协调者用量不分摊到需求',
       missing_start: '缺少起点，不估算回看窗口',
       missing_end: '缺少可确认的结束事件',
       missing_source: '缺少会话记录或日志',
@@ -292,4 +306,15 @@ export function requirementTimeTip(title: string, m: RequirementTimeMetrics | nu
   lines.push(`活跃执行 ${fmtDurLong(m.dispatch.activeSec)} · 累计派发 ${fmtDurLong(m.dispatch.cumulativeSec)} · 派发间空窗 ${fmtDurLong(m.dispatch.gapSec)}`)
   lines.push(`派发峰值 ${m.dispatch.peak} · 平均并行度 ${m.dispatch.avgParallelism === null ? '—' : m.dispatch.avgParallelism.toFixed(2)} · Dispatch ${m.dispatch.count}`)
   return lines.join('\n')
+}
+
+export function attributionText(a: DispatchAttribution): string {
+  const basis = { origin: '原生来源', link: '事项链接', inherited: '派发链继承', run: '单 Run 推断', conflict: '来源冲突', unknown: '待核实' }
+  return [
+    a.item ? `Item #${a.item}` : '未绑定事项',
+    basis[a.basis],
+    a.issue && `工作区绑定 #${a.issue}`,
+    a.inferredIssue && `标题及工作树推断 #${a.inferredIssue}`,
+    a.pr && `PR #${a.pr}`
+  ].filter(Boolean).join(' · ')
 }

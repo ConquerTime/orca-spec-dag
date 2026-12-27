@@ -260,6 +260,7 @@ export type ComparisonGroupInput = {
 }
 
 export type ComparisonLoadInput = {
+  collaboration?: import('./protocol_collaboration.ts').CollaborationRef
   entityKind?: EntityKind
   botName?: string
   projectKey?: string
@@ -321,6 +322,7 @@ export type ComparisonRate = {
 }
 
 export type ComparisonGroupResult = {
+  readyWait?: ComparisonDistribution
   key: 'A' | 'B'
   label: string
   filter: ComparisonGroupFilter
@@ -558,6 +560,7 @@ export type RequirementQuality = {
 }
 
 export type OverviewRequirement = {
+  mixedCoordinator?: boolean
   specKey: string
   title: string
   shortLabel: string

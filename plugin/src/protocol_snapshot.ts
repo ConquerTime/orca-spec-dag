@@ -3,6 +3,8 @@
 import type {
   CoordinatorUsageLedger,
   DispatchReasonCode,
+  DispatchAttribution,
+  ItemCoverage,
   DispatchWorkload,
   EntityKind,
   NodeStatus,
@@ -109,6 +111,7 @@ export type SnapshotWorkerRunUsage = {
 }
 
 export type SnapshotSummaryData = {
+  itemAttribution?: ItemCoverage & { version: 'item-v1' }
   scope: SnapshotResolvedScope
   timezone: string
   asOf: number
@@ -158,6 +161,7 @@ export type SnapshotTaskTokenEvent = {
 }
 
 export type SnapshotTaskDispatch = {
+  attribution?: DispatchAttribution
   dispatchId: string
   status: string
   provider: string
@@ -466,6 +470,7 @@ export type SnapshotSequenceFilters = {
 }
 
 export type SnapshotSequenceData = {
+  activity?: { covered: number; total: number; overlap: number | null }
   participants: SnapshotSequenceParticipant[]
   events: SnapshotSequenceEvent[]
   toolGroups: SnapshotSequenceToolGroup[]

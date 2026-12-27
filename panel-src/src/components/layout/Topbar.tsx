@@ -57,7 +57,8 @@ export default function Topbar() {
     .join('\n')
 
   const canOpenTab = !state.isEditorSurface && Boolean(getOrca())
-  const overviewLike = state.mode === 'overview' || state.mode === 'detail' || state.mode === 'sequence'
+  const overviewLike =
+    state.mode === 'overview' || state.mode === 'detail' || state.mode === 'sequence' || state.mode === 'collaboration'
 
   return (
     <header className={state.mode === 'overview' ? 'topbar ov-topbar' : 'topbar'} role="banner">
@@ -153,13 +154,15 @@ export default function Topbar() {
           </button>
           <button
             id="mode-sequence"
-            className={`seg-btn${state.mode === 'sequence' ? ' active' : ''}`}
+            className={`seg-btn${state.mode === 'sequence' || state.mode === 'collaboration' ? ' active' : ''}`}
             type="button"
             role="tab"
-            title="协作时序图：按参与者核对派发、提问、回复、返回与并行依据"
-            onClick={() => dashboardActions.setMode('sequence')}
+            title="核对失败恢复、修复交接、调度和正式提问"
+            onClick={() => dashboardActions.openCollaboration()}
           >
-            时序
+            {state.mode === 'timeline' && state.returnToCollaboration && !state.timelineSelection
+              ? '返回协作分析'
+              : '协作分析'}
           </button>
         </div>
         <select
