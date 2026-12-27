@@ -3,7 +3,7 @@
 // mid byte-offset JSONL tailer with L2 cache, slow GitHub GraphQL cache),
 // read-only host navigation, and strict IPC byte budgets.
 
-import { buildCollaboration, activityOverlap, brief } from './collaboration.ts'
+import { buildCollaboration, activityOverlap, brief, buildReplay } from './collaboration.ts'
 import { type CollaborationScope, type CollaborationRef } from './protocol_collaboration.ts'
 import { projectRuns, readThreads, restrictedBundle } from './collaborationSource.ts'
 import { hashId } from './traceUtils.mjs'
@@ -1920,6 +1920,13 @@ export function createWorkerRuntime(
       } finally {
         pendingDiagnosis.delete(id)
       }
+    })
+  )
+
+  disposables.push(
+    transport.handle('collaboration.replay', async (input, context) => {
+      const { bundle, summary, findings } = getDiagnosis(input.version, context.panel)
+      return buildReplay(bundle, summary, findings)
     })
   )
 

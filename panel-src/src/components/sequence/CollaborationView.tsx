@@ -1,20 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  CollaborationSummary,
-  FindingBrief,
-  FlowRow,
-  SnapshotMeta,
-  TimelineRange
-} from '../../../../plugin/src/protocol'
+import type { CollaborationSummary, FindingBrief, SnapshotMeta, TimelineRange } from '../../../../plugin/src/protocol'
 import { rpc } from '../../bridge/orcaBridge'
 import { dashboardActions as actions, getEntityParams, useDashboardStore } from '../../store/useDashboardStore'
 import { fmtDurLong, fmtTok } from '../../lib/format'
+import CollaborationReplay from './CollaborationReplay'
 import SequenceView from './SequenceView'
 import OverviewComparisonSection from '../overview/OverviewComparisonSection'
 import './collaboration.css'
 
 const categories = { failure: '失败与恢复', handoff: '修复交接', schedule: '串行与并行', question: '正式提问' }
-const tabs = ['协作诊断', '协作流程', '交互时序']
+const tabs = ['协作诊断', '交接记录', '任务时间轴']
 const stamp = (t: number | null) =>
   t === null
     ? '时间未知'
@@ -202,11 +197,31 @@ function Review({
   const [drafts, setDrafts] = useState<Record<string, string>>(() => {
     const guard = '失败、返工增加或验收退化时停止试验。'
     return {
-      流程: ['适用情形　' + item.title, '改进办法　' + item.action, '验证方法　' + item.verify, '回退条件　' + guard].join('\n'),
-      提示词: [item.fact, item.gap, '请按以下建议做一次小范围复核。', item.action, item.verify,
-        '列出证据、反例和未确认项。不要自动修改任务或配置。' + guard].join('\n'),
-      Skill: ['# ' + item.title, '## 触发条件', item.fact, '## 复核步骤', '1. ' + item.action,
-        '2. ' + item.verify, '## 限制', item.gap, guard].join('\n')
+      流程: [
+        '适用情形　' + item.title,
+        '改进办法　' + item.action,
+        '验证方法　' + item.verify,
+        '回退条件　' + guard
+      ].join('\n'),
+      提示词: [
+        item.fact,
+        item.gap,
+        '请按以下建议做一次小范围复核。',
+        item.action,
+        item.verify,
+        '列出证据、反例和未确认项。不要自动修改任务或配置。' + guard
+      ].join('\n'),
+      Skill: [
+        '# ' + item.title,
+        '## 触发条件',
+        item.fact,
+        '## 复核步骤',
+        '1. ' + item.action,
+        '2. ' + item.verify,
+        '## 限制',
+        item.gap,
+        guard
+      ].join('\n')
     }
   })
   const draft = drafts[kind]
@@ -240,7 +255,7 @@ function Review({
       </dl>
       <div className="co-actions">
         <button className="co-main" onClick={open}>
-          查看流程与证据
+          查看交接记录
         </button>
         <button
           title={item.hasEvidence ? undefined : '尚无派发证据，可复制复核问题'}
@@ -309,81 +324,6 @@ async function copy(value: string) {
   }
 }
 
-function Flow({ s, item, inspect }: { s: CollaborationSummary; item: FindingBrief; inspect: (i: number) => void }) {
-  const [rows, setRows] = useState<FlowRow[]>([])
-  const [next, setNext] = useState<string | null>(null)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [filter, setFilter] = useState('')
-  async function load(cursor?: string | null) {
-    setLoading(true)
-    try {
-      const data = await rpc('collaboration.detail', { version: s.version, finding: item.id, cursor })
-      setRows((prev) => (cursor ? [...prev, ...data.rows] : data.rows))
-      setNext(data.next)
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setLoading(false)
-    }
-  }
-  useEffect(() => {
-    void load()
-  }, [])
-  return (
-    <section className="co-flow">
-      <div className="co-line">
-        <h2>{item.title}</h2>
-        <input
-          type="search"
-          placeholder="筛选已读任务、状态"
-          aria-label="筛选已读流程"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-      </div>
-      <p>
-        {item.fact} {item.gap}
-      </p>
-      {rows.map(
-        (r, i) =>
-          [r.run, r.label, r.relation, r.outcome].join(' ').includes(filter.trim()) && (
-            <article key={i}>
-              <div>
-                <small>
-                  {r.run}　{r.relation}
-                </small>
-                <h3>{r.label}</h3>
-                <p>{r.note}</p>
-              </div>
-              <div>
-                <b className={r.outcome === '阻塞' ? 'co-blocked' : r.outcome === '已完成' ? 'co-done' : undefined}>
-                  {r.outcome}
-                </b>
-                <small>
-                  {stamp(r.at)}
-                  {r.until !== null ? ' → ' + stamp(r.until) : ''}
-                </small>
-              </div>
-              {r.ids.length ? <button onClick={() => inspect(i)}>看这段时序</button> : <small>无派发时序</small>}
-            </article>
-          )
-      )}
-      <div className="co-actions">
-        <span>
-          已读 {rows.length} / {item.total}
-        </span>
-        {next && (
-          <button disabled={loading} onClick={() => void load(next)}>
-            加载更多
-          </button>
-        )}
-        {loading ? '读取中…' : error}
-      </div>
-    </section>
-  )
-}
-
 export default function CollaborationView() {
   const state = useDashboardStore()
   const entry = state.collaborationEntry
@@ -392,7 +332,7 @@ export default function CollaborationView() {
   const [selection, setSelection] = useState(entry?.start !== undefined ? entry : undefined)
   const [refresh, setRefresh] = useState(0)
   const { data: s, error, changed } = useDiagnosis(scope, range, refresh, selection)
-  const [tab, setTab] = useState(state.mode === 'sequence' ? 2 : 0)
+  const [tab, setTab] = useState(state.mode === 'sequence' ? 3 : 0)
   const [current, setCurrent] = useState(entry?.id)
   const [list, setList] = useState<FindingBrief[]>([])
   const [next, setNext] = useState<string | null | undefined>()
@@ -441,7 +381,7 @@ export default function CollaborationView() {
       const r = await rpc('collaboration.evidence', { version: s.version, finding: item.id, row })
       if (id === epoch.current) {
         setFixed(r.meta)
-        setTab(2)
+        setTab(3)
       }
     } catch (e) {
       if (id === epoch.current) setMsg((e as Error).message)
@@ -454,12 +394,15 @@ export default function CollaborationView() {
       <div className="co-bar">
         <nav aria-label="协作分析页签">
           {tabs.map((name, i) => (
-            <button key={name} aria-pressed={i === tab} onClick={() => setTab(i)}>
+            <button key={name} disabled={pending} aria-pressed={i === tab} onClick={() => setTab(i)}>
               {name}
             </button>
           ))}
+          <button aria-pressed={tab === 3} onClick={() => setTab(3)}>
+            事件明细
+          </button>
         </nav>
-        {tab !== 2 && (
+        {tab !== 3 && (
           <div className="co-actions">
             <select
               value={scope}
@@ -511,69 +454,80 @@ export default function CollaborationView() {
             </button>
           </div>
         )}
-        {tab === 2 && fixed && (
+        {tab === 3 && fixed && (
           <div className="co-actions">
-            <button onClick={() => setTab(1)}>返回原流程</button>
+            <button onClick={() => setTab(1)}>返回交接记录</button>
             <button onClick={() => setFixed(undefined)}>解除链路限定</button>
           </div>
         )}
       </div>
-      <div className="co-content" hidden={tab === 2}>
+      <div className="co-content" hidden={tab === 3}>
         {error && <p role="alert">{error}</p>}
+        {s && current && !item && <p role="alert">原事项已变化或不在当前页，请从协作诊断重新选择。</p>}
         {msg && <p role="alert">{msg}</p>}
         {!s && !error && <p role="status">正在核对派发和任务去向…</p>}
         {s && (
           <>
             <Coverage s={s} />
-            <div className="co-heading">
-              <h1>{tab === 0 ? '先处理什么' : '核对协作过程'}</h1>
-              <span>截至 {stamp(s.asOf)} · 本地诊断</span>
-            </div>
-            {!items.length && <p>{reason(s)}</p>}
-            {current && !item && <p role="alert">原事项已变化或不在当前页，请核对范围后重新选择。</p>}
-            {items.length > 0 && (
-              <div className="co-body">
-                <aside>
-                  {items.map((f) => (
-                    <button
-                      className="co-pick"
-                      key={f.id}
-                      disabled={pending}
-                      aria-pressed={item?.id === f.id}
-                      onClick={() => {
-                        setCurrent(f.id)
-                        setMsg('')
-                        setFixed(undefined)
-                      }}
-                    >
-                      <small data-rank={f.rank}>
-                        {f.rank === 0 ? '优先核查' : f.rank === 4 ? '暂不调整' : categories[f.kind]}　·　{f.count}{' '}
-                        个任务
-                      </small>
-                      <strong>{f.title}</strong>
-                      <span>{f.fact}</span>
-                    </button>
-                  ))}
-                  {items.length < s.total && next !== null && (
-                    <button disabled={pending} onClick={() => void more()}>
-                      查看其余事项（共 {s.total} 项）
-                    </button>
-                  )}
-                </aside>
-                {item && (
-                  <div key={s.version + item.id}>
-                    <div hidden={tab !== 0}>
+            {tab !== 0 && (!current || item) && (
+              <CollaborationReplay
+                key={s.version + (item?.id ?? 'all')}
+                version={s.version}
+                item={item}
+                chart={tab === 2}
+                change={(chart) => setTab(chart ? 2 : 1)}
+                inspect={inspect}
+                pending={pending}
+              />
+            )}
+            <div hidden={tab !== 0}>
+              <div className="co-heading">
+                <h1>先处理什么</h1>
+                <span>截至 {stamp(s.asOf)} · 本地诊断</span>
+              </div>
+              {!items.length && <p>{reason(s)}</p>}
+
+              {items.length > 0 && (
+                <div className="co-body">
+                  <aside>
+                    {items.map((f) => (
+                      <button
+                        className="co-pick"
+                        key={f.id}
+                        disabled={pending}
+                        aria-pressed={item?.id === f.id}
+                        onClick={() => {
+                          setCurrent(f.id)
+                          setMsg('')
+                          setFixed(undefined)
+                        }}
+                      >
+                        <small data-rank={f.rank}>
+                          {f.rank === 0 ? '优先核查' : f.rank === 4 ? '暂不调整' : categories[f.kind]}　·　{f.count}{' '}
+                          个任务
+                        </small>
+                        <strong>{f.title}</strong>
+                        <span>{f.fact}</span>
+                      </button>
+                    ))}
+                    {items.length < s.total && next !== null && (
+                      <button disabled={pending} onClick={() => void more()}>
+                        查看其余事项（共 {s.total} 项）
+                      </button>
+                    )}
+                  </aside>
+                  {item && (
+                    <div key={s.version + item.id}>
                       <Review item={item} s={s} scope={scope} open={() => setTab(1)} />
                     </div>
-                    {tab !== 0 && <Flow item={item} s={s} inspect={inspect} />}
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                </div>
+              )}
+            </div>
           </>
         )}
       </div>
-      {tab === 2 && <SequenceView key={fixed?.snapshotId ?? 'free'} fixed={fixed} initialScope={scope} />}
+      {tab === 3 && <SequenceView key={fixed?.snapshotId ?? 'free'} fixed={fixed} initialScope={scope} />}
     </div>
   )
 }

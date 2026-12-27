@@ -6,6 +6,21 @@ export type CollaborationScope = OverviewLoadInput & {
   windowEnd?: number
 }
 
+export type ReplayAttempt = {
+  id: string
+  actor: string
+  sender: string
+  start: number | null
+  end: number | null
+  ongoing: boolean
+  result: 'done' | 'failed' | 'cancelled' | 'open' | 'unknown'
+  retry: boolean
+  questions: { asked: number; answered: number | null }[]
+}
+
+export type ReplayTask = { ref: string; run: string; label: string; attempts: ReplayAttempt[] }
+export type ReplayData = { tasks: ReplayTask[]; start: number | null; end: number }
+
 export type FlowRow = {
   run: string
   label: string
@@ -71,6 +86,7 @@ export type CollaborationDetail = { rows: FlowRow[]; findings: FindingBrief[]; n
 declare module 'orca' {
   interface PluginRequests {
     'collaboration.load': { input: CollaborationScope; output: CollaborationSummary }
+    'collaboration.replay': { input: { version: string }; output: ReplayData }
     'collaboration.detail': {
       input: { version: string; finding?: string; cursor?: string | null }
       output: CollaborationDetail

@@ -17,6 +17,8 @@ import { sanitizeText, type LocalDispatchRecord as Dispatch, type LocalRunsBundl
 import type {
   DashboardPayload,
   SnapshotTraceEvent,
+  ReplayData,
+  ReplayAttempt,
   CollaborationScope,
   Finding,
   FlowRow,
@@ -584,4 +586,82 @@ export function activityOverlap(
     total: bounds.size,
     overlap: ranges.size < 2 ? null : unionSeconds(all) - soloSeconds(all)
   }
+}
+
+// Project only the frozen, already-authorized structural records. No trace reads or session IDs.
+export function buildReplay(
+  bundle: LocalRunsBundle,
+  window: { start: number | null; end: number; asOf: number },
+  findings: Finding[]
+): ReplayData {
+  const questions = new Map<string, ReplayAttempt['questions']>()
+  for (const f of findings)
+    if (f.kind === 'question')
+      for (const r of f.rows) {
+        if (r.at === null) continue
+        const id = r.ids[0]
+        if (!questions.has(id)) questions.set(id, [])
+        questions.get(id)!.push({ asked: r.at, answered: r.until })
+      }
+  const aliases = new Map<string, string>()
+  function alias(id: string | null, role: string) {
+    if (!id) return role + '未知'
+    if (!aliases.has(id)) aliases.set(id, role + ' ' + (aliases.size + 1))
+    return aliases.get(id)!
+  }
+  const tasks = new Map<string, ReplayData['tasks'][number]>()
+  const labels = new Map([...bundle.tasksByRun.values()].flat().map((t) => [t.runId + '::' + t.id, label(t)]))
+  const byId = new Map(bundle.allDispatches.map((d) => [d.dispatchId, d]))
+  for (const d of byId.values()) {
+    const n = normalizeDispatchTime(d, window.asOf)
+    const ongoing = n.ongoing && !failed(d) && !/^cancel/.test(d.status)
+    const end = ongoing ? window.asOf : d.endTs !== null && d.endTs < window.asOf ? d.endTs : null
+    const start = n.start
+    const thread = questions.get(d.dispatchId) ?? []
+    if (
+      !thread.length &&
+      ((start !== null && start >= window.end) ||
+        (start === null && end !== null && end >= window.end) ||
+        (window.start !== null && (end ?? start ?? -Infinity) < window.start))
+    )
+      continue
+    if (start === null && end === null && !thread.length) continue
+    const k = key(d)
+    if (!tasks.has(k))
+      tasks.set(k, {
+        ref: hashId(k),
+        label: labels.get(k) ?? '任务信息缺失',
+        run: sanitizeText(d.runId, 100),
+        attempts: []
+      })
+    const prev = d.retryOfDispatchId ? byId.get(d.retryOfDispatchId) : null
+    const result = failed(d)
+      ? 'failed'
+      : /^cancel/.test(d.status)
+        ? 'cancelled'
+        : status(d.status) === '已完成'
+          ? 'done'
+          : ongoing
+            ? 'open'
+            : 'unknown'
+    tasks.get(k)!.attempts.push({
+      id: d.dispatchId,
+      sender: alias(
+        d.creatorSessionId,
+        d.creatorSessionId && bundle.runs.get(d.runId)?.coordinatorSessionId === d.creatorSessionId
+          ? '协调者'
+          : '发起方'
+      ),
+      actor: alias(d.assigneeSessionId, '执行者'),
+      start,
+      end,
+      ongoing,
+      result,
+      retry: !!prev && key(prev) === k && prev.dispatchId !== d.dispatchId,
+      questions: thread
+    })
+  }
+  for (const t of tasks.values())
+    t.attempts.sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity) || a.id.localeCompare(b.id))
+  return { tasks: [...tasks.values()], start: window.start, end: window.end }
 }

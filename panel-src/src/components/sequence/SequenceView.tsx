@@ -53,8 +53,7 @@ export default function SequenceView({ fixed, initialScope }: { fixed?: Snapshot
   const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({})
   const reqSeqRef = useRef(0)
   const [view, setView] = useState<View>('events')
-  const [layout, setLayout] = useState<'lanes' | 'list' | null>(null)
-  const [compact, setCompact] = useState(() => window.innerWidth <= 760)
+  const [mode, setLayout] = useState<'lanes' | 'list'>('list')
   const [optionsOpen, setOptionsOpen] = useState(false)
   const [notesOpen, setNotesOpen] = useState(false)
   const [limit, setLimit] = useState(RENDER_STEP)
@@ -149,13 +148,6 @@ export default function SequenceView({ fixed, initialScope }: { fixed?: Snapshot
   }
 
   useEffect(() => {
-    const mq = window.matchMedia('(max-width: 760px)')
-    const resize = () => setCompact(mq.matches)
-    mq.addEventListener('change', resize)
-    return () => mq.removeEventListener('change', resize)
-  }, [])
-
-  useEffect(() => {
     clearFilters()
     setExpandedGroups({})
     setExpandedCategories({})
@@ -173,7 +165,7 @@ export default function SequenceView({ fixed, initialScope }: { fixed?: Snapshot
   useEffect(() => {
     setLimit(RENDER_STEP)
     scroller.current?.scrollTo(0, 0)
-  }, [view, participantFilter, sessionFilter, startInput, endInput, specKey, runId, layout])
+  }, [view, participantFilter, sessionFilter, startInput, endInput, specKey, runId, mode])
 
   const data = resp?.data ?? null
   const events = data?.events ?? []
@@ -321,7 +313,6 @@ export default function SequenceView({ fixed, initialScope }: { fixed?: Snapshot
     return participants.filter(p => active.has(p.participantId))
   }, [participants, filtered, view, participantFilter, visibleEvents, specialEvents, visibleParallel])
   const lanes = useMemo(() => new Map(columns.map((p, index) => [p.participantId, index])), [columns])
-  const mode = layout ?? (compact || columns.length > 6 ? 'list' : 'lanes')
 
   const invalidRange = windowStart !== null && windowEnd !== null && windowEnd <= windowStart
   const tabs: [View, string, number][] = [
@@ -366,7 +357,7 @@ export default function SequenceView({ fixed, initialScope }: { fixed?: Snapshot
     <div id="sequence-pane" className="sequence-pane" data-seq-access={data?.access || 'none'}>
       <header className="seq-toolbar">
         <div className="seq-title">
-          <h1>协作时序</h1>
+          <h1>事件明细</h1>
           {fixed ? (
             <span className="seq-muted">{fixed.scope.label} · 已限定链路</span>
           ) : (

@@ -50,9 +50,9 @@ html.light .co-page { --ink: #00768a; --attention: #a44b09; --positive: #047957;
 .co-body .co-pick { width: 100%; text-align: left; display: grid; gap: 5px; padding: 14px 16px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
 .co-body .co-pick[aria-pressed=true] { background: var(--bg-card-hover); box-shadow: inset 3px 0 var(--ink); }
 .co-pick strong { font-size: 14px; }
-.co-pick small,.co-line strong,.co-flow b { color: var(--ink); }
+.co-pick small,.co-line strong { color: var(--ink); }
 .co-pick small[data-rank="4"] { color: var(--positive); }
-.co-review,.co-flow { min-width: 0; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: clamp(16px,2.2vw,32px); }
+.co-review { min-width: 0; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: clamp(16px,2.2vw,32px); }
 .co-review h2 { margin-top: 14px; font-size: 22px; }
 .co-review > p { font-size: 14px; }
 .co-review dl { display: grid; grid-template-columns: 92px 1fr; gap: 14px; margin: 22px 0; padding: 20px 0; border-block: 1px solid var(--border); }
@@ -62,16 +62,11 @@ html.light .co-page { --ink: #00768a; --attention: #a44b09; --positive: #047957;
 .co-review .co-actions { margin-bottom: 18px; }
 .co-review .co-main { background: var(--ink); border-color: var(--ink); color: var(--bg); font-weight: 650; }
 .co-review > details { border-top: 1px solid var(--border); padding: 5px 0; }
-.co-flow article { display: grid; gap: 16px; grid-template-columns: minmax(0,1.6fr) minmax(128px,1fr) auto; align-items: center; padding: 16px 0; margin: 10px 0; border-top: 1px solid var(--border); }
-.co-flow .co-blocked { color: var(--attention); }
-.co-flow .co-done { color: var(--positive); }
-.co-flow small,.co-hint small { display: block; }
+.co-hint small { display: block; }
 .co-hint { width: 100%; padding: 12px 16px; text-align: left; margin: 6px 0; overflow-wrap: anywhere; }
 .co-hint b { white-space: nowrap; color: var(--text-dim); }
 .co-review:has(#ov-comparison) { overflow-x: auto; }
 @media(max-width:960px) {
   .co-body { grid-template-columns: minmax(0,1fr); gap: 14px; }
   .co-body aside { max-height: 220px; }
-  .co-flow article { grid-template-columns: minmax(0,1fr) auto; }
-  .co-flow article > div:first-child { grid-column: 1/-1; }
 }

@@ -23,6 +23,12 @@ test('collaboration freezes one panel, drills into one thread and prepares a bou
     const ref = { version: s.version, finding: s.keep!.id }
     await assert.rejects(worker.request('collaboration.detail', { ...ref, version: 'wrong' }, panel))
     await assert.rejects(worker.request('collaboration.detail', { ...ref, finding: 'foreign' }, panel))
+    const replay = await worker.request('collaboration.replay', { version: s.version }, panel)
+    assert.equal(replay.tasks.length, 4)
+    assert.ok(!JSON.stringify(replay).includes('sid-claude'))
+    const first = replay.tasks.find((t) => t.attempts[0]?.id === 'ctx_claude')!
+    assert.equal(first.attempts[0].questions[0].answered, env.at(9, 17, 33))
+    await assert.rejects(worker.request('collaboration.replay', { version: 'stale' }, panel))
     const detail = await worker.request('collaboration.detail', ref, panel)
     assert.equal(detail.rows.length, 1)
     const group = {
@@ -116,6 +122,9 @@ test('large project has lightweight diagnosis and frozen, scoped pages', async (
         await assert.rejects(worker.request('collaboration.detail', { version: ref.version, cursor }, panel))
     } while (cursor)
     assert.equal(seen.size, 600)
+    const replay = await worker.request('collaboration.replay', { version: summary.version }, panel)
+    assert.equal(replay.tasks.length, 604)
+    assert.ok(Buffer.byteLength(JSON.stringify(replay)) < 500 * 1024)
     assert.equal(pages, 12)
     const total = Buffer.byteLength(JSON.stringify(summary), 'utf8')
     assert.ok(total < 500 * 1024 && max < 500 * 1024)
