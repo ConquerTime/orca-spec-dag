@@ -18,6 +18,7 @@ type Props = {
   botName: string | null
   projectKey: string | null
   scope: SnapshotScopeRequest
+  showAnalysis?: boolean
   dispatchOptions?: Array<{ id: string; label: string }>
 }
 
@@ -28,7 +29,9 @@ type Loaded = {
   turns: SnapshotQueryResponse<SnapshotTurnsData>
 }
 
-export default function SnapshotReviewCard({ entityKind, botName, projectKey, scope, dispatchOptions }: Props) {
+export default function SnapshotReviewCard({
+  entityKind, botName, projectKey, scope, dispatchOptions, showAnalysis = true
+}: Props) {
   const preview = useMemo(() => getPreviewData(), [])
   const [activeScope, setActiveScope] = useState<SnapshotScopeRequest>(scope)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
@@ -179,9 +182,11 @@ export default function SnapshotReviewCard({ entityKind, botName, projectKey, sc
           </button>
         ))}
       </div>
-      <div className="meta-row" style={{ marginTop: 6 }} data-analysis-detail={activeScope.kind}>
-        <AnalysisEntryButtons scope={withEntityContext(activeScope)} label={entryLabel} />
-      </div>
+      {showAnalysis && (
+        <div className="meta-row" style={{ marginTop: 6 }} data-analysis-detail={activeScope.kind}>
+          <AnalysisEntryButtons scope={withEntityContext(activeScope)} label={entryLabel} />
+        </div>
+      )}
       <div className="meta-row" style={{ marginTop: 6 }}>
         <button
           className="icon-btn"

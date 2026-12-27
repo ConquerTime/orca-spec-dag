@@ -51,6 +51,18 @@ export function fmtDurLong(sec: number | null | undefined): string {
   return h ? `${d}d ${h}h` : `${d}d`
 }
 
+// 侧栏需要保留跨天历时的分钟差，避免路径长度和实测历时显示成相同的值。
+export function fmtRailDuration(sec: number | null): string {
+  if (sec === null || !Number.isFinite(sec)) return '未知'
+  const value = Math.abs(Math.round(sec))
+  const days = Math.floor(value / 86400)
+  const hours = Math.floor(value / 3600) % 24
+  const minutes = Math.floor(value / 60) % 60
+  const parts = [days && days + '天', hours && hours + '小时', minutes && minutes + '分']
+  if (value < 3600 && value % 60) parts.push(value % 60 + '秒')
+  return (sec < 0 ? '−' : '') + (parts.filter(Boolean).join(' ') || '0秒')
+}
+
 export function fmtDate(d: Date, withYear?: boolean): string {
   if (!(d instanceof Date) || Number.isNaN(d.getTime())) return '—'
   const pad = (n: number) => String(n).padStart(2, '0')

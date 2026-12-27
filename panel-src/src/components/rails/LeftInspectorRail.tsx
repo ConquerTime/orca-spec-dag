@@ -1,3 +1,6 @@
+import type { SnapshotScopeRequest } from '../../../../plugin/src/protocol'
+import AnalysisEntryButtons from '../analysis/AnalysisEntryButtons'
+import './specInspector.css'
 import {
   dashboardActions,
   findNode,
@@ -569,42 +572,64 @@ export default function LeftInspectorRail() {
   }
 
   // ── Spec summary inspector ──────────────────────────────────────────────
-  const tlLane = state.mode === 'timeline' ? (state.timeline?.lanes.find((l) => l.specKey === sp.specKey) || null) : null
+  const tlLane = state.mode === 'timeline' ? state.timeline?.lanes.find((l) => l.specKey === sp.specKey) || null : null
   const specTimeMetrics = tlLane?.metrics || sp.time || null
   const specDurations = tlLane?.durations || sp.durationMetrics || null
   const specTimeScope = state.mode === 'timeline' ? timelineRangeLabel(state.timelineRange) : '全部'
+  const runId =
+    state.mode === 'run' ? state.runId || dash.selectedRunId : state.mode === 'timeline' ? state.timelineRunId : null
+  const scope: SnapshotScopeRequest = runId ? { kind: 'run', runId } : { kind: 'requirement', specKey: sp.specKey }
+  const scopeLabel = runId ? 'Run' : '需求'
+  const counts = sp.counts
   return (
-    <>
-      {state.targetNotice ? (
-        <div className="pane-section target-invalid" data-target-invalid="1" role="status">
-          <div className="prov-row warn">{state.targetNotice}</div>
+    <div className="spec-inspector" key={runId || sp.specKey}>
+      {state.targetNotice && (
+        <div className="si-notice" data-target-invalid="1" role="status">
+          <Icon name="alert-triangle" size={14} />
+          <span>{state.targetNotice}</span>
         </div>
-      ) : null}
-      <div className="pane-section">
-        <div className="section-title">
-          <span>需求 Spec 概览</span>
-          <span>{sp.repo || 'local'}</span>
+      )}
+      <section className="pane-section si-overview">
+        <div className="si-heading">
+          <span>{scopeLabel}概览</span>
+          <small title={sp.repo || undefined}>{sp.repo || '本地'}</small>
         </div>
-        <div className="detail-title">{sp.title}</div>
-        <div className="meta-row">
-          <span className="tag tag-completed">
-            {sp.counts.completed}/{sp.counts.total} · {sp.counts.progressPct}%
+        <h2>{sp.title}</h2>
+        <div className="si-line">
+          <span>
+            {counts.total ? (
+              <>
+                已完成{' '}
+                <b>
+                  {counts.completed} / {counts.total}
+                </b>
+              </>
+            ) : (
+              '任务进度'
+            )}
           </span>
-          {sp.itemNumber ? <span className="tag tag-cyan">Item #{sp.itemNumber}</span> : null}
-          {sp.currentRunId ? (
-            <span className="tag tag-neutral">{sp.currentRunId.slice(0, 12)}</span>
-          ) : null}
-          {sp.historicalRunIds.length ? (
-            <span className="tag tag-violet">历史 {sp.historicalRunIds.length} Run</span>
-          ) : null}
+          <strong className="si-percent">{counts.total ? counts.progressPct + '%' : '暂无任务'}</strong>
         </div>
-        <div className="jump-row">
+        {counts.total > 0 && (
+          <div className="si-bar" aria-hidden="true">
+            <i style={{ width: counts.progressPct + '%' }} />
+          </div>
+        )}
+        {counts.total > 0 && (
+          <div className="si-states">
+            {counts.blocked > 0 && <span className="si-risk">{counts.blocked} 阻塞</span>}
+            {counts.failed > 0 && <span className="si-risk">{counts.failed} 失败</span>}
+            {counts.inProgress > 0 && <span>{counts.inProgress} 进行中</span>}
+            {counts.ready > 0 && <span>{counts.ready} 就绪</span>}
+            {counts.pending > 0 && <span>{counts.pending} 待开始</span>}
+          </div>
+        )}
+        <div className="si-links">
           {sp.itemNumber ? (
             <button
-              className="icon-btn"
-              data-nav="item"
-              title="跳 Orca Item"
               type="button"
+              data-nav="item"
+              title="在 Orca 中打开 Item"
               onClick={() =>
                 void dashboardActions.navOpenTarget({
                   kind: 'item',
@@ -614,64 +639,93 @@ export default function LeftInspectorRail() {
                 })
               }
             >
-              <Icon name="bot" size={12} />
-              Item
+              <Icon name="bot" size={12} /> Item #{sp.itemNumber}
             </button>
           ) : null}
-          {sp.parentIssueUrl ? (
+          {sp.parentIssueUrl && (
             <button
-              className="icon-btn"
+              type="button"
               data-ext={sp.parentIssueUrl}
               title="打开 GitHub 母票"
-              type="button"
               onClick={() => dashboardActions.openExternalUrl(sp.parentIssueUrl || '')}
             >
-              <Icon name="external-link" size={12} />
-              母票
+              <Icon name="external-link" size={12} /> 母票{sp.parentIssueNumber ? ' #' + sp.parentIssueNumber : ''}
             </button>
-          ) : null}
+          )}
+          {(sp.currentRunId || sp.historicalRunIds.length > 0) && (
+            <details>
+              <summary>{sp.historicalRunIds.length + (sp.currentRunId ? 1 : 0)} 个 Run</summary>
+              {sp.currentRunId && <div>当前　{sp.currentRunId}</div>}
+              {sp.historicalRunIds.map((id) => (
+                <div key={id}>历史　{id}</div>
+              ))}
+            </details>
+          )}
         </div>
-      </div>
-      <div className="pane-section">
-        <div className="section-title">
-          <span>历时与并行</span>
-          <span>{specDurations?.scope === 'run' ? '单 Run' : '需求'} · {specTimeScope}</span>
+        {(sp.itemWaitText || sp.itemQuestion) && (
+          <div className="si-attention">
+            <strong>等待人工处理</strong>
+            <div className="preview-box">{sp.itemQuestion || sp.itemWaitText}</div>
+          </div>
+        )}
+        <div data-analysis-detail={scope.kind}>
+          <AnalysisEntryButtons
+            scope={{
+              ...scope,
+              entityKind: state.entityKind,
+              botName: state.botName,
+              projectKey: state.entityKind === 'project' ? state.projectKey : null
+            }}
+            label={runId ? 'Run ' + runId : '需求 ' + sp.specKey}
+          />
+        </div>
+      </section>
+      <section className="pane-section">
+        <div className="si-heading">
+          <span>
+            <Icon name="clock" />
+            耗时与并行
+          </span>
+          <small>
+            {specDurations?.scope === 'run' ? '单 Run' : '需求'} · {specTimeScope}
+          </small>
         </div>
         {specDurations ? <RequirementTimeCard m={specDurations} /> : <TimeMetricsCard m={specTimeMetrics} />}
-      </div>
-      <div className="pane-section">
-        <div className="section-title">
-          <span>关键路径与余量</span>
-          <span>{sp.criticalPath ? (sp.criticalPath.provisional ? '暂估' : '路径影响') : '—'}</span>
+      </section>
+      <section className="pane-section">
+        <div className="si-heading">
+          <span>
+            <Icon name="layers" />
+            Token 账单
+          </span>
+          <small>{dash.mode === 'run' ? '单 Run' : '全部关联 Run'}</small>
+        </div>
+        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} coordUsage={sp.coordinatorUsage} summary />
+      </section>
+      <section className="pane-section">
+        <div className="si-heading">
+          <span>
+            <Icon name="git-branch" />
+            关键路径与余量
+          </span>
+          {sp.criticalPath && (
+            <small>
+              {sp.criticalPath.provisional ? '暂估 · ' : ''}截至 {fmtAbsTs(sp.criticalPath.asOf)}
+            </small>
+          )}
         </div>
         <CriticalPathCard cp={sp.criticalPath} specKey={sp.specKey} />
-      </div>
-      <div className="pane-section">
-        <div className="section-title">
-          <span>Spec 汇总账单</span>
-        </div>
-        <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} coordUsage={sp.coordinatorUsage} />
-      </div>
-      {sp.itemWaitText || sp.itemQuestion ? (
-        <div className="pane-section">
-          <div className="section-title">
-            <span>等待人工说明</span>
-          </div>
-          <div className="preview-box">{sp.itemQuestion || sp.itemWaitText}</div>
-        </div>
-      ) : null}
-      <SnapshotReviewCard
-        entityKind={state.entityKind}
-        botName={state.botName}
-        projectKey={state.projectKey}
-        scope={
-          state.mode === 'run' && (state.runId || dash.selectedRunId)
-            ? { kind: 'run', runId: state.runId || dash.selectedRunId }
-            : state.mode === 'timeline' && state.timelineRunId
-              ? { kind: 'run', runId: state.timelineRunId }
-              : { kind: 'requirement', specKey: sp.specKey }
-        }
-      />
-    </>
+      </section>
+      <details className="si-snapshot">
+        <summary>固定快照与只读复查</summary>
+        <SnapshotReviewCard
+          entityKind={state.entityKind}
+          botName={state.botName}
+          projectKey={state.projectKey}
+          scope={scope}
+          showAnalysis={false}
+        />
+      </details>
+    </div>
   )
 }
