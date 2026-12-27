@@ -268,7 +268,7 @@ function Coverage({ s }: { s: CollaborationSummary }) {
             </b>
           </summary>
           <p>
-            统计时段不含终点。{s.links} 条需求关联按 Run 去重。{s.denominator === null && '未计算项目总量。'}
+            统计时段不含终点。{s.links} 条需求关联按派发去重。{s.denominator === null && '未计算项目总量。'}
           </p>
           <p>
             时间异常或缺失 {s.undated} 次，混合 Run {s.mixed} 个，断链 {s.broken} 条，已取消 {s.cancelled}{' '}

@@ -3,6 +3,7 @@
 // mid byte-offset JSONL tailer with L2 cache, slow GitHub GraphQL cache),
 // read-only host navigation, and strict IPC byte budgets.
 
+import { attributeItems, forSpec } from './attribution.ts'
 import { buildCollaboration, activityOverlap, brief, buildReplay } from './collaboration.ts'
 import { type CollaborationScope, type CollaborationRef } from './protocol_collaboration.ts'
 import { projectRuns, readThreads, restrictedBundle } from './collaborationSource.ts'
@@ -19,6 +20,7 @@ import {
   inferBotRepo,
   listAgents,
   listBotItems,
+  openBotItems,
   listBots,
   listRepos,
   listWorktrees,
@@ -45,6 +47,7 @@ import {
   findRunIdsByDispatchIds,
   getDbFingerprint,
   listRunsSummary,
+  itemRuns,
   loadRelatedDispatchesBySessions,
   loadRunSpecSignals,
   loadRunsBundle,
@@ -714,7 +717,9 @@ export function createWorkerRuntime(
 
   function makeRunLookup(runs: RunOption[]) {
     const byId = new Map(runs.map((r) => [r.id, r]))
+    const origins = itemRuns(orchDbPath)
     return {
+      runsForItem: (uid: string) => origins.get(uid) ?? [],
       findLatestRunByCoordinatorSession(sessionId: string): RunOption | null {
         let best: RunOption | null = null
         for (const r of runs) {
@@ -829,7 +834,7 @@ export function createWorkerRuntime(
       }
       botItemChats = getBotItemChatsMap()
 
-      const discoveredBot = discoverBotSpecs(targetBot, items, runLookup, settings)
+      const discoveredBot = discoverBotSpecs(targetBot, openBotItems(items), runLookup, settings)
       specs = discoveredBot.specs
       coordinationItems = discoveredBot.coordinationItems
       repoInfo = discoveredBot.repoInfo
@@ -898,8 +903,14 @@ export function createWorkerRuntime(
     ])
 
     const asOf = Math.round(Date.now() / 1000)
-    const bundle = loadRunsBundle(orchDbPath, targetRunIds)
-    const coordWindows = buildCoordinatorWindows(bundle, asOf)
+    const rawBundle = loadRunsBundle(orchDbPath, targetRunIds)
+    const directory = entityKind === 'bot'
+      ? cachedItemsByBot.get(entityName) ?? []
+      : [...cachedItemsByBot.values()].flat()
+    // 无来源列的老项目仍按已核验的项目会话发现，不用跨 Bot 的链接覆盖项目账单。
+    const bundle = entityKind === 'project' && !rawBundle.hasOriginColumn
+      ? rawBundle : attributeItems(rawBundle, directory, specs, cachedWorktrees)
+    const coordWindows = buildCoordinatorWindows(rawBundle, asOf)
     const tokenResult = opts.metadataOnly
       ? noUsage()
       : await collectWorkerTokens({
@@ -1256,7 +1267,7 @@ export function createWorkerRuntime(
       for (const bot of bots) {
         const items = await listBotItems(bot.name, cli)
         cachedItemsByBot.set(bot.name, items)
-        const disc = discoverBotSpecs(bot, items, runLookup, settings)
+        const disc = discoverBotSpecs(bot, openBotItems(items), runLookup, settings)
         const activeRunCount = disc.specs.filter((s) => Boolean(s.currentRunId)).length
         entries.push({
           kind: 'bot',
@@ -1268,7 +1279,7 @@ export function createWorkerRuntime(
           repoSource: disc.repoInfo.source,
           paused: Boolean(bot.paused),
           activeRunCount,
-          activeItemCount: items.length
+          activeItemCount: openBotItems(items).length
         })
       }
 
@@ -1639,6 +1650,19 @@ export function createWorkerRuntime(
         throw err
       }
 
+      if (input.specKey && !input.specKey.startsWith('run:')) {
+        const ctx = lastContext?.mode === 'spec' &&
+            (!input.botName || lastContext.botName === input.botName) &&
+            (!input.projectKey || lastContext.projectKey === input.projectKey)
+          ? lastContext : await buildSpecContext({ botName: input.botName, projectKey: input.projectKey })
+        const view = forSpec(ctx.bundle, input.specKey)
+        if (!ctx.specs.some(s => s.specKey === input.specKey && [s.currentRunId, ...s.historicalRunIds].includes(input.runId)) ||
+            !view.tasksByRun.get(input.runId)?.some(t => t.id === input.taskId)) {
+          throw new Error('该任务不在当前需求范围内，请刷新')
+        }
+        raw.dispatches = view.dispatchesByTask.get(input.taskId) ?? []
+      }
+
       const tokenResult =
         lastContext && lastContext.bundle.tasksByRun.has(input.runId)
           ? lastContext.tokenResult
@@ -1691,6 +1715,7 @@ export function createWorkerRuntime(
         }
         return {
           dispatchId: d.dispatchId,
+          attribution: d.attribution,
           status: d.status,
           provider: m?.provider ?? 'unknown',
           model: m?.model ?? d.dockModel ?? 'unknown',
@@ -1828,7 +1853,16 @@ export function createWorkerRuntime(
     const ids = scope.runId ? [scope.runId] : [...new Set([...ctx.bundle.runs.keys(), ...(extra ?? [])])]
     const excludedSessions = new Set(await analysisChat.sessionIds())
     const frozenAt = Date.now()
-    const bundle = loadRunsBundle(orchDbPath, ids)
+    let bundle = scope.specKey ? forSpec(ctx.bundle, scope.specKey) : ctx.bundle
+    if (scope.runId) {
+      bundle = loadRunsBundle(orchDbPath, ids)
+    } else if (entityKind === 'project' && extra?.length) {
+      // 额外 Run 只用于项目分母，不得使已被剔除的派发重回需求样本。
+      const full = loadRunsBundle(orchDbPath, ids)
+      const kept = new Set(bundle.allDispatches.map(d => d.dispatchId))
+      for (const d of full.allDispatches) if (!ctx.bundle.runs.has(d.runId)) kept.add(d.dispatchId)
+      bundle = restrictedBundle({ ...full, mixedRuns: bundle.mixedRuns }, kept, new Set(ids))
+    }
     const threads = readThreads(orchDbPath, ids)
     const nowSec = frozenAt / 1000
     const frozenScope = { ...scope, entityKind }
@@ -1843,18 +1877,20 @@ export function createWorkerRuntime(
       threads
     })
     if (!extra) model.summary.denominator = null
-    const subset = restrictedBundle(bundle, new Set(model.dispatches.map((d) => d.dispatchId)))
+    const selectedIds = new Set(model.dispatches.map(d => d.dispatchId))
+    const subset = restrictedBundle(bundle, selectedIds)
     const units = new Map<string, string>()
     for (const lane of ctx.dashboard.specs) {
       if (scope.specKey && lane.specKey !== scope.specKey) continue
+      const laneBundle = restrictedBundle(forSpec(bundle, lane.specKey), selectedIds)
       const taskList = [lane.currentRunId, ...lane.historicalRunIds].flatMap((r) =>
-        r ? (subset.tasksByRun.get(r) ?? []) : []
+        r ? (laneBundle.tasksByRun.get(r) ?? []) : []
       )
       if (!taskList.length) continue
       const quality = projectTaskQuality({
         lane,
         tasks: taskList,
-        bundle: subset,
+        bundle: laneBundle,
         settings,
         ghGraph: ctx.ghGraph,
         tokenResult: ctx.tokenResult
@@ -1870,7 +1906,7 @@ export function createWorkerRuntime(
       ...model.summary,
       quality,
       timezone: resolveSnapshotTimezone(scope.timezone),
-      rules: 'collaboration-v1',
+      rules: 'collaboration-v2',
       dataAt: ctx.tokenResult.collectedAt || null,
       version: 'collab-' + hashId(frozenAt + '-' + Math.random())
     }
@@ -2095,7 +2131,7 @@ export function createWorkerRuntime(
       const projectKey =
         input.projectKey ??
         (entityKind === 'project' && lastContext?.mode === 'spec' ? lastContext.projectKey ?? undefined : undefined)
-      const ctx = input.runId
+      const ctx = input.runId && (!input.specKey || input.specKey.startsWith('run:'))
         ? await buildRunContext({ runId: input.runId, forceRefresh: false })
         : await buildSpecContext({
             entityKind,
@@ -2122,7 +2158,8 @@ export function createWorkerRuntime(
         readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
       })
     }
-    if (input.kind === 'requirement' || input.kind === 'project') {
+    if (input.kind === 'requirement' || input.kind === 'project' ||
+        ((input.kind === 'task' || input.kind === 'dispatch') && input.specKey && !input.specKey.startsWith('run:'))) {
       const entityKind: EntityKind =
         input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
           ? 'project'

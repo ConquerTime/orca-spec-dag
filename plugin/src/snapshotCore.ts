@@ -1,3 +1,4 @@
+import { forSpec } from './attribution.ts'
 // Fixed-scope snapshot builder: resolves requirement / Run / task / dispatch scope from the
 // already-computed dashboard, bundle and token result, then produces the sanitized, deterministic
 // summary + task relations + per-turn usage that the panel RPC and the read-only CLI both read
@@ -339,7 +340,7 @@ function resolveScopeEntities(opts: {
     if (request.runId) {
       task = (bundle.tasksByRun.get(request.runId) ?? []).find((t) => t.id === taskId) ?? null
     }
-    if (!task) {
+    if (!task && !request.runId) {
       for (const tasks of bundle.tasksByRun.values()) {
         const hit = tasks.find((t) => t.id === taskId)
         if (hit) {
@@ -362,7 +363,7 @@ function resolveScopeEntities(opts: {
         ...base,
         kind: 'task',
         label: safeId(task.title || task.id, 80),
-        specKey: null,
+        specKey: request.specKey ? safeId(request.specKey) : null,
         runId: safeId(runId),
         taskId: safeId(task.id),
         dispatchId: null,
@@ -435,7 +436,7 @@ function resolveScopeEntities(opts: {
     bundle.allDispatches.find((d) => d.dispatchId === dispatchId) ??
     [...bundle.dispatchesByRun.values()].flat().find((d) => d.dispatchId === dispatchId) ??
     null
-  if (!dispatch) {
+  if (!dispatch || (request.runId && request.runId !== dispatch.runId) || (request.taskId && request.taskId !== dispatch.taskId)) {
     const err = new Error(`未找到派发：${safeId(dispatchId)}`) as Error & { code: string }
     err.code = 'scope_not_found'
     throw err
@@ -449,7 +450,7 @@ function resolveScopeEntities(opts: {
       ...base,
       kind: 'dispatch',
       label: safeId(`派发 ${dispatchId}`, 80),
-      specKey: null,
+      specKey: request.specKey ? safeId(request.specKey) : null,
       runId: runId ? safeId(runId) : null,
       taskId: task ? safeId(task.id) : null,
       dispatchId: safeId(dispatchId),
@@ -536,6 +537,17 @@ export function buildSnapshotData(opts: BuildContext): {
   const asOfIso = new Date(nowSec * 1000).toISOString()
   const dataAt = opts.tokenResult.collectedAt || opts.dashboard.freshness?.tokensAt || opts.dashboard.freshness?.localAt || asOfIso
 
+  if (request.specKey && request.kind !== 'project' && request.kind !== 'run') {
+    const spec = opts.dashboard.specs.find(s => s.specKey === request.specKey)
+    if (!spec || (request.runId && ![spec.currentRunId, ...spec.historicalRunIds].includes(request.runId))) {
+      throw Object.assign(new Error('未找到需求或指定的 Run 不属于该需求'), { code: 'scope_not_found' })
+    }
+    opts = {
+      ...opts,
+      bundle: forSpec(opts.bundle, request.specKey),
+      dashboard: { ...opts.dashboard, specs: [spec] }
+    }
+  }
   const entities = resolveScopeEntities({
     request,
     dashboard: opts.dashboard,
@@ -734,11 +746,12 @@ export function buildSnapshotData(opts: BuildContext): {
   const qualityByTaskKey = new Map<string, TaskQualityProjection>()
   for (const spec of opts.dashboard.specs) {
     const specRunIds = [spec.currentRunId, ...spec.historicalRunIds].filter((x): x is string => Boolean(x))
-    const specTasks = specRunIds.flatMap((rid) => opts.bundle.tasksByRun.get(rid) ?? [])
+    const bundle = forSpec(opts.bundle, spec.specKey)
+    const specTasks = specRunIds.flatMap((rid) => bundle.tasksByRun.get(rid) ?? [])
     const projected = projectTaskQuality({
       lane: spec,
       tasks: specTasks,
-      bundle: opts.bundle,
+      bundle,
       tokenResult: opts.tokenResult,
       ghGraph: opts.ghGraph,
       settings: opts.settings
@@ -788,6 +801,7 @@ export function buildSnapshotData(opts: BuildContext): {
       else if (!metric.events || metric.events.length === 0) missingReason = usage.bucket.turns === 0 ? '缺少逐轮用量事件' : null
       return {
         dispatchId: safeId(d.dispatchId),
+        ...(d.attribution ? { attribution: d.attribution } : {}),
         status: safeToken(d.status, 'unknown', 40),
         provider: safeToken(metric?.provider, 'unknown', 40),
         model: safeToken(metric?.model ?? d.dockModel, 'unknown', 80),
@@ -981,8 +995,9 @@ export function buildSnapshotData(opts: BuildContext): {
     })
   }
 
+  const coordRuns = runIds.filter(id => !scope.specKey || !opts.bundle.mixedRuns?.has(id))
   if (coordinator) {
-    const scopeRuns = new Set(runIds)
+    const scopeRuns = new Set(coordRuns)
     for (const w of opts.tokenResult.coordinatorWindows ?? []) {
       if (!scopeRuns.has(w.runId)) continue
       const metric = opts.tokenResult.byCoordinatorSessionRun.get(`${w.runId}:${w.sessionId}`)
@@ -1031,7 +1046,7 @@ export function buildSnapshotData(opts: BuildContext): {
       }
     }
     for (const [idx, ev] of (opts.tokenResult.coordinatorPending ?? []).entries()) {
-      if (!ev.runIds.some((rid) => scopeRuns.has(rid))) continue
+      if (!ev.runIds.length || !ev.runIds.every((rid) => scopeRuns.has(rid))) continue
       if (!inWindow(ev.t, true)) continue
       pushTurn({
         turnId: hashId(`coord-pending|${ev.sessionId}|${ev.key ?? `idx:${idx}`}`),
@@ -1098,7 +1113,7 @@ export function buildSnapshotData(opts: BuildContext): {
     for (const g of coordinator.gaps) {
       addReason(
         `coordinator_gap_${g.reason}`,
-        `协调者缺口（${g.reason}）：${g.events} 条事件${g.amountKnown ? '' : '，金额未知'}`,
+        g.reason === 'mixed_items' ? '混合 Run 的协调者用量未分摊到需求' : `协调者缺口（${g.reason}）：${g.events} 条事件${g.amountKnown ? '' : '，金额未知'}`,
         g.tokens
       )
     }
@@ -1122,7 +1137,10 @@ export function buildSnapshotData(opts: BuildContext): {
     rulesVersion: SNAPSHOT_RULES_VERSION,
     dataVersion: ''
   }
+  const itemAttribution = scope.kind === 'requirement' && opts.bundle.coverage
+    ? { ...opts.bundle.coverage, version: 'item-v1' as const } : undefined
   const summaryCore = {
+    itemAttribution,
     scope,
     timezone: tz,
     asOf: nowSec,
@@ -1158,6 +1176,7 @@ export function buildSnapshotData(opts: BuildContext): {
         scope,
         asOf: nowSec,
         summary: {
+          itemAttribution,
           durations: summaryCore.durations,
           execution: summaryCore.execution,
           tokens: summaryCore.tokens,
@@ -1175,7 +1194,7 @@ export function buildSnapshotData(opts: BuildContext): {
     versions
   }
   const traceSessionIds = new Set(sessionsInScope)
-  const scopedRuns = new Set(runIds)
+  const scopedRuns = new Set(coordRuns)
   for (const window of opts.tokenResult.coordinatorWindows ?? []) {
     if (scopedRuns.has(window.runId) && window.sessionId) traceSessionIds.add(window.sessionId)
   }

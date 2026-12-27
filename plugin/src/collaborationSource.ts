@@ -61,13 +61,14 @@ export function readThreads(path: string, runs: string[]): Thread[] | null {
   }
 }
 
-export function restrictedBundle(bundle: LocalRunsBundle, ids: Set<string>): LocalRunsBundle {
+export function restrictedBundle(bundle: LocalRunsBundle, ids: Set<string>, retainRuns?: Set<string>): LocalRunsBundle {
   const allDispatches = bundle.allDispatches.filter((d) => ids.has(d.dispatchId))
   const taskKeys = new Set(allDispatches.map((d) => d.runId + '::' + d.taskId))
-  const relevantRuns = new Set(allDispatches.map((d) => d.runId))
+  const relevantRuns = retainRuns ?? new Set(allDispatches.map((d) => d.runId))
   const runs = new Map([...bundle.runs].filter(([id]) => relevantRuns.has(id)))
   const tasksByRun = new Map(
-    [...runs.keys()].map((id) => [id, (bundle.tasksByRun.get(id) ?? []).filter((t) => taskKeys.has(id + '::' + t.id))])
+    [...runs.keys()].map((id) => [id, (bundle.tasksByRun.get(id) ?? []).filter((t) => taskKeys.has(id + '::' + t.id) ||
+      (retainRuns && !bundle.dispatchesByTask.has(t.id) && !bundle.mixedRuns?.has(id)))])
   )
   const dispatchesByRun: LocalRunsBundle['dispatchesByRun'] = new Map()
   const dispatchesByTask: LocalRunsBundle['dispatchesByTask'] = new Map()
@@ -80,5 +81,5 @@ export function restrictedBundle(bundle: LocalRunsBundle, ids: Set<string>): Loc
       map.get(id)!.push(d)
     }
   }
-  return { ...bundle, runs, tasksByRun, dispatchesByRun, dispatchesByTask, allDispatches }
+  return { ...bundle, bySpec: undefined, runs, tasksByRun, dispatchesByRun, dispatchesByTask, allDispatches }
 }

@@ -104,7 +104,7 @@ export function buildCollaboration(input: Context) {
     )
     .sort((a, b) => (a.startTs ?? Infinity) - (b.startTs ?? Infinity) || a.dispatchId.localeCompare(b.dispatchId))
   const omitted = new Map<string, number>()
-  const mixed = new Set<string>()
+  const mixed = new Set([...runs].filter((id): id is string => !!id && !!bundle.mixedRuns?.has(id)))
   let unknown = 0
   let denominator = 0
   const dispatches = all.filter((d) => {

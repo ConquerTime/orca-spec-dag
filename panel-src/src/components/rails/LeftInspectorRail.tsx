@@ -9,6 +9,7 @@ import {
   useDashboardStore
 } from '../../store/useDashboardStore'
 import {
+  attributionText,
   categoryTip,
   fmtAbsIso,
   fmtAbsTs,
@@ -52,7 +53,7 @@ export default function LeftInspectorRail() {
       )
     }
     {
-      const det = state.taskDetailCache[`${st.runId}::${st.id}`]
+      const det = state.taskDetailCache[`${state.stepsPayload.specKey}::${st.runId}::${st.id}`]
       const stepMetrics = timeMetricsFromDetail(det)
       const preview =
         state.previewTab === 'spec'
@@ -196,6 +197,7 @@ export default function LeftInspectorRail() {
                         {d.dispatchId.slice(0, 12)}
                       </span>
                     </div>
+                    {d.attribution && <div className="prov-row">{attributionText(d.attribution)}</div>}
                     <div className="kv">
                       <div className="k">分类依据</div>
                       <div className="v" style={{ fontSize: 10.5, textAlign: 'left' }}>
@@ -293,7 +295,7 @@ export default function LeftInspectorRail() {
             entityKind={state.entityKind}
             botName={state.botName}
             projectKey={state.projectKey}
-            scope={{ kind: 'task', runId: st.runId, taskId: st.id }}
+            scope={{ kind: 'task', specKey: state.stepsPayload.specKey, runId: st.runId, taskId: st.id }}
             dispatchOptions={(det?.dispatches || []).map((d) => ({ id: d.dispatchId, label: d.dispatchId.slice(0, 10) }))}
           />
         </>
@@ -657,6 +659,15 @@ export default function LeftInspectorRail() {
               <Icon name="external-link" size={12} /> 母票{sp.parentIssueNumber ? ' #' + sp.parentIssueNumber : ''}
             </button>
           )}
+          {sp.attribution && (
+            <details>
+              <summary>派发归属 · 纳入 {sp.tokens.dispatchCountTotal} 次</summary>
+              <div>原生来源 {sp.attribution.origin} · 事项链接 {sp.attribution.link} · 派发链继承 {sp.attribution.inherited}</div>
+              {sp.attribution.run > 0 && <div>按单一需求 Run 推断 {sp.attribution.run} 次</div>}
+              <div>已排除其他事项 {sp.attribution.other} 次 · 待核实 {sp.attribution.pending} 次</div>
+              <div>按 Item 核算，子票匹配只用于展示业务去向。</div>
+            </details>
+          )}
           {(sp.currentRunId || sp.historicalRunIds.length > 0) && (
             <details>
               <summary>{sp.historicalRunIds.length + (sp.currentRunId ? 1 : 0)} 个 Run</summary>
@@ -703,7 +714,7 @@ export default function LeftInspectorRail() {
             <Icon name="layers" />
             Token 账单
           </span>
-          <small>{dash.mode === 'run' ? '单 Run' : '全部关联 Run'}</small>
+          <small>{dash.mode === 'run' ? '单 Run' : sp.attribution ? '按派发归属' : '全部关联 Run'}</small>
         </div>
         <TokenCard ledger={sp.tokens} coordApprox={sp.coordinatorApprox} coordUsage={sp.coordinatorUsage} summary />
       </section>

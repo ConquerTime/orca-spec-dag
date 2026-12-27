@@ -1,3 +1,4 @@
+import { forSpec } from './attribution.ts'
 // Requirement detail projection: interpretation-first detail page built only from
 // local dashboard / run bundle / token facts and retained analysis associations.
 // No model calls, no network requests, no raw session bodies or unfounded claims.
@@ -224,6 +225,10 @@ function buildPlainLines(opts: {
   } else if (primary) {
     lines.push(`${primary.label}暂不可用：${primary.reason || '缺少可靠时间边界'}。`)
   }
+  if (spec.attribution) {
+    const a = spec.attribution
+    lines.push(`按派发归属纳入 ${a.origin + a.link + a.inherited + a.run} 次，排除其他事项 ${a.other} 次，待核实 ${a.pending} 次。`)
+  }
   const missingParts: string[] = []
   if (usage.unknown.dispatchMissing > 0) missingParts.push(`${usage.unknown.dispatchMissing} 个派发缺少 Token 日志`)
   if (usage.unknown.dispatchSummaryOnly > 0) missingParts.push(`${usage.unknown.dispatchSummaryOnly} 个派发仅有会话汇总`)
@@ -231,7 +236,7 @@ function buildPlainLines(opts: {
   if (usage.unknown.untimedEvents > 0) missingParts.push(`${usage.unknown.untimedEvents} 条事件缺少时间`)
   if (usage.unknown.coordinatorGaps.length > 0) missingParts.push(`${usage.unknown.coordinatorGaps.length} 项协调者记录缺口`)
   lines.push(
-    `Worker 已确认 ${fmtInt(usage.known.workerTotal)} Token，协调者估算 ${fmtInt(usage.known.coordinatorTotal)} Token（单列，不计入 Worker）；${missingParts.length > 0 ? `缺口：${missingParts.join('、')}。` : '覆盖完整，未见缺口。'}`
+    `Worker 已确认 ${fmtInt(usage.known.workerTotal)} Token，协调者${usage.coordinator?.status === 'unknown' ? '用量未知' : `估算 ${fmtInt(usage.known.coordinatorTotal)} Token`}（单列，不计入 Worker）；${missingParts.length > 0 ? `缺口：${missingParts.join('、')}。` : '覆盖完整，未见缺口。'}`
   )
   const q = qualitySummary
   lines.push(
@@ -277,7 +282,7 @@ function buildRetrospective(opts: {
       ? `（仍存在缺口：缺失 ${usage.unknown.dispatchMissing} 个派发、仅汇总 ${usage.unknown.dispatchSummaryOnly} 个派发、待定 ${usage.unknown.pendingEvents} 条事件）`
       : ''
   facts.push(
-    `Worker ${fmtInt(usage.known.workerTotal)} Token；协调者估算 ${fmtInt(usage.known.coordinatorTotal)} Token（单列）；已知合计 ${fmtInt(usage.known.combinedTotal)}${gapNote}。`
+    `Worker ${fmtInt(usage.known.workerTotal)} Token；协调者${usage.coordinator?.status === 'unknown' ? '用量未知' : `估算 ${fmtInt(usage.known.coordinatorTotal)} Token`}（单列）；已知合计 ${fmtInt(usage.known.combinedTotal)}${gapNote}。`
   )
   if (q.fixes > 0 || (opts.reworkSec !== null && opts.reworkSec > 0)) {
     facts.push(
@@ -327,6 +332,7 @@ export function buildRequirementDetail(input: {
     err.code = 'scope_not_found'
     throw err
   }
+  input = { ...input, bundle: forSpec(input.bundle, spec.specKey) }
   const nowSec = Math.round(input.nowSec ?? input.dashboard.asOf ?? Math.round(Date.now() / 1000))
   const tz = resolveOverviewTimezone(input.timezone)
   const runIds = [spec.currentRunId, ...spec.historicalRunIds].filter((x): x is string => Boolean(x))
@@ -420,13 +426,14 @@ export function buildRequirementDetail(input: {
   const coordinator =
     spec.coordinatorUsage ??
     computeCoordinatorLedger(input.tokenResult, {
+      mixedRuns: input.bundle.mixedRuns,
       runIds,
       workerTotal: workerUsage.bucket.total,
       asOf: nowSec
     })
   const coordinatorTotal = coordinator?.bucket.total ?? 0
   const combinedTotal = workerUsage.bucket.total + coordinatorTotal
-  const coordinatorSharePct = combinedTotal > 0 ? round1((coordinatorTotal / combinedTotal) * 100) : null
+  const coordinatorSharePct = coordinator?.sharePct ?? null
   const coordinatorGaps = emptyCoordinatorGaps(coordinator)
   const coordinatorGapTokens = coordinatorGaps.reduce(
     (sum, g) => sum + (g.amountKnown === false ? 0 : Number.isFinite(g.tokens) ? g.tokens : 0),
@@ -562,6 +569,7 @@ export function buildRequirementDetail(input: {
       }
       return {
         dispatchId: d.dispatchId,
+        attribution: d.attribution,
         runId: d.runId,
         status: d.status,
         workload,
@@ -619,11 +627,10 @@ export function buildRequirementDetail(input: {
   const links: RequirementAnalysisLink[] = []
   for (const rec of input.analyses ?? []) {
     const scope = rec.scope
-    const linked =
-      (scope?.specKey && scope.specKey === spec.specKey) ||
-      (scope?.runId && runIdSet.has(scope.runId)) ||
-      (scope?.taskId && taskIds.has(scope.taskId)) ||
-      (scope?.dispatchId && seenDispatches.has(scope.dispatchId))
+    const linked = scope?.specKey ? scope.specKey === spec.specKey
+      : scope?.dispatchId ? seenDispatches.has(scope.dispatchId)
+      : scope?.taskId ? taskIds.has(scope.taskId)
+      : scope?.runId && runIdSet.has(scope.runId) && !input.bundle.mixedRuns?.has(scope.runId)
     if (!linked) continue
     const sessionAddress = asString(rec.sessionAddress) ?? asString(rec.fallback?.sessionAddress) ?? null
     const copyId = sessionAddress || asString(rec.analysisId) || 'unknown'

@@ -606,7 +606,7 @@ function RequirementRow({ req }: { req: OverviewRequirement }) {
         <div className="ov-req-metrics">
           <span>交付历时 <b>{req.deliveryState === 'missing' ? '未知' : fmtDurLong(req.deliverySec)}</b></span>
           <span>派发次数 <b>{req.windowDispatchCount} / {req.dispatchCount}</b></span>
-          <span>协调者估算 <b>{fmtTok(req.coordinatorTokens)}</b></span>
+          <span>协调者估算 <b>{req.mixedCoordinator && !req.coordinatorTokens ? '未知' : fmtTok(req.coordinatorTokens)}</b>{req.mixedCoordinator && '（混合 Run 未分摊）'}</span>
           <span>Worker 轮次 <b>{missing ? '未知' : req.turns}</b></span>
           <span>返工占比 <b>{req.reworkPct === null ? '—' : req.reworkPct + '%'}</b></span>
           <span>返工 Token <b>{missing ? '未知' : fmtTok(req.reworkTokens)}{!missing && req.reworkTokensPct !== null && ' · ' + req.reworkTokensPct + '%'}</b></span>

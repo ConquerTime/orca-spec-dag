@@ -560,6 +560,7 @@ export type RequirementQuality = {
 }
 
 export type OverviewRequirement = {
+  mixedCoordinator?: boolean
   specKey: string
   title: string
   shortLabel: string

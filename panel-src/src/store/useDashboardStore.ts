@@ -652,10 +652,10 @@ async function loadDashboard(forceRefresh?: boolean, options?: { skipDefaultSele
       forceRefresh: Boolean(forceRefresh)
     })
     // 导航和项目选择已有数据，总览统计可以在页面内继续加载。
-    setState({ dashboard: dash, ...(state.mode === 'overview' ? { booted: true, overviewLoading: true } : {}) })
+    setState({ dashboard: dash, taskDetailCache: {}, ...(state.mode === 'overview' ? { booted: true, overviewLoading: true } : {}) })
     reconcileSelection(false)
     if (state.booted && state.stepPaneOpen && state.selectedSpecKey && state.selectedNodeId &&
-        findNode(dash, state.selectedSpecKey, state.selectedNodeId)?.isSpecLevelSlot) {
+        findNode(dash, state.selectedSpecKey, state.selectedNodeId)) {
       void loadSteps(true)
     }
     // Only pick a default when there is no requested target at all. An invalid
@@ -1175,7 +1175,11 @@ async function loadSteps(background = false): Promise<void> {
     })
     if (!current()) return
     setState({ stepsPayload: payload })
-    if (background) reconcileSelection(true)
+    if (background) {
+      reconcileSelection(true)
+      const step = payload.nodes.find(n => n.id === state.selectedStepId)
+      if (state.selectedKind === 'step' && step) void selectStep(step.runId, step.id)
+    }
   } catch {
     if (!current()) return
     setState({
@@ -1378,7 +1382,8 @@ async function selectSubTask(specKey: string, nodeId: string): Promise<void> {
 }
 
 async function selectStep(runId: string, taskId: string): Promise<void> {
-  const key = `${runId}::${taskId}`
+  const specKey = state.stepsPayload?.specKey
+  const key = `${specKey}::${runId}::${taskId}`
   const alreadyLoading = state.loadingDetailKey === key
   setState({
     selectedKind: 'step',
@@ -1388,7 +1393,7 @@ async function selectStep(runId: string, taskId: string): Promise<void> {
   if (state.taskDetailCache[key] || alreadyLoading) return
   setState({ loadingDetailKey: key })
   try {
-    const detail = await rpc('task.detail', { runId, taskId })
+    const detail = await rpc('task.detail', { runId, taskId, specKey, ...getEntityParams() })
     if (detail) {
       setState((s) => ({ taskDetailCache: { ...s.taskDetailCache, [key]: detail } }))
     }
@@ -2259,6 +2264,7 @@ export const dashboardActions = {
       if (st) {
         dashboardActions.openAnalysis({
           kind: 'task',
+          specKey: state.stepsPayload.specKey,
           runId: st.runId,
           taskId: st.id,
           ...getEntityParams(),

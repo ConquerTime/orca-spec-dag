@@ -364,6 +364,7 @@ export type CoordinatorApproxSummary = {
 }
 
 export type CoordinatorGapReason =
+  | 'mixed_items'
   | 'missing_start'
   | 'missing_end'
   | 'missing_source'
@@ -425,7 +426,17 @@ export type FoldMeta = {
   pendingQueueIds: string[]
 }
 
+export type DispatchAttribution = {
+  item: number | null
+  basis: 'origin' | 'link' | 'inherited' | 'run' | 'conflict' | 'unknown'
+  issue: number | null
+  inferredIssue?: number
+  pr: number | null
+}
+export type ItemCoverage = Record<'origin' | 'link' | 'inherited' | 'run' | 'other' | 'pending', number>
+
 export type SpecSwimlane = {
+  attribution?: ItemCoverage
   specKey: string
   title: string
   shortLabel: string
@@ -574,6 +585,7 @@ export type SpecStepsPayload = {
 }
 
 export type TaskDetailDispatch = {
+  attribution?: DispatchAttribution
   dispatchId: string
   status: string
   provider: string
@@ -780,6 +792,9 @@ export type SpecStepsInput = {
 }
 
 export type TaskDetailInput = {
+  specKey?: string | null
+  botName?: string
+  projectKey?: string
   runId: string
   taskId: string
 }

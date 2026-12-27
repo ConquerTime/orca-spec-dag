@@ -1,3 +1,4 @@
+import { forSpec } from './attribution.ts'
 // Worker-side comparison request input builder: turns dashboard/bundle/token context into the
 // frozen task/dispatch/quality snapshot used by buildComparison (shared by Worker requests).
 
@@ -22,12 +23,13 @@ export function buildComparisonTaskInputs(opts: {
   ghGraph: GhRepoGraph | null
   settings: PluginSettings
 }): ComparisonTaskInputsResult {
-  const { dashboard, bundle, tokenResult, ghGraph, settings } = opts
+  const { dashboard, tokenResult, ghGraph, settings } = opts
   const reworkRegex = compileReworkRegex(settings.reworkPattern)
   const tasks: ComparisonTaskInput[] = []
   const seenTasks = new Set<string>()
   const scopeSessionIds = new Set<string>()
   for (const spec of dashboard.specs) {
+    const bundle = forSpec(opts.bundle, spec.specKey)
     const runIds = [spec.currentRunId, ...spec.historicalRunIds].filter((x): x is string => Boolean(x))
     const specTasks = runIds.flatMap((rid) => bundle.tasksByRun.get(rid) ?? [])
     const qualityByTask = projectTaskQuality({
@@ -44,7 +46,7 @@ export function buildComparisonTaskInputs(opts: {
         const taskKey = `${rid}::${task.id}`
         if (seenTasks.has(taskKey)) continue
         seenTasks.add(taskKey)
-        const ds = (bundle.dispatchesByTask.get(task.id) ?? []).filter(
+        const ds = (opts.bundle.dispatchesByTask.get(task.id) ?? []).filter(
           (d) => Boolean(d.dispatchId) && (!d.runId || d.runId === rid)
         )
         const turnsByDispatch = new Map<string, number>()

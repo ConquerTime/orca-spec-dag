@@ -34,6 +34,11 @@ export function buildAnalysisSummaryText(input: {
   const { meta, summary, tasks, selection } = input
   const lines: string[] = []
   lines.push(`【分析范围】${sanitizeText(meta.scope.label, 160)}（${meta.scope.kind}）`)
+  const a = summary.itemAttribution
+  if (a) lines.push(`【派发归属】原生 ${a.origin}，事项链接 ${a.link}，继承 ${a.inherited}，推断 ${a.run}。排除其他事项 ${a.other}，待核实 ${a.pending}。`)
+  if (summary.coordinator?.gaps.some(g => g.reason === 'mixed_items')) {
+    lines.push('混合 Run 的协调者用量无法分摊，仅列可确认部分。')
+  }
   const included = Array.isArray(meta.scope.included) ? meta.scope.included : []
   if (meta.scope.kind === 'project' || included.length > 0) {
     const reqs = included.filter((o) => o.kind === 'requirement')
@@ -59,7 +64,7 @@ export function buildAnalysisSummaryText(input: {
     `【并行】活跃执行 ${fmtDuration(summary.execution.activeSec)} · 累计派发 ${fmtDuration(summary.execution.dispatchSumSec)} · 平均并行度 ${summary.execution.avgParallelism ?? '—'} · 峰值 ${summary.execution.dispatchPeak}`
   )
   lines.push(
-    `【用量】Worker ${fmtTokens(summary.tokens.workerTotal)} Token · 协调者估算 ${fmtTokens(summary.tokens.coordinatorTotal)} Token · 合计 ${fmtTokens(summary.tokens.combinedTotal)} Token（不含缓存读取 ${fmtTokens(summary.tokens.nonCache)}，命中率 ${summary.tokens.cacheHitRate}%）`
+    `【用量】Worker ${fmtTokens(summary.tokens.workerTotal)} Token · ${summary.coordinator?.status === 'unknown' ? '协调者用量未知' : `协调者估算 ${fmtTokens(summary.tokens.coordinatorTotal)} Token`} · 合计 ${fmtTokens(summary.tokens.combinedTotal)} Token（不含缓存读取 ${fmtTokens(summary.tokens.nonCache)}，命中率 ${summary.tokens.cacheHitRate}%）`
   )
   lines.push(
     `【返工】Token ${fmtTokens(summary.tokens.reworkTokens)}（${summary.tokens.reworkTokensPct === null ? '—' : `${summary.tokens.reworkTokensPct}%`}）· 耗时 ${fmtDuration(summary.execution.reworkSec)}（${summary.execution.reworkPct === null ? '—' : `${summary.execution.reworkPct}%`}）`

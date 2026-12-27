@@ -244,6 +244,17 @@ test('worker project view: projects.list groups, project specs/inference, commun
     })
     assert.ok(steps.nodes.length >= 1)
 
+    const mixed = new sqlite.DatabaseSync(join(orcaDir, 'orchestration.db'))
+    mixed.exec(`
+      ALTER TABLE dispatch_contexts ADD COLUMN origin_ref TEXT;
+      UPDATE dispatch_contexts SET origin_ref='bot-item:outside' WHERE id='ctx_p1';
+    `)
+    mixed.close()
+    const filtered = await worker.request('dashboard.load', {
+      mode: 'spec', entityKind: 'project', projectKey: 'repo1', forceRefresh: true
+    })
+    assert.equal(filtered.specs.find(s => s.specKey === epic!.specKey)?.tokens.dispatchCountTotal ?? 0, 0)
+    assert.equal(filtered.specs.find(s => s.specKey === 'acme/proj#101')?.tokens.dispatchCountTotal, 1)
     await worker.deactivate()
   } finally {
     rmSync(root, { recursive: true, force: true })

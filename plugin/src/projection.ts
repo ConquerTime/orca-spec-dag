@@ -1,3 +1,4 @@
+import { businessIssue, forSpec } from './attribution.ts'
 // Pure, deterministic fusion projection engine for orca-spec-dag.
 // Handles Kahn topological layering with cycle breaking, field sovereignty,
 // cross-Run deduplicated Token ledgers, large-Spec auto-folding, and manager alerts.
@@ -429,61 +430,7 @@ export function classifyStep(opts: {
   }
 }
 
-export function matchTaskToSubIssues(
-  task: LocalTaskRecord,
-  dispatches: LocalDispatchRecord[],
-  subIssueNums: Set<number>,
-  prToSubIssues: Map<number, number[]>,
-  parentIssueNumber: number | null
-): number[] {
-  if (subIssueNums.size === 0) return []
-  const matched = new Set<number>()
-
-  // 1. Explicit #N in task title or specHint (ignoring parent issue number)
-  for (const m of task.title.matchAll(/#(\d{1,6})\b/g)) {
-    const n = Number(m[1])
-    if (n !== parentIssueNumber && subIssueNums.has(n)) matched.add(n)
-  }
-  if (matched.size > 0) return [...matched]
-
-  // 2. Leading bare issue numbers in task title, e.g. "286+287 · ..." or "338 · ..."
-  const lead = /^\s*(\d{1,6}(?:\s*[+/&,、]\s*\d{1,6})*)\s*[·:\-—]/.exec(task.title)
-  if (lead) {
-    for (const part of lead[1].split(/[+/&,、]/)) {
-      const n = Number(part.trim())
-      if (n !== parentIssueNumber && subIssueNums.has(n)) matched.add(n)
-    }
-  }
-  if (matched.size > 0) return [...matched]
-
-  // 3. Explicit #N inside specHint
-  for (const m of task.specHint.slice(0, 400).matchAll(/#(\d{1,6})\b/g)) {
-    const n = Number(m[1])
-    if (n !== parentIssueNumber && subIssueNums.has(n)) matched.add(n)
-  }
-  if (matched.size > 0) return [...matched]
-
-  // 4. Reverse lookup from PR numbers referenced in title/spec/result
-  for (const prNum of task.resultPrNumbers) {
-    const targets = prToSubIssues.get(prNum)
-    if (targets) {
-      for (const n of targets) {
-        if (n !== parentIssueNumber && subIssueNums.has(n)) matched.add(n)
-      }
-    }
-  }
-  if (matched.size > 0) return [...matched]
-
-  // 5. Worktree name token
-  for (const d of dispatches) {
-    if (!d.worktreeName) continue
-    for (const m of d.worktreeName.matchAll(/(?:^|[\/_-])(\d{2,6})(?=$|[\/_-])/g)) {
-      const n = Number(m[1])
-      if (n !== parentIssueNumber && subIssueNums.has(n)) matched.add(n)
-    }
-  }
-  return [...matched]
-}
+export const matchTaskToSubIssues = businessIssue
 
 export type AdjudicationInput = {
   githubState: 'OPEN' | 'CLOSED' | null
@@ -825,7 +772,7 @@ export function buildManagerAlerts(opts: {
   // P0: failed tasks in current runs
   for (const spec of opts.specs) {
     if (!spec.currentRunId) continue
-    for (const t of opts.bundle.tasksByRun.get(spec.currentRunId) ?? []) {
+    for (const t of forSpec(opts.bundle, spec.specKey).tasksByRun.get(spec.currentRunId) ?? []) {
       if (t.status !== 'failed') continue
       const anchor = spec.parentIssueNumber ? `#${spec.parentIssueNumber}` : spec.shortLabel.slice(0, 8)
       const taskNode = spec.nodes.find((n) => n.id === t.id || n.taskIds?.includes(t.id))
@@ -908,7 +855,7 @@ export function buildManagerAlerts(opts: {
   // P1.3: dangling ready tasks (@accept or ready > 30min) in current Run
   for (const spec of opts.specs) {
     if (!spec.currentRunId) continue
-    for (const t of opts.bundle.tasksByRun.get(spec.currentRunId) ?? []) {
+    for (const t of forSpec(opts.bundle, spec.specKey).tasksByRun.get(spec.currentRunId) ?? []) {
       if (t.status !== 'ready') continue
       const isAccept = /@accept|验收|人工/i.test(t.title)
       const createdMs = t.createdAt ? Date.parse(t.createdAt.replace(' ', 'T') + (t.createdAt.includes('Z') ? '' : 'Z')) : NaN
@@ -1043,7 +990,9 @@ function buildDashboardSummary(opts: {
     if (c.status === 'waiting' || c.question || c.waitText) waitingHumanCount++
   }
 
-  const currentRunIds = new Set(opts.specs.map((s) => s.currentRunId).filter((x): x is string => Boolean(x)))
+  const currentDispatches = new Set(opts.specs.flatMap(s => s.currentRunId
+    ? (forSpec(opts.bundle, s.specKey).dispatchesByRun.get(s.currentRunId) ?? []).map(d => d.dispatchId)
+    : []))
   const seenDisp = new Set<string>()
   let currentRunTokens = 0
   let historicalTotalTokens = 0
@@ -1063,7 +1012,7 @@ function buildDashboardSummary(opts: {
     historicalTotalTokens += m.usage.total
     nonCacheTokens += m.usage.nonCache
     workerTurns += m.usage.turns
-    if (currentRunIds.has(d.runId)) currentRunTokens += m.usage.total
+    if (currentDispatches.has(d.dispatchId)) currentRunTokens += m.usage.total
     const workload = opts.dispatchWorkloads.get(d.dispatchId) ?? 'unknown'
     if (workload === 'rework') reworkTokens += m.usage.total
     else if (workload === 'quality') reviewTokens += m.usage.total
@@ -1151,35 +1100,51 @@ export function projectSpecDashboard(opts: {
     }
   }
 
-  // Classify every task across involved runs once
   const globalDispatchWorkloads = new Map<string, DispatchWorkload>()
   const globalReworkTaskKeys = new Set<string>()
-  let globalTotalTaskKeys = 0
-  const taskClassMap = new Map<string, ReturnType<typeof classifyStep>>()
-  const taskMaxTurns = new Map<string, number>()
+  const globalTaskKeys = new Set<string>()
+  const swimlanes: SpecSwimlane[] = []
+  const crossSpecEdges: CrossSpecEdge[] = []
+  const crossOutByPeerKey = new Map<string, CrossSpecLink[]>()
 
-  const countWorkload = (tasks: LocalTaskRecord[], workload: DispatchWorkload): number => {
-    const seen = new Set<string>()
-    let n = 0
-    for (const t of tasks) {
-      const cls = taskClassMap.get(t.id)
-      if (!cls) continue
-      for (const c of cls.dispatchClasses) {
-        if (c.workload !== workload) continue
-        if (c.dispatchId) {
-          if (seen.has(c.dispatchId)) continue
-          seen.add(c.dispatchId)
-        }
-        n++
-      }
+  opts.specs.forEach((sp, specIdx) => {
+    const color = SPEC_COLORS[specIdx % SPEC_COLORS.length]
+    const parentGraph =
+      sp.parentIssueNumber !== null && opts.ghGraph
+        ? (opts.ghGraph.parents[String(sp.parentIssueNumber)] ?? null)
+        : null
+
+    const bundle = forSpec(opts.bundle, sp.specKey)
+    const currentRunTasks = sp.currentRunId ? (bundle.tasksByRun.get(sp.currentRunId) ?? []) : []
+    const historyRunTasks: LocalTaskRecord[] = []
+    for (const hrid of sp.historicalRunIds) {
+      historyRunTasks.push(...(bundle.tasksByRun.get(hrid) ?? []))
     }
-    return n
-  }
+    const allSpecTasks = [...currentRunTasks, ...historyRunTasks]
+    const taskClassMap = new Map<string, ReturnType<typeof classifyStep>>()
+    const taskMaxTurns = new Map<string, number>()
 
-  for (const [, tasks] of opts.bundle.tasksByRun) {
-    for (const t of tasks) {
-      globalTotalTaskKeys++
-      const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+    const countWorkload = (tasks: LocalTaskRecord[], workload: DispatchWorkload): number => {
+      const seen = new Set<string>()
+      let n = 0
+      for (const t of tasks) {
+        const cls = taskClassMap.get(t.id)
+        if (!cls) continue
+        for (const c of cls.dispatchClasses) {
+          if (c.workload !== workload) continue
+          if (c.dispatchId) {
+            if (seen.has(c.dispatchId)) continue
+            seen.add(c.dispatchId)
+          }
+          n++
+        }
+      }
+      return n
+    }
+
+    for (const t of allSpecTasks) {
+      globalTaskKeys.add(`${t.runId}:${t.id}`)
+      const ds = bundle.dispatchesByTask.get(t.id) ?? []
       const turnsByDispatch = new Map<string, number>()
       let turns = 0
       for (const d of ds) {
@@ -1205,30 +1170,11 @@ export function projectSpecDashboard(opts: {
       }
       if (cls.isRework) globalReworkTaskKeys.add(`${t.runId}:${t.id}`)
     }
-  }
 
-  const swimlanes: SpecSwimlane[] = []
-  const crossSpecEdges: CrossSpecEdge[] = []
-  const crossOutByPeerKey = new Map<string, CrossSpecLink[]>()
-
-  opts.specs.forEach((sp, specIdx) => {
-    const color = SPEC_COLORS[specIdx % SPEC_COLORS.length]
-    const parentGraph =
-      sp.parentIssueNumber !== null && opts.ghGraph
-        ? (opts.ghGraph.parents[String(sp.parentIssueNumber)] ?? null)
-        : null
-
-    const currentRunTasks = sp.currentRunId ? (opts.bundle.tasksByRun.get(sp.currentRunId) ?? []) : []
-    const historyRunTasks: LocalTaskRecord[] = []
-    for (const hrid of sp.historicalRunIds) {
-      historyRunTasks.push(...(opts.bundle.tasksByRun.get(hrid) ?? []))
-    }
-    const allSpecTasks = [...currentRunTasks, ...historyRunTasks]
-
-    const currentRunDispatches = sp.currentRunId ? (opts.bundle.dispatchesByRun.get(sp.currentRunId) ?? []) : []
+    const currentRunDispatches = sp.currentRunId ? (bundle.dispatchesByRun.get(sp.currentRunId) ?? []) : []
     const allSpecDispatches: LocalDispatchRecord[] = [...currentRunDispatches]
     for (const hrid of sp.historicalRunIds) {
-      allSpecDispatches.push(...(opts.bundle.dispatchesByRun.get(hrid) ?? []))
+      allSpecDispatches.push(...(bundle.dispatchesByRun.get(hrid) ?? []))
     }
 
     const nodes: SubTaskNode[] = []
@@ -1253,7 +1199,7 @@ export function projectSpecDashboard(opts: {
       const specLevelHistTasks: LocalTaskRecord[] = []
 
       for (const t of currentRunTasks) {
-        const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+        const ds = bundle.dispatchesByTask.get(t.id) ?? []
         const hits = matchTaskToSubIssues(t, ds, subIssueNums, prToSubIssues, sp.parentIssueNumber)
         if (hits.length === 0) specLevelCurTasks.push(t)
         else {
@@ -1265,7 +1211,7 @@ export function projectSpecDashboard(opts: {
         }
       }
       for (const t of historyRunTasks) {
-        const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
+        const ds = bundle.dispatchesByTask.get(t.id) ?? []
         const hits = matchTaskToSubIssues(t, ds, subIssueNums, prToSubIssues, sp.parentIssueNumber)
         if (hits.length === 0) specLevelHistTasks.push(t)
         else {
@@ -1288,12 +1234,12 @@ export function projectSpecDashboard(opts: {
         const allTs = [...curTs, ...histTs]
 
         const curDs: LocalDispatchRecord[] = []
-        for (const t of curTs) curDs.push(...(opts.bundle.dispatchesByTask.get(t.id) ?? []))
+        for (const t of curTs) curDs.push(...(bundle.dispatchesByTask.get(t.id) ?? []))
         const allDs: LocalDispatchRecord[] = [...curDs]
-        for (const t of histTs) allDs.push(...(opts.bundle.dispatchesByTask.get(t.id) ?? []))
+        for (const t of histTs) allDs.push(...(bundle.dispatchesByTask.get(t.id) ?? []))
 
         const prs = sub.linkedPrs.map((p) => buildPrSummary(p, opts.localHeadShas))
-        const hostMatch = matchWorkspaceAndAgent(prs, allDs, opts.host, opts.bundle.boundTerminalByDispatch)
+        const hostMatch = matchWorkspaceAndAgent(prs, allDs, opts.host, bundle.boundTerminalByDispatch)
 
         const intraDeps: string[] = []
         const crossDepsIn: CrossSpecLink[] = []
@@ -1427,11 +1373,11 @@ export function projectSpecDashboard(opts: {
       // Optional Spec-level integration slot when unmapped Run tasks exist
       if (specLevelCurTasks.length > 0 || specLevelHistTasks.length > 0) {
         const slotCurDs: LocalDispatchRecord[] = []
-        for (const t of specLevelCurTasks) slotCurDs.push(...(opts.bundle.dispatchesByTask.get(t.id) ?? []))
+        for (const t of specLevelCurTasks) slotCurDs.push(...(bundle.dispatchesByTask.get(t.id) ?? []))
         const slotAllDs = [...slotCurDs]
-        for (const t of specLevelHistTasks) slotAllDs.push(...(opts.bundle.dispatchesByTask.get(t.id) ?? []))
+        for (const t of specLevelHistTasks) slotAllDs.push(...(bundle.dispatchesByTask.get(t.id) ?? []))
         const allSlotTs = [...specLevelCurTasks, ...specLevelHistTasks]
-        const hostMatch = matchWorkspaceAndAgent([], slotAllDs, opts.host, opts.bundle.boundTerminalByDispatch)
+        const hostMatch = matchWorkspaceAndAgent([], slotAllDs, opts.host, bundle.boundTerminalByDispatch)
         const reworkCount = countWorkload(allSlotTs, 'rework')
         const pendingCount = countWorkload(allSlotTs, 'unknown')
         const maxTurns = Math.max(0, ...allSlotTs.map((t) => taskMaxTurns.get(t.id) ?? 0))
@@ -1490,8 +1436,8 @@ export function projectSpecDashboard(opts: {
       const sourceTasks = currentRunTasks.length > 0 ? currentRunTasks : historyRunTasks
       const idSet = new Set(sourceTasks.map((t) => t.id))
       for (const t of sourceTasks) {
-        const ds = opts.bundle.dispatchesByTask.get(t.id) ?? []
-        const hostMatch = matchWorkspaceAndAgent([], ds, opts.host, opts.bundle.boundTerminalByDispatch)
+        const ds = bundle.dispatchesByTask.get(t.id) ?? []
+        const hostMatch = matchWorkspaceAndAgent([], ds, opts.host, bundle.boundTerminalByDispatch)
         const cls = taskClassMap.get(t.id)
         const turns = taskMaxTurns.get(t.id) ?? 0
         const deps = t.deps.filter((d) => idSet.has(d))
@@ -1568,13 +1514,14 @@ export function projectSpecDashboard(opts: {
     const specRunIds = [sp.currentRunId, ...sp.historicalRunIds].filter((x): x is string => Boolean(x))
     const coordinatorUsage = computeCoordinatorLedger(opts.tokenResult, {
       runIds: specRunIds,
+      mixedRuns: bundle.mixedRuns,
       workerTotal: specLedger.historicalTotal.total,
       asOf: nowSec
     })
 
     let coordinatorApprox: CoordinatorApproxSummary | null = null
-    if (sp.currentRunId) {
-      const r = opts.bundle.runs.get(sp.currentRunId)
+    if (sp.currentRunId && !bundle.mixedRuns?.has(sp.currentRunId)) {
+      const r = bundle.runs.get(sp.currentRunId)
       if (r?.coordinatorSessionId) {
         const cm = opts.tokenResult.byCoordinatorSessionRun.get(`${r.id}:${r.coordinatorSessionId}`)
         if (cm) {
@@ -1593,7 +1540,7 @@ export function projectSpecDashboard(opts: {
     const durationMetrics = computeRequirementDurations({
       scope: 'requirement',
       evidence: sp.timeEvidence,
-      runCreatedAts: specRunIds.map((rid) => opts.bundle.runs.get(rid)?.createdAt ?? null),
+      runCreatedAts: specRunIds.map((rid) => bundle.runs.get(rid)?.createdAt ?? null),
       taskCompletedAts: allSpecTasks.map((t) => t.completedAt),
       dispatches: allSpecDispatches.map((d) => {
         const workload = globalDispatchWorkloads.get(d.dispatchId) ?? 'unknown'
@@ -1603,6 +1550,7 @@ export function projectSpecDashboard(opts: {
     })
 
     swimlanes.push({
+      attribution: bundle.coverage,
       specKey: sp.specKey,
       title: displayTitle,
       shortLabel: shortSpecTitle(displayTitle, sp.parentIssueNumber),
@@ -1661,7 +1609,7 @@ export function projectSpecDashboard(opts: {
     tokenResult: opts.tokenResult,
     dispatchWorkloads: globalDispatchWorkloads,
     reworkTaskKeys: globalReworkTaskKeys,
-    totalTaskKeys: globalTotalTaskKeys,
+    totalTaskKeys: globalTaskKeys.size,
     nowSec
   })
 
@@ -1922,6 +1870,7 @@ export function projectSpecSteps(opts: {
   host: HostSnapshot
   settings: PluginSettings
 }): SpecStepsPayload {
+  opts = { ...opts, bundle: forSpec(opts.bundle, opts.specKey) }
   const reworkRegex = compileReworkRegex(opts.settings.reworkPattern)
   const slot = opts.slotTaskIds
   const belongs = (task: LocalTaskRecord) => !slot || slot.has(task.id)
@@ -2138,6 +2087,7 @@ export function computeSyncPatch(
   for (const s of next.specs) {
     const before = prevSpecs.get(s.specKey)
     if (!before || before.nodes.length !== s.nodes.length || before.currentRunId !== s.currentRunId ||
+        JSON.stringify(before.attribution) !== JSON.stringify(s.attribution) ||
         JSON.stringify(before.historicalRunIds) !== JSON.stringify(s.historicalRunIds)) {
       return { rev, freshness: next.freshness, reloadRequired: true }
     }

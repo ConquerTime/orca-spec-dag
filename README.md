@@ -22,6 +22,7 @@ plugin/                        # 可直接被 Orca 加载的插件目录
 ├── src/
 │   ├── protocol.ts            # 前后端共享 TypeScript 契约（IPC 类型）
 │   ├── discovery.ts           # Bot / Item / Repo / Agent / Worktree 自动发现与 Spec 分流
+│   ├── attribution.ts         # 派发来源、混合 Run 隔离与业务子票匹配
 │   ├── sessions.ts            # 会话归属判定、项目会话 Spec 推断、Bot 会话补挂
 │   ├── githubSync.ts          # 慢轨：gh api graphql 批量拉取、分页、缓存与离线降级
 │   ├── localOrchestration.ts  # 快轨：只读 orchestration.db + WAL watcher + Host API 聚合
@@ -87,6 +88,7 @@ flowchart LR
   - 文本引用经 GitHub GraphQL 校验存在性并归一到根母票；GitHub 不可用时仅采用显式标记与 `linkedIssue`。
   - 有 `linkedIssue` 但尚无 Run 的 worktree 会话生成「待拆解」Spec；其余活跃或 24 小时内结束的无 Run 会话展示为「沟通中」轻量列表（最多 20 条，不进入 DAG / 时间轴 / Token 账单）。
 - **Bot 视图**：Bot Item 仍是 Spec 主账本；Bot 普通会话的 Run 命中已校验母票时，补挂到已有 Spec 或新建 Bot 会话 Spec；无母票的临时 Run 仅进入底层 Run 视角，避免污染主视图。
+- **需求统计范围**按派发确定。Bot 视图按原生 Item 来源、事项链接和可验证的派发链归集。已关闭事项参与核对，不重新出现在活跃列表。单独打开 Run 仍能看到整轮。需求侧栏展开「派发归属」可核对纳入、排除及待核实数量，具体派发可查看来源依据和业务票线索。详见[统计口径](docs/METRICS.md)。
 - **Token 归因**：项目会话与 Bot 会话的协调者窗口、Worker Dispatch 统一复用现有 `sessionId + 时间窗` 去重链路，不新增口径。
 
 四端 Token 归因链路：`dispatch_contexts.assignee_orca_session_id` → `agent_session_records.providerHandleChain` → 四端真实日志文件；按 `message.id` / `total_token_usage` 签名 / `step_index` / `message.usage` 去重，并严格区分 5 级归因口径。
