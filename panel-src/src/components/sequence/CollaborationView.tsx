@@ -3,6 +3,7 @@ import type { CollaborationSummary, FindingBrief, SnapshotMeta, TimelineRange } 
 import { rpc } from '../../bridge/orcaBridge'
 import { dashboardActions as actions, getEntityParams, useDashboardStore } from '../../store/useDashboardStore'
 import { fmtDurLong, fmtTok } from '../../lib/format'
+import { Icon } from '../icons/Icon'
 import CollaborationReplay from './CollaborationReplay'
 import SequenceView from './SequenceView'
 import OverviewComparisonSection from '../overview/OverviewComparisonSection'
@@ -109,30 +110,184 @@ export function CollaborationHint({ narrow = false }: { narrow?: boolean }) {
 
 function Coverage({ s }: { s: CollaborationSummary }) {
   const { metrics: m, usage: u, quality: q, questions } = s
+  const { dispatchTotal, dispatchWithEvents, dispatchMissing, dispatchSummaryOnly } = u.coverage
+  const known = u.status !== 'unknown'
+  const tokens = known ? u.bucket : null
+  const period = s.start === null ? '截至 ' + stamp(s.end) : stamp(s.start) + ' – ' + stamp(s.end)
+  const duration = (sec: number | null) =>
+    sec === null
+      ? '未知'
+      : fmtDurLong(sec).replace('d', '天').replace('h', '小时').replace('m', '分').replace('s', '秒')
+  const amount = (n: number | null) => (n === null ? '未知' : fmtTok(n))
+  const alerts = [
+    s.omitted.length && `未纳入 ${s.omitted.length} 个 Run`,
+    s.unknown && `${s.unknown} 次归属待定`,
+    dispatchMissing && `${dispatchMissing} 次用量缺失`,
+    !known && !dispatchMissing && '用量未知',
+    s.undated && `${s.undated} 次时间异常`
+  ].filter(Boolean)
+  const parts = [
+    ['新增输入', tokens?.input],
+    ['输出', tokens?.output],
+    ['缓存读取', tokens?.cacheRead],
+    ['缓存写入', tokens?.cacheWrite]
+  ] as const
+
   return (
     <details className="co-coverage">
       <summary>
-        范围与投入　{s.requirements} 个需求 · {s.runs} 个 Run · {s.included}
-        {s.denominator === null ? '' : ' / ' + s.denominator} 次新派发
+        <strong>范围与投入</strong>
         <span>
-          {s.omitted.length ? '未纳入 ' + s.omitted.length + ' 个 Run　' : ''}
-          {s.unknown ? '归属待定 ' + s.unknown + ' 次　' : ''}
-          {s.usage.coverage.dispatchMissing ? '缺用量 ' + s.usage.coverage.dispatchMissing + ' 次　' : ''}查看口径
+          {s.requirements} 个需求 · {s.runs} 个 Run · {s.included}
+          {s.denominator === null ? '' : ' / ' + s.denominator} 次新派发
+        </span>
+        {alerts.length > 0 && (
+          <span className="cv-alert">
+            <Icon name="alert-triangle" size={13} />
+            {alerts.join(' · ')}
+          </span>
+        )}
+        <span className="cv-toggle">
+          <span>展开</span>
+          <span>收起</span>
+          <Icon name="chevron-down" size={14} />
         </span>
       </summary>
-      <div>
-        <p>
-          统计时段　{!s.start ? '全部' : stamp(s.start)} 至 {stamp(s.end)}（不含终点） · {s.timezone} · {s.rules} ·{' '}
-          {s.version.slice(-8)}
-        </p>
-        <p>
-          归属　{s.links} 条需求关联，按 Run 去重。{s.denominator === null ? '未计算项目总量。' : ''}时间异常或缺失{' '}
-          {s.undated} 次，混合 Run {s.mixed} 个，断链 {s.broken} 条，已取消 {s.cancelled} 次，显式失败重试 {s.retries}{' '}
-          次。
-        </p>
+      <div className="cv-sheet">
+        <div className="cv-metrics">
+          <section>
+            <h3>
+              <Icon name="clock" />
+              执行跨度 <strong>{duration(m.totalSec)}</strong>
+            </h3>
+            <div className="cv-track" aria-hidden="true">
+              {m.totalSec !== null && m.totalSec > 0 && m.activeSec !== null && m.waitSec !== null && (
+                <>
+                  <i style={{ flex: m.activeSec }} />
+                  <i style={{ flex: m.waitSec }} />
+                </>
+              )}
+            </div>
+            <dl>
+              <div>
+                <dt>活跃时间</dt>
+                <dd>{duration(m.activeSec)}</dd>
+              </div>
+              <div>
+                <dt>派发空窗</dt>
+                <dd>{duration(m.waitSec)}</dd>
+              </div>
+              <div>
+                <dt>单路运行</dt>
+                <dd>{duration(m.activeSec === null ? null : s.totalSolo)}</dd>
+              </div>
+              <div>
+                <dt>并发峰值</dt>
+                <dd>{m.unknown ? '未知' : m.dispatchPeak + ' 路'}</dd>
+              </div>
+              <div>
+                <dt>累计派发</dt>
+                <dd>{duration(m.dispatchSumSec)}</dd>
+              </div>
+              <div>
+                <dt>修复占比</dt>
+                <dd>{m.reworkPct === null ? '未知' : m.reworkPct + '%'}</dd>
+              </div>
+            </dl>
+          </section>
+          <section>
+            <h3>
+              <Icon name="layers" />
+              Worker 已知用量{' '}
+              <strong title={tokens?.total.toLocaleString()}>
+                {amount(tokens?.total ?? null)}
+                {known && <small> Token</small>}
+              </strong>
+            </h3>
+            <div className="cv-track" aria-hidden="true">
+              {tokens && tokens.total > 0 && parts.map(([name, n]) => <i key={name} style={{ flex: n }} />)}
+            </div>
+            <dl>
+              {parts.map(([name, n]) => (
+                <div key={name}>
+                  <dt>{name}</dt>
+                  <dd title={n?.toLocaleString()}>{amount(n ?? null)}</dd>
+                </div>
+              ))}
+              <div>
+                <dt>待归属</dt>
+                <dd title={u.pending.total.toLocaleString()}>{amount(u.pending.total)}</dd>
+              </div>
+              <div>
+                <dt>协调者估算</dt>
+                <dd title={s.coordinator?.toLocaleString()}>{amount(s.coordinator)}</dd>
+              </div>
+            </dl>
+          </section>
+        </div>
+        <div className="cv-checks">
+          <span>
+            用量明细{' '}
+            <b>
+              {dispatchWithEvents} / {dispatchTotal}
+            </b>{' '}
+            次
+          </span>
+          <span>
+            首轮可核实{' '}
+            <b>
+              {q.known} / {q.total}
+            </b>{' '}
+            项
+            {q.known > 0 && (
+              <>
+                ，一次通过 <b>{q.passed}</b> 项
+              </>
+            )}
+          </span>
+          {questions ? (
+            <span>
+              正式提问　已答 <b>{questions.answered}</b>　待答 <b>{questions.pending}</b>
+              {questions.closed > 0 && (
+                <>
+                  　关闭未答 <b>{questions.closed}</b>
+                </>
+              )}
+            </span>
+          ) : (
+            <span>正式提问数据不可用</span>
+          )}
+        </div>
+        <details className="cv-notes">
+          <summary>
+            <span>
+              {period} · {s.timezone}
+            </span>
+            <b>
+              统计口径与来源 <Icon name="chevron-down" size={13} />
+            </b>
+          </summary>
+          <p>
+            统计时段不含终点。{s.links} 条需求关联按 Run 去重。{s.denominator === null && '未计算项目总量。'}
+          </p>
+          <p>
+            时间异常或缺失 {s.undated} 次，混合 Run {s.mixed} 个，断链 {s.broken} 条，已取消 {s.cancelled}{' '}
+            次，显式失败重试 {s.retries} 次。
+          </p>
+          <p>
+            活跃时间合并重叠派发，累计派发逐次相加。单路运行指同一时刻只有一次派发。修复占比按修复派发占活跃时间的比例计算，含规则识别。实际活动需核对工具和模型记录。
+          </p>
+          <p>
+            Worker 已知用量不含待归属和协调者估算。仅有摘要 {dispatchSummaryOnly} 次，缺记录 {dispatchMissing} 次。
+            {s.dataAt ? '采集于 ' + stamp(Date.parse(s.dataAt) / 1000) : '未获取用量摘要'}。
+          </p>
+          <p>
+            {s.rules} · 诊断版本 {s.version.slice(-8)}
+          </p>
+        </details>
         {s.omitted.length > 0 && (
-          <details>
-            <summary>未关联的 Run</summary>
+          <details className="cv-omitted">
+            <summary>未关联的 Run（{s.omitted.length}）</summary>
             {s.omitted.map((r) => (
               <p key={r.id}>
                 {r.id}　{r.count} 次
@@ -140,39 +295,6 @@ function Coverage({ s }: { s: CollaborationSummary }) {
             ))}
           </details>
         )}
-        <p>
-          执行跨度 {fmtDurLong(m.totalSec)}　活跃并集 {fmtDurLong(m.activeSec)}　累计派发 {fmtDurLong(m.dispatchSumSec)}
-          　峰值 {m.dispatchPeak}　仅一次派发运行 {fmtDurLong(s.totalSolo)}
-        </p>
-        <p>
-          修复类活跃占比 {m.reworkPct === null ? '未知' : m.reworkPct + '%'}
-          ，含规则识别。实际活动重叠需核对工具与模型区间。
-        </p>
-        <p>
-          Worker 已知 {u.status === 'unknown' ? '未知' : fmtTok(u.bucket.total)} Token　
-          {u.status !== 'unknown' && (
-            <>
-              新增输入 {fmtTok(u.bucket.input)}　输出 {fmtTok(u.bucket.output)}　缓存读 / 写{' '}
-              {fmtTok(u.bucket.cacheRead)} / {fmtTok(u.bucket.cacheWrite)}
-            </>
-          )}
-          　待归属 {fmtTok(u.pending.total)}　协调者估算 {s.coordinator === null ? '未知' : fmtTok(s.coordinator)}
-        </p>
-        <p>
-          用量明细 {u.coverage.dispatchWithEvents}/{u.coverage.dispatchTotal} 次，缺记录 {u.coverage.dispatchMissing}{' '}
-          次。{s.dataAt ? '采集于 ' + stamp(Date.parse(s.dataAt) / 1000) : '未获取用量摘要'}。首轮可核实 {q.known}/
-          {q.total} 个交付单元，其中 {q.passed} 个一次通过。
-        </p>
-        <p>
-          {questions
-            ? '正式提问　已答复 ' +
-              questions.answered +
-              '　待答复 ' +
-              questions.pending +
-              '　关闭未答复 ' +
-              questions.closed
-            : '未获取正式提问线程，无法判断答疑情况。'}
-        </p>
       </div>
     </details>
   )

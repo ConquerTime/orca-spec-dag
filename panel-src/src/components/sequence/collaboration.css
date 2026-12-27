@@ -43,8 +43,69 @@ html.light .co-page { --ink: #00768a; --attention: #a44b09; --positive: #047957;
 .co-content p { margin: 5px 0; }
 .co-content [role=alert],.co-pick small[data-rank="0"] { color: var(--attention); }
 .co-content summary { padding-block: 10px; font-weight: 550; }
-.co-coverage { border-bottom: 1px solid var(--border); padding-bottom: 5px; }
-.co-coverage summary span { color: var(--ink); margin-left: 18px; font-size: 12px; }
+.co-coverage {
+  --cv-a: var(--ink);
+  --cv-b: var(--border-strong);
+  border-bottom: 1px solid var(--border);
+  container-type: inline-size;
+}
+.co-coverage > summary, .cv-notes > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  color: var(--text-dim);
+  font-weight: 400;
+  list-style: none;
+}
+.co-coverage > summary { padding-inline: 5px; border-radius: 5px; }
+.co-coverage > summary::-webkit-details-marker, .cv-notes summary::-webkit-details-marker { display: none; }
+.co-coverage strong, .co-coverage b { color: var(--text-strong); font-weight: 600; }
+.co-coverage > summary strong { font-size: 14px; }
+.co-coverage .cv-alert, .cv-toggle, .cv-notes summary b, .cv-metrics h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.cv-toggle, .cv-notes summary b { color: var(--ink); margin-left: auto; font-weight: 550; white-space: nowrap; }
+.co-coverage .cv-alert { color: var(--attention); font-size: 12px; }
+.cv-toggle span:nth-child(2), .co-coverage[open] .cv-toggle span:first-child { display: none; }
+.co-coverage[open] .cv-toggle span:nth-child(2) { display: inline; }
+.co-coverage[open] .cv-toggle svg, .cv-notes[open] > summary svg { transform: rotate(180deg); }
+.cv-sheet { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 9px; margin: 2px 0 14px; font-size: 12px; }
+.cv-metrics { display: grid; grid-template-columns: 1fr 1fr; padding: 16px 0; }
+.cv-metrics section { min-width: 0; padding: 0 clamp(14px,2.2vw,28px); }
+.cv-metrics section + section {
+  border-left: 1px solid var(--border);
+  --cv-a: var(--blue);
+  --cv-b: var(--violet);
+  --cv-c: var(--ink);
+  --cv-d: var(--amber);
+}
+.cv-metrics h3 { margin: 0; width: 100%; font-size: 13px; }
+.cv-metrics h3 svg { color: var(--ink); }
+.cv-metrics h3 strong { margin-left: auto; font-size: 19px; line-height: 1.35; }
+.cv-track { display: flex; height: 6px; border-radius: 3px; overflow: hidden; margin: 10px 0 12px; background: var(--border); }
+.cv-metrics dl { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 7px clamp(16px,2vw,26px); }
+.cv-metrics dl > div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: 4px; }
+.cv-metrics dt, .cv-checks { color: var(--text-dim); }
+.cv-metrics dd { font-weight: 600; margin: 0 0 0 auto; white-space: nowrap; }
+.cv-metrics dl > div:nth-child(1), .cv-track i:nth-child(1) { --segment: var(--cv-a); }
+.cv-metrics dl > div:nth-child(2), .cv-track i:nth-child(2) { --segment: var(--cv-b); }
+.cv-metrics section + section dl > div:nth-child(3), .cv-track i:nth-child(3) { --segment: var(--cv-c); }
+.cv-metrics section + section dl > div:nth-child(4), .cv-track i:nth-child(4) { --segment: var(--cv-d); }
+.cv-track i, .cv-metrics dt::before { background: var(--segment, transparent); }
+.cv-metrics dt::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 6px; }
+.cv-checks { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 14px; padding: 9px 0; border-block: 1px solid var(--border); }
+.cv-checks, .cv-notes, .cv-omitted { margin-inline: clamp(14px,2.2vw,28px); }
+.cv-notes[open], .cv-omitted[open] { padding-bottom: 10px; }
+.cv-omitted summary { color: var(--ink); }
+@container (max-width: 650px) {
+  .cv-metrics { grid-template-columns: 1fr; gap: 14px; }
+  .cv-metrics section + section { border: 0; padding-top: 14px; border-top: 1px solid var(--border); }
+  .co-coverage > summary { gap: 4px 10px; }
+  .cv-notes summary b { margin-left: 0; }
+}
 .co-body { display: grid; grid-template-columns: minmax(262px,31%) minmax(0,1fr); gap: 24px; align-items: start; }
 .co-body aside { max-height: calc(100vh - 305px); overflow: auto; min-height: 155px; }
 .co-body .co-pick { width: 100%; text-align: left; display: grid; gap: 5px; padding: 14px 16px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
