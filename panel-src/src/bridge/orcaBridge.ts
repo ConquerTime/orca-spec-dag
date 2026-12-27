@@ -42,7 +42,7 @@ export type UiPrefs = {
   entityKind?: 'bot' | 'project'
   botName?: string
   projectKey?: string
-  mode?: 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+  mode?: 'overview' | 'spec' | 'run' | 'timeline' | 'sequence' | 'collaboration'
   runId?: string
   timelineRunId?: string
   selectedKind?: 'spec' | 'node' | 'step'
@@ -410,7 +410,7 @@ function readBoolRecord(raw: JsonValue | undefined): Record<string, boolean> | u
   return out
 }
 
-const APP_MODES = ['overview', 'spec', 'run', 'timeline', 'sequence'] as const
+const APP_MODES = ['overview', 'spec', 'run', 'timeline', 'sequence', 'collaboration'] as const
 const FILTER_IDS = ['all', 'in_progress', 'ready', 'bad', 'completed', 'pending'] as const
 const TIMELINE_RANGES = ['1h', '7d', '30d', 'all'] as const
 

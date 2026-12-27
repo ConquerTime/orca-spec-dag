@@ -670,7 +670,7 @@ export class TokenTailer {
    * Resolve raw session logs for restricted evidence queries. Reads source content into memory and
    * returns content fingerprints only; callers must never persist paths or raw text into the index.
    */
-  readTraceSources(sessionIds: string[]): Map<string, SessionTraceSource> {
+  readTraceSources(sessionIds: string[], frozenAtMs?: number): Map<string, SessionTraceSource> {
     const out = new Map<string, SessionTraceSource>()
     const unique = [...new Set(sessionIds.filter(Boolean))]
     const records = this.lookupSessionRecords(unique)
@@ -745,7 +745,9 @@ export class TokenTailer {
       let readFailed = false
       for (const src of sourcePaths) {
         try {
+          if (frozenAtMs !== undefined && statSync(src.path).mtimeMs > frozenAtMs) throw new Error('来源已更新')
           const content = readFileSync(src.path, 'utf8')
+          if (frozenAtMs !== undefined && statSync(src.path).mtimeMs > frozenAtMs) throw new Error('来源已更新')
           const version = createHash('sha256').update(content).digest('hex').slice(0, 16)
           files.push({
             version,

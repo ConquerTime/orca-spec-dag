@@ -35,6 +35,7 @@ export type LocalRunRecord = {
 export type LocalTaskRecord = {
   id: string
   runId: string
+  readyAt?: number | null
   parentId: string | null
   title: string
   status: string
@@ -383,10 +384,11 @@ export function loadRunsBundle(dbPath: string, runIds: string[]): LocalRunsBundl
         })
       }
 
+      const readyColumn = tableHasColumn(conn, 'tasks', 'ready_at') ? 'ready_at' : 'NULL'
       const taskRows = conn
         .prepare(
           `SELECT id, run_id, parent_id, task_title, display_name, substr(spec, 1, 600) AS spec_hint,
-                  status, deps, substr(result, 1, 1200) AS result_hint, created_at, completed_at
+                  status, deps, substr(result, 1, 1200) AS result_hint, created_at, completed_at, ${readyColumn} AS ready_at
            FROM tasks WHERE run_id IN (${ph}) ORDER BY created_at ASC`
         )
         .all(...chunk)
@@ -398,6 +400,7 @@ export function loadRunsBundle(dbPath: string, runIds: string[]): LocalRunsBundl
         const rec: LocalTaskRecord = {
           id: String(t.id),
           runId,
+          readyAt: parseTsSec(t.ready_at),
           parentId: typeof t.parent_id === 'string' ? t.parent_id : null,
           title,
           status: String(t.status ?? 'pending'),

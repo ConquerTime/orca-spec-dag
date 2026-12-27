@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type {
+  SnapshotMeta,
   SnapshotQueryResponse,
   SnapshotScopeRequest,
   SnapshotSequenceData,
@@ -36,7 +37,7 @@ function special(event: SnapshotSequenceEvent) {
   return event.status !== 'ok' || event.kind === 'error' || event.kind === 'compaction'
 }
 
-export default function SequenceView() {
+export default function SequenceView({ fixed, initialScope }: { fixed?: SnapshotMeta; initialScope?: string } = {}) {
   const state = useDashboardStore()
   const preview = useMemo(() => getPreviewData(), [])
   const [resp, setResp] = useState<SnapshotQueryResponse<SnapshotSequenceData> | null>(
@@ -67,14 +68,23 @@ export default function SequenceView() {
   }
 
   const dash = state.dashboard
-  const runId = state.timelineRunId
-  const specKey = runId ? null : state.selectedSpecKey || dash?.specs?.[0]?.specKey || null
-  const matchesEntity = !!dash && (state.entityKind === 'project'
-    ? dash.projectKey === state.projectKey
-    : !state.botName || dash.botName === state.botName)
+  const [override, setOverride] = useState(initialScope)
+  const runId =
+    fixed?.scope.runId ?? (override ? (override.startsWith('run:') ? override.slice(4) : null) : state.timelineRunId)
+  const specKey = runId
+    ? null
+    : override?.startsWith('spec:')
+      ? override.slice(5)
+      : state.selectedSpecKey || dash?.specs?.[0]?.specKey || null
+  const matchesEntity =
+    !!fixed ||
+    (!!dash &&
+      (state.entityKind === 'project'
+        ? dash.projectKey === state.projectKey
+        : !state.botName || dash.botName === state.botName))
   const scopeName = runId
-    ? dash?.availableRuns?.find(r => r.id === runId)?.objective || runId
-    : dash?.specs.find(s => s.specKey === specKey)?.shortLabel || specKey
+    ? dash?.availableRuns?.find((r) => r.id === runId)?.objective || runId
+    : dash?.specs.find((s) => s.specKey === specKey)?.shortLabel || specKey
 
   async function loadSequence(append = false) {
     const previous = append && resp?.page?.nextCursor ? resp : null
@@ -111,7 +121,7 @@ export default function SequenceView() {
     }
     setLoading(true)
     try {
-      const meta = previous?.meta ?? (await rpc('snapshot.create', scope)).meta
+      const meta = previous?.meta ?? fixed ?? (await rpc('snapshot.create', scope)).meta
       if (seq !== reqSeqRef.current) return
       const page = (await rpc('snapshot.query', {
         snapshotId: meta.snapshotId,
@@ -125,6 +135,7 @@ export default function SequenceView() {
           throw new Error('时序数据已变化，请刷新后重新读取。')
         }
         // 参与者、工具分组与并行区间已覆盖整个快照，只有事件按游标追加。
+        if (page.data.activity) page.data.toolGroups = previous.data.toolGroups.concat(page.data.toolGroups)
         page.data.events = previous.data.events.concat(page.data.events)
       }
       setResp(page)
@@ -154,8 +165,10 @@ export default function SequenceView() {
     setError(null)
     setLoading(true)
     void loadSequence()
-    return () => { reqSeqRef.current++ }
-  }, [state.entityKind, state.botName, state.projectKey, matchesEntity, specKey, runId])
+    return () => {
+      reqSeqRef.current++
+    }
+  }, [state.entityKind, state.botName, state.projectKey, matchesEntity, specKey, runId, fixed])
 
   useEffect(() => {
     setLimit(RENDER_STEP)
@@ -354,28 +367,63 @@ export default function SequenceView() {
       <header className="seq-toolbar">
         <div className="seq-title">
           <h1>协作时序</h1>
-          <select className="seq-select seq-scope" aria-label="时序范围" title={scopeName ?? '选择需求或 Run'}
-            value={runId ? 'run:' + runId : specKey ? 'spec:' + specKey : ''}
-            onChange={({ target: { value } }) => value.startsWith('run:')
-              ? dashboardActions.setSequenceScope(null, value.slice(4))
-              : dashboardActions.setSequenceScope(value.slice(5), null)}>
-            {!specKey && !runId && <option value="" disabled>选择需求或 Run</option>}
-            {specKey && !dash?.specs.some(s => s.specKey === specKey) && <option value={'spec:' + specKey}>{specKey}</option>}
-            {runId && !dash?.availableRuns?.some(r => r.id === runId) && <option value={'run:' + runId}>{runId}</option>}
-            <optgroup label="需求">
-              {dash?.specs.map(s => <option value={'spec:' + s.specKey} key={s.specKey}>{s.shortLabel}</option>)}
-            </optgroup>
-            <optgroup label="Run">
-              {dash?.availableRuns?.map(r => <option value={'run:' + r.id} key={r.id}>{r.id.slice(0, 12)} · {r.objective}</option>)}
-            </optgroup>
-          </select>
+          {fixed ? (
+            <span className="seq-muted">{fixed.scope.label} · 已限定链路</span>
+          ) : (
+            <select
+              className="seq-select seq-scope"
+              aria-label="时序范围"
+              title={scopeName ?? '选择需求或 Run'}
+              value={runId ? 'run:' + runId : specKey ? 'spec:' + specKey : ''}
+              onChange={({ target: { value } }) => {
+                setOverride(value)
+                return value.startsWith('run:')
+                  ? dashboardActions.setSequenceScope(null, value.slice(4))
+                  : dashboardActions.setSequenceScope(value.slice(5), null)
+              }}
+            >
+              {!specKey && !runId && (
+                <option value="" disabled>
+                  选择需求或 Run
+                </option>
+              )}
+              {specKey && !dash?.specs.some((s) => s.specKey === specKey) && (
+                <option value={'spec:' + specKey}>{specKey}</option>
+              )}
+              {runId && !dash?.availableRuns?.some((r) => r.id === runId) && (
+                <option value={'run:' + runId}>{runId}</option>
+              )}
+              <optgroup label="需求">
+                {dash?.specs.map((s) => (
+                  <option value={'spec:' + s.specKey} key={s.specKey}>
+                    {s.shortLabel}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Run">
+                {dash?.availableRuns?.map((r) => (
+                  <option value={'run:' + r.id} key={r.id}>
+                    {r.id.slice(0, 12)} · {r.objective}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+          )}
         </div>
         <div className="seq-actions">
-          {data?.access === 'verified' && <span className="seq-muted">
-            {participants.length} 位参与者 · {events.length} / {resp?.page?.total ?? events.length} 条已读
-          </span>}
-          <button className="icon-btn" data-seq-refresh="1" type="button" disabled={loading || !matchesEntity}
-            title="重新固定范围并读取时序" onClick={() => void loadSequence()}>
+          {data?.access === 'verified' && (
+            <span className="seq-muted">
+              {participants.length} 位参与者 · {events.length} / {resp?.page?.total ?? events.length} 条已读
+            </span>
+          )}
+          <button
+            className="icon-btn"
+            data-seq-refresh="1"
+            type="button"
+            disabled={loading || !matchesEntity}
+            title="读取当前范围的时序"
+            onClick={() => void loadSequence()}
+          >
             <Icon name="refresh" size={13} /> {loading ? '读取中…' : '刷新'}
           </button>
           <button className="seq-primary" data-seq-locate-window="1" type="button"
@@ -385,11 +433,32 @@ export default function SequenceView() {
         </div>
       </header>
 
-      {error && <div className="seq-notice warning" role="alert" data-seq-error="1">
-        {error} <button type="button" className="seq-clear" onClick={() => void loadSequence()}>重新读取</button>
-      </div>}
-      {!matchesEntity && state.bootError && <div className="seq-notice warning" role="alert">{state.bootError}</div>}
-      {loading && !data && (matchesEntity || !state.bootError) && <div className="seq-empty" role="status"><span className="spinner small" />正在读取协作记录…</div>}
+      {data?.activity && (
+        <div className="seq-notice">
+          活动证据覆盖 {data.activity.covered}/{data.activity.total} 次派发 · 工具与模型活动重叠{' '}
+          {data.activity.overlap === null ? '未知' : Math.round(data.activity.overlap) + ' 秒'} ·
+          仅统计有起止的区间，模型活动含估算
+        </div>
+      )}
+      {error && (
+        <div className="seq-notice warning" role="alert" data-seq-error="1">
+          {error}{' '}
+          <button type="button" className="seq-clear" onClick={() => void loadSequence()}>
+            重新读取
+          </button>
+        </div>
+      )}
+      {!matchesEntity && state.bootError && (
+        <div className="seq-notice warning" role="alert">
+          {state.bootError}
+        </div>
+      )}
+      {loading && !data && (matchesEntity || !state.bootError) && (
+        <div className="seq-empty" role="status">
+          <span className="spinner small" />
+          正在读取协作记录…
+        </div>
+      )}
       {data?.access === 'unverified' && (
         <div className="seq-empty" data-seq-unverified="1">
           <Icon name="lock" size={22} />

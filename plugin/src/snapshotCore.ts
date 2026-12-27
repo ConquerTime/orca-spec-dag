@@ -494,6 +494,8 @@ function buildWorkerByRun(opts: {
 }
 
 type BuildContext = {
+  /** Worker-selected subset of a frozen diagnosis. Never accepted from panel input. */
+  collaborationWindow?: { start: number | null; end: number; label: string }
   scope: SnapshotScopeRequest
   dashboard: DashboardPayload
   bundle: LocalRunsBundle
@@ -526,10 +528,10 @@ export function buildSnapshotData(opts: BuildContext): {
   sequence: SnapshotSequenceCore
 } {
   const request = opts.scope
-  const nowSec = Math.round(opts.nowSec)
+  const nowSec = opts.collaborationWindow ? opts.nowSec : Math.round(opts.nowSec)
   const range: TimelineRange =
     request.range === '1h' || request.range === '7d' || request.range === '30d' ? request.range : 'all'
-  const { start: windowStart, end: windowEnd } = windowForRange(range, nowSec)
+  const { start: windowStart, end: windowEnd } = opts.collaborationWindow ?? windowForRange(range, nowSec)
   const tz = resolveSnapshotTimezone(request.timezone)
   const asOfIso = new Date(nowSec * 1000).toISOString()
   const dataAt = opts.tokenResult.collectedAt || opts.dashboard.freshness?.tokensAt || opts.dashboard.freshness?.localAt || asOfIso
@@ -543,6 +545,11 @@ export function buildSnapshotData(opts: BuildContext): {
     windowEnd
   })
   const { scope, tasks, dispatches } = entities
+  if (opts.collaborationWindow) {
+    scope.label = opts.collaborationWindow.label
+    scope.windowStart = windowStart
+    scope.windowEnd = windowEnd
+  }
   const runIds = scope.runIds
   const dispatchIds = dispatches.map((d) => d.dispatchId)
 
@@ -688,16 +695,16 @@ export function buildSnapshotData(opts: BuildContext): {
         })
 
   const coordinator: CoordinatorUsageLedger | null =
-    scope.kind === 'requirement' || scope.kind === 'run' || scope.kind === 'project'
-      ? (scope.kind === 'requirement' && lane?.coordinator
-          ? lane.coordinator
-          : computeCoordinatorLedger(opts.tokenResult, {
-              runIds,
-              workerTotal: worker.bucket.total,
-              windowStart,
-              windowEnd,
-              asOf: nowSec
-            }))
+    !opts.collaborationWindow && (scope.kind === 'requirement' || scope.kind === 'run' || scope.kind === 'project')
+      ? scope.kind === 'requirement' && lane?.coordinator
+        ? lane.coordinator
+        : computeCoordinatorLedger(opts.tokenResult, {
+            runIds,
+            workerTotal: worker.bucket.total,
+            windowStart,
+            windowEnd,
+            asOf: nowSec
+          })
       : null
 
   const workerByRun = buildWorkerByRun({
@@ -1210,7 +1217,7 @@ export function buildSnapshotData(opts: BuildContext): {
   })
   const sequenceBuilt = buildCommunicationSequence({
     scope,
-    dispatches,
+    dispatches: opts.collaborationWindow && !traceSources ? [] : dispatches,
     tasks,
     runs: runIds.map((id) => ({
       id,

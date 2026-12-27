@@ -16,6 +16,7 @@ import { fmtDurLong, fmtTok } from '../../lib/format'
 import { Icon, alertIcon } from '../icons/Icon'
 import AnalysisEntryButtons from '../analysis/AnalysisEntryButtons'
 import { OverviewSummary, OverviewTrend } from './OverviewSummary'
+import { CollaborationHint } from '../sequence/CollaborationView'
 import OverviewComparisonSection from './OverviewComparisonSection'
 
 const RANGES: Array<[TimelineRange, string]> = [
@@ -785,6 +786,7 @@ export default function OverviewView() {
               ) : null}
 
               <OverviewSummary ov={ov} />
+              <CollaborationHint />
               <div className="ov-focus">
                 <OverviewTrend ov={ov} />
                 <section className="ov-section ov-inbox" aria-label="需要关注">

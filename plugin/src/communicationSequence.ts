@@ -484,13 +484,15 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
     if (!source || !source.available || source.files.length === 0) continue
     if (!isSupportedTraceProvider(source.provider)) continue
     const files = source.files.map((f, idx) => ({ fileIndex: idx, fileVersion: f.version, content: f.content }))
-    const records = parseSessionTraceRecords(source.provider, files).slice().sort((a, b) => {
-      const ta = a.t ?? Number.POSITIVE_INFINITY
-      const tb = b.t ?? Number.POSITIVE_INFINITY
-      if (ta !== tb) return ta - tb
-      if (a.fileIndex !== b.fileIndex) return a.fileIndex - b.fileIndex
-      return a.line - b.line
-    })
+    const records = parseSessionTraceRecords(source.provider, files)
+      .filter((rec) => inWindow(rec.t, opts.windowStart, opts.windowEnd))
+      .sort((a, b) => {
+        const ta = a.t ?? Number.POSITIVE_INFINITY
+        const tb = b.t ?? Number.POSITIVE_INFINITY
+        if (ta !== tb) return ta - tb
+        if (a.fileIndex !== b.fileIndex) return a.fileIndex - b.fileIndex
+        return a.line - b.line
+      })
 
     const emitMessage = (rec: ParsedRecord): void => {
       const msg = rec.message
@@ -876,8 +878,8 @@ export function buildCommunicationSequence(opts: SequenceBuildContext): Sequence
       const a = dispatchWindows[i]
       const b = dispatchWindows[j]
       if (a.d.dispatchId === b.d.dispatchId) continue
-      const start = Math.max(a.start, b.start)
-      const end = Math.min(a.end, b.end)
+      const start = Math.max(a.start, b.start, opts.windowStart ?? -Infinity)
+      const end = Math.min(a.end, b.end, opts.windowEnd ?? Infinity)
       if (end <= start) continue
       const aEndpoint = workerEndpoint(a.d)
       const bEndpoint = workerEndpoint(b.d)

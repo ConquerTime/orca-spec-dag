@@ -2,6 +2,7 @@
 
 面向多 Agent 并行研发场景的通用 Orca 只读插件：自动联接 **Orca Bot & Items / 项目 worktree 会话**、**GitHub 原生图（Sub-issues / `blockedBy` / PR）** 与 **本机只读 SQLite / 四端会话日志**，为管理者提供双层拓扑 DAG、项目级时间轴与精确 Token 归因工作台。
 
+- **[协作分析](docs/COLLABORATION.md)** 从总览或顶栏查看仍阻塞的任务、修复交接、调度与正式答疑。点「查看流程与证据」核对具体步骤，或用「分析这一项」预览脱敏材料。诊断本身不调用模型。
 - **Bot 优先、项目可选**：顶栏选择器分组展示 Bot（置顶优先）与 Orca 项目；既支持 Bot Item 管理交付，也支持直接在项目 worktree 下开普通会话沟通需求，按同一链路（会话 → Run → Spec → 拆任务 → 执行）发现与监看。
 - **零项目硬编码、零手工快照**：不依赖任何手工交接 JSON，自动从任意 Bot / 项目推导 GitHub 仓库与 Spec 泳道；无 GitHub 仓库时自动降级为纯本地 Run/Task 视图。
 - **业务状态零写入**：所有 SQLite 连接严格使用 `{ readOnly: true }`；不提供启动、停止、重跑、改依赖、发消息或合并/关闭等任何写操作。

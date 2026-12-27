@@ -188,6 +188,7 @@ export default function AnalysisChatDialog() {
     }
     rpc('analysis.prepare', {
       scope: scopeInput,
+      collaboration: target.collaboration,
       questionType: target.questionType || '综合复盘',
       question: target.question ?? null
     })

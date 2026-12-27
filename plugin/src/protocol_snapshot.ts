@@ -466,6 +466,7 @@ export type SnapshotSequenceFilters = {
 }
 
 export type SnapshotSequenceData = {
+  activity?: { covered: number; total: number; overlap: number | null }
   participants: SnapshotSequenceParticipant[]
   events: SnapshotSequenceEvent[]
   toolGroups: SnapshotSequenceToolGroup[]

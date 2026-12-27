@@ -29,6 +29,7 @@ export type AnalysisScopeRef = {
 }
 
 export type AnalysisPrepareInput = {
+  collaboration?: import('./protocol_collaboration.ts').CollaborationRef
   scope: SnapshotScopeRequest
   questionType?: string | null
   question?: string | null

@@ -86,7 +86,7 @@ export type AlertKind =
 export type ViewMode = 'spec' | 'run'
 
 /** 面板视角；用于显式跳转和上次视角恢复，兼容旧入口的 mode 字段。 */
-export type NavigationMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence'
+export type NavigationMode = 'overview' | 'spec' | 'run' | 'timeline' | 'sequence' | 'collaboration'
 
 export type PluginSettings = {
   botRepoMap: Record<string, string>
@@ -730,6 +730,8 @@ export type PendingFocus = {
   /** 旧入口只含 specKey / issueNumber 时继续等价于 spec 视角与 gh-<issueNumber> 节点。 */
   mode?: ViewMode
   appMode?: NavigationMode
+  collaborationId?: string
+  collaborationRange?: TimelineRange
   entityKind?: EntityKind
   botName?: string
   projectKey?: string
@@ -984,6 +986,7 @@ export type TimelineLoadInput = {
   range: TimelineRange
 }
 
+export * from './protocol_collaboration.ts'
 export * from './protocol_overview.ts'
 export * from './protocol_requirement.ts'
 export * from './protocol_analysis.ts'

@@ -56,7 +56,7 @@ import {
 } from '../../../plugin/src/navigation'
 
 export type FilterId = 'all' | 'in_progress' | 'ready' | 'bad' | 'completed' | 'pending'
-export type AppMode = 'overview' | 'detail' | 'spec' | 'run' | 'timeline' | 'sequence'
+export type AppMode = 'overview' | 'detail' | 'spec' | 'run' | 'timeline' | 'sequence' | 'collaboration'
 
 export type TimelineFocus = {
   start: number | null
@@ -100,6 +100,7 @@ export type TimelineWaterfallEntry = {
 
 /** 从需求/Run/任务/派发详情发起分析时携带的冻结前范围与问题类型。 */
 export type AnalysisEntryTarget = SnapshotScopeRequest & {
+  collaboration?: import('../../../plugin/src/protocol').CollaborationRef
   label?: string | null
   questionType?: string | null
   /** 具体异常或专项问题预填文本（脱敏后传入 analysis.prepare）。 */
@@ -125,6 +126,8 @@ export type DashboardState = {
   dashboard: DashboardPayload | null
   settings: PluginSettings | null
   mode: AppMode
+  returnToCollaboration?: boolean
+  collaborationEntry?: { scope: string; range: TimelineRange; id?: string; start?: number; end?: number }
   entityKind: EntityKind
   botName: string | null
   projectKey: string | null
@@ -420,7 +423,7 @@ export function isCrossLinked(
 
 export function getDashboardMode(s: DashboardState = state): ViewMode {
   if (s.mode === 'timeline') return s.timelineRunId ? 'run' : 'spec'
-  if (s.mode === 'overview' || s.mode === 'sequence' || s.mode === 'detail') return 'spec'
+  if (s.mode === 'overview' || s.mode === 'sequence' || s.mode === 'collaboration' || s.mode === 'detail') return 'spec'
   return s.mode
 }
 
@@ -520,7 +523,8 @@ function isAppMode(value: unknown): value is AppMode {
     value === 'spec' ||
     value === 'run' ||
     value === 'timeline' ||
-    value === 'sequence'
+    value === 'sequence' ||
+    value === 'collaboration'
   )
 }
 
@@ -1754,7 +1758,21 @@ async function boot(): Promise<void> {
       if (!botName && projects?.defaultBotName) botName = projects.defaultBotName
       projectKey = null
     }
-    setState({ projects, entityKind, botName, projectKey })
+    setState({
+      projects,
+      entityKind,
+      botName,
+      projectKey,
+      ...(pendingFocus?.appMode === 'collaboration'
+        ? {
+            collaborationEntry: {
+              scope: '',
+              range: pendingFocus.collaborationRange ?? '7d',
+              id: pendingFocus.collaborationId
+            }
+          }
+        : {})
+    })
     if (pendingFocus && hasExplicitTarget(pendingFocus)) {
       const desired = focusAppMode(pendingFocus)
       const runId = pendingFocus.runId || (pendingFocus.specKey?.startsWith('run:') ? pendingFocus.specKey.slice(4) : null)
@@ -1899,11 +1917,41 @@ export const dashboardActions = {
   openFullTab,
   showToast,
 
+  openCollaboration(id?: string) {
+    if (state.mode === 'timeline' && state.returnToCollaboration && !state.timelineSelection) {
+      setState({ mode: 'collaboration', returnToCollaboration: false })
+      persistPrefs()
+      return
+    }
+    const inTimeline = state.mode === 'timeline'
+    const run =
+      inTimeline || state.mode === 'sequence' ? state.timelineRunId : state.mode === 'run' ? getActiveRunId() : null
+    const spec =
+      state.mode === 'detail'
+        ? state.detailSpecKey
+        : state.mode === 'spec' || state.mode === 'sequence'
+          ? state.selectedSpecKey
+          : null
+    const selection = inTimeline ? state.timelineSelection : null
+    setState({
+      mode: 'collaboration',
+      timelineRunId: run,
+      collaborationEntry: {
+        scope: run ? 'run:' + run : spec ? 'spec:' + spec : '',
+        range: inTimeline ? state.timelineRange : state.overviewRange,
+        id,
+        start: selection?.start,
+        end: selection?.end
+      }
+    })
+    persistPrefs()
+  },
+
   setMode(mode: AppMode) {
     if (state.mode === mode) return
     // View switches keep the valid target, filters, zoom and scroll; only the
     // active view's transient focus is cleared.
-    const patch: Partial<DashboardState> = { mode, timelineSelectMode: false }
+    const patch: Partial<DashboardState> = { mode, timelineSelectMode: false, returnToCollaboration: false }
     if (mode === 'sequence' && state.mode !== 'timeline') {
       patch.timelineRunId = state.mode === 'run' ? state.runId || state.dashboard?.selectedRunId || null : null
     }
@@ -1929,6 +1977,8 @@ export const dashboardActions = {
   setEntity(entityKind: EntityKind, key: string) {
     const patch: Partial<DashboardState> = {
       entityKind,
+      collaborationEntry: undefined,
+      returnToCollaboration: false,
       botName: entityKind === 'bot' ? key : null,
       projectKey: entityKind === 'project' ? key : null,
       selectedSpecKey: null,
@@ -2383,10 +2433,16 @@ export const dashboardActions = {
     }
     const patch: Partial<DashboardState> = {
       mode: 'timeline',
+      returnToCollaboration: state.mode === 'collaboration' || state.returnToCollaboration,
       timelineFocus: next
     }
     if (!alreadyTimeline) {
-      patch.timelineRunId = state.mode === 'sequence' ? state.timelineRunId : null
+      patch.timelineRunId =
+        state.mode === 'collaboration' && next.runIds.length === 1
+          ? next.runIds[0]
+          : state.mode === 'sequence'
+            ? state.timelineRunId
+            : null
       patch.timeline = null
     }
     setState(patch)
