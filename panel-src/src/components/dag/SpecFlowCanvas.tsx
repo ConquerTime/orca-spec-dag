@@ -12,7 +12,8 @@ import type {
   SpecSwimlane,
   SubTaskNode
 } from '../../../../plugin/src/protocol'
-import { nodeMatchesFilter, useDashboardStore } from '../../store/useDashboardStore'
+import { dashboardActions, nodeMatchesFilter, useDashboardStore } from '../../store/useDashboardStore'
+import { isCriticalEdge } from '../../lib/criticalPathUi'
 import {
   layoutSpecFlowGraph,
   type SpecFlowItem,
@@ -230,17 +231,25 @@ function SpecFlowInner({ models, crossSpecEdges }: FlowCanvasProps) {
     for (const m of models) {
       if (m.isCollapsed) continue
       m.displayEdges.forEach(([u, v], idx) => {
+        const critical = isCriticalEdge(m.sp.criticalPath, u, v)
+        const stroke = critical ? '#F59E0B' : m.sp.color
         out.push({
           id: `intra-${m.sp.specKey}-${idx}-${u}->${v}`,
           source: `node-${m.sp.specKey}--${u}`,
           target: `node-${m.sp.specKey}--${v}`,
           type: 'semantic',
-          data: { kind: 'intra', stroke: m.sp.color, strokeWidth: 1.35, highlight: '' },
+          data: {
+            kind: 'intra',
+            stroke,
+            strokeWidth: critical ? 2.2 : 1.35,
+            highlight: '',
+            critical
+          },
           markerEnd: {
             type: MarkerType.ArrowClosed,
-            color: m.sp.color,
-            width: 12,
-            height: 12,
+            color: stroke,
+            width: critical ? 13 : 12,
+            height: critical ? 13 : 12,
             markerUnits: 'userSpaceOnUse'
           }
         })
@@ -356,8 +365,10 @@ function SpecFlowInner({ models, crossSpecEdges }: FlowCanvasProps) {
           zoomOnPinch
           minZoom={0.2}
           maxZoom={1.8}
-          fitView
+          defaultViewport={state.flowViewport ?? undefined}
+          fitView={!state.flowViewport}
           fitViewOptions={{ padding: 0.15, maxZoom: 1 }}
+          onMoveEnd={(_event, viewport) => dashboardActions.setFlowViewport(viewport)}
           proOptions={{ hideAttribution: true }}
           colorMode={state.theme === 'light' ? 'light' : 'dark'}
         >

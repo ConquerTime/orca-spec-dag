@@ -8,7 +8,13 @@ import {
   useDashboardStore
 } from '../../store/useDashboardStore'
 import { bezierPath, computeTopoLayers, type SpecFlowItem } from '../../lib/dagLayout'
-import { fmtTok, nodeTimeTip, provCls, provTip, statusTip } from '../../lib/format'
+import {
+  criticalEntry,
+  criticalNodeTip,
+  criticalRole,
+  isCriticalEdge
+} from '../../lib/criticalPathUi'
+import { fmtDurLong, fmtTok, nodeTimeTip, provCls, provTip, statusTip } from '../../lib/format'
 import { useFlash } from '../../hooks/useFlash'
 import { Icon, provenanceIcon, statusIcon } from '../icons/Icon'
 import { MiniBadges } from '../MiniBadges'
@@ -151,9 +157,12 @@ function SubTaskCard({
   setHoverCrossNode: (key: string | null) => void
 }) {
   const flash = useFlash(flashNonce)
+  const cpRole = criticalRole(sp.criticalPath, n.id)
+  const cpEntry = criticalEntry(sp.criticalPath, n.id)
   const cls = [
     'st-card',
     `st-${n.status}`,
+    cpRole === 'critical' ? 'cp-critical' : cpRole === 'slack' ? 'cp-slack' : cpRole === 'excluded' ? 'cp-excluded' : '',
     isWide ? 'wide-card' : '',
     selected ? 'selected' : '',
     expanded ? 'expanded' : '',
@@ -214,7 +223,7 @@ function SubTaskCard({
     )
   }
 
-  const tip = `${label} ${n.title}\n状态：${statusTip(n.status)}${n.githubState ? ` (GH:${n.githubState})` : ''}${n.localState ? ` (Local:${n.localState})` : ''}\nToken：当前 ${fmtTok(curTok)} / 历史 ${fmtTok(totTok)} · ${provTip(prov)}${nodeTimeTip(n.time)}`
+  const tip = `${label} ${n.title}\n状态：${statusTip(n.status)}${n.githubState ? ` (GH:${n.githubState})` : ''}${n.localState ? ` (Local:${n.localState})` : ''}\nToken：当前 ${fmtTok(curTok)} / 历史 ${fmtTok(totTok)} · ${provTip(prov)}${nodeTimeTip(n.time)}${criticalNodeTip(sp.criticalPath, n.id)}`
 
   return (
     <div
@@ -222,6 +231,7 @@ function SubTaskCard({
       id={`card-${sp.specKey}--${n.id}`}
       data-spec={sp.specKey}
       data-node={n.id}
+      data-path-role={cpRole || undefined}
       title={tip}
       onClick={(e) => {
         if ((e.target as HTMLElement).closest('.cross-stub')) return
@@ -236,6 +246,21 @@ function SubTaskCard({
           <span>{label}</span>
         </span>
         <span className="sc-icons">
+          {cpRole === 'critical' ? (
+            <span
+              className="micro-badge cp-critical"
+              title={`关键路径：零余量 · 归零影响 ${fmtDurLong(cpEntry?.impactSec)}`}
+            >
+              <Icon name="zap" size={9} />
+            </span>
+          ) : cpRole === 'slack' ? (
+            <span
+              className="micro-badge cp-slack"
+              title={`可延迟 ${fmtDurLong(cpEntry?.slackSec)} · 有余量的并行分支`}
+            >
+              <Icon name="clock" size={9} />
+            </span>
+          ) : null}
           <MiniBadges node={n} />
         </span>
       </div>
@@ -276,7 +301,7 @@ function SpecLaneBody({
   const state = useDashboardStore()
   const { sp, topoRows, displayItems, displayEdges } = model
   const bodyRef = useRef<HTMLDivElement>(null)
-  const [paths, setPaths] = useState<string[]>([])
+  const [paths, setPaths] = useState<Array<{ d: string; critical: boolean }>>([])
 
   const draw = useCallback(() => {
     const body = bodyRef.current
@@ -300,15 +325,18 @@ function SpecLaneBody({
         bottom: r.bottom - bRect.top
       }
     })
-    const next: string[] = []
+    const next: Array<{ d: string; critical: boolean }> = []
     for (const [u, v] of displayEdges) {
       const p1 = pos[u]
       const p2 = pos[v]
       if (!p1 || !p2) continue
-      next.push(bezierPath(p1.cx, p1.bottom, p2.cx, p2.top))
+      next.push({
+        d: bezierPath(p1.cx, p1.bottom, p2.cx, p2.top),
+        critical: isCriticalEdge(sp.criticalPath, u, v)
+      })
     }
     setPaths(next)
-  }, [displayEdges, sp.specKey])
+  }, [displayEdges, sp.criticalPath, sp.specKey])
 
   useLayoutEffect(() => {
     draw()
@@ -358,16 +386,28 @@ function SpecLaneBody({
           >
             <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill={sp.color} opacity={0.72} />
           </marker>
+          <marker
+            id={`${markerId}-crit`}
+            viewBox="0 0 10 10"
+            refX={8}
+            refY={5}
+            markerWidth={6}
+            markerHeight={6}
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#F59E0B" opacity={0.95} />
+          </marker>
         </defs>
-        {paths.map((d, i) => (
+        {paths.map((p, i) => (
           <path
             key={i}
-            d={d}
+            d={p.d}
+            data-critical={p.critical ? 'true' : undefined}
             fill="none"
-            stroke={sp.color}
-            strokeOpacity={0.45}
-            strokeWidth={1.35}
-            markerEnd={`url(#${markerId})`}
+            stroke={p.critical ? '#F59E0B' : sp.color}
+            strokeOpacity={p.critical ? 0.95 : 0.45}
+            strokeWidth={p.critical ? 2.2 : 1.35}
+            markerEnd={`url(#${p.critical ? `${markerId}-crit` : markerId})`}
           />
         ))}
       </svg>
@@ -484,6 +524,16 @@ function SpecLane({
               {c.conflictingPrs}
             </span>
           ) : null}
+          {sp.criticalPath && sp.criticalPath.pathLengthSec !== null ? (
+            <span
+              className={`micro-badge ${sp.criticalPath.status === 'complete' ? 'cp-critical' : 'cp-partial'}`}
+              data-critical-lane-badge={sp.specKey}
+              title={`关键路径长度 ${fmtDurLong(sp.criticalPath.pathLengthSec)} · 实测历时 ${fmtDurLong(sp.criticalPath.measuredElapsedSec)} · 未解释间隔 ${fmtDurLong(sp.criticalPath.unexplainedGapSec)}${sp.criticalPath.status === 'complete' ? '' : ' · 仅可解释部分'}`}
+            >
+              <Icon name="zap" size={9} />
+              {fmtDurLong(sp.criticalPath.pathLengthSec)}
+            </span>
+          ) : null}
           <span title="历史累计 Token（四端去重）">{fmtTok(sp.tokens.historicalTotal.total)}</span>
           <button
             className="icon-btn"
@@ -515,6 +565,30 @@ export default function SpecSwimlanes() {
   const state = useDashboardStore()
   const dash = state.dashboard
   const [hoverCrossNode, setHoverCrossNode] = useState<string | null>(null)
+  const paneRef = useRef<HTMLDivElement>(null)
+  const scrollRaf = useRef<number | null>(null)
+
+  useLayoutEffect(() => {
+    const pane = paneRef.current
+    if (pane) pane.scrollTop = state.dagScrollTop
+    // Restore only on mount; later scroll changes update the stored offset.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (scrollRaf.current !== null) cancelAnimationFrame(scrollRaf.current)
+    }
+  }, [])
+
+  const onPaneScroll = () => {
+    if (scrollRaf.current !== null) return
+    scrollRaf.current = requestAnimationFrame(() => {
+      scrollRaf.current = null
+      const pane = paneRef.current
+      if (pane) dashboardActions.setDagScrollTop(pane.scrollTop)
+    })
+  }
 
   const specs = useMemo(() => {
     if (!dash) return []
@@ -580,7 +654,7 @@ export default function SpecSwimlanes() {
   }
 
   return (
-    <div className={paneCls}>
+    <div className={paneCls} ref={paneRef} onScroll={onPaneScroll}>
       {models.map((m) => (
         <SpecLane
           key={m.sp.specKey}

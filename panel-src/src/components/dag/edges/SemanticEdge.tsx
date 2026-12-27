@@ -19,6 +19,8 @@ export type SemanticEdgeData = {
   dash?: string
   strokeWidth?: number
   highlight?: 'hl' | 'dimmed' | ''
+  /** Edge belongs to the critical path (tight zero-slack link). */
+  critical?: boolean
 }
 
 export type SemanticEdgeType = Edge<SemanticEdgeData, 'semantic'>
@@ -75,6 +77,7 @@ export default function SemanticEdge({
   const cls = [
     'semantic-edge',
     hl === 'hl' ? 'hl' : hl === 'dimmed' ? 'dimmed' : '',
+    data?.critical ? 'cp-critical-edge' : '',
     isAnimated ? 'flow-animated' : ''
   ]
     .filter(Boolean)

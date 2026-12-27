@@ -38,17 +38,18 @@ import {
   findRunIdsByDispatchIds,
   getDbFingerprint,
   listRunsSummary,
+  loadRelatedDispatchesBySessions,
   loadRunSpecSignals,
   loadRunsBundle,
   loadTaskDetailRaw,
   LocalFastTrackWatcher,
   lookupSessionLocations,
-  parseTsSec,
   queryHostSnapshot,
   readLocalHeadShas,
   resolveOrcaAppDir,
   type GitShaRunner,
   type HostSnapshot,
+  type LocalDispatchRecord,
   type LocalRunsBundle,
   type RunSpecSignals
 } from './localOrchestration.ts'
@@ -58,8 +59,29 @@ import {
   discoverProjectView,
   type IssueResolver
 } from './sessions.ts'
+import { createAnalysisChatService, type AnalysisCliRunner } from './analysisChat.ts'
+import { analyzeComponents } from './analysisComponents.mjs'
+import { buildAnalysisSummaryText, buildDefaultAnalysisPrompt } from './analysisPrepare.ts'
+import { buildSnapshotReport } from './analysisReportService.ts'
+import { selectionReportProjection } from './selection.mjs'
 import { openReadOnlyTarget, TabNavigator } from './nav.ts'
+import { buildCoordinatorWindows } from './coordinatorUsage.ts'
+import { createPanelTransport } from './panelTransport.ts'
+import { buildOverview } from './overview.ts'
+import { buildComparison } from './comparison.mjs'
+import { buildComparisonTaskInputs } from './comparisonInput.ts'
+import { buildRequirementDetail } from './requirementDetail.ts'
+import { provenanceDetail } from './provenance.ts'
 import { projectTimeline } from './timeline.ts'
+import { buildSnapshotData } from './snapshotCore.ts'
+import {
+  initializeSnapshotIndex,
+  inspectSnapshotVersion,
+  persistSnapshot,
+  querySnapshot,
+  rebuildSnapshotIndex,
+  snapshotIndexStatus
+} from './snapshotIndex.ts'
 import {
   classifyStep,
   compileReworkRegex,
@@ -69,29 +91,82 @@ import {
   projectSpecSteps
 } from './projection.ts'
 import {
+  ANALYSIS_QUESTION_TYPES,
   DEFAULT_SETTINGS,
+  type AnalysisPrepareResult,
+  type AnalysisUsageSummary,
   type CommunicationSession,
+  type ComparisonPayload,
   type CoordinationItem,
   type DashboardPayload,
   type EntityKind,
   type GithubSyncStatus,
+  type OverviewPayload,
   type PluginSettings,
   type ProjectEntry,
   type ProjectsListResponse,
+  type RequirementDetailPayload,
   type RunOption,
+  type SnapshotAccessCaller,
+  type SnapshotCreateInput,
+  type SnapshotEvidenceTrustDecision,
+  type SnapshotEvidenceTrustPort,
+  type SnapshotEvidenceTrustRequest,
+  type SnapshotQueryResponse,
+  type SnapshotSelectionData,
   type SpecStepsPayload,
   type SyncFreshness,
   type SyncPatchEvent,
   type TaskDetailDispatch,
   type TaskDetailPayload,
   type TimelinePayload,
+  type TimelineRange,
   type ViewMode
 } from './protocol.ts'
-import { emptyTokenBucket, TokenTailer, type TailerEnv, type TokenCollectionResult } from './tokenTailer.ts'
+import {
+  emptyTokenBucket,
+  TokenTailer,
+  type CoordinatorWindowInput,
+  type TailerEnv,
+  type TokenCollectionResult
+} from './tokenTailer.ts'
 
 const MAX_POST_BYTES = 200 * 1024
 const DEFAULT_WATCH_DEBOUNCE_MS = 1500
 const DEFAULT_IDLE_TEARDOWN_MS = 10_000
+const MAX_PANEL_BINDINGS = 128
+const PANEL_CONTRIBUTION_BY_SURFACE: Record<'panel' | 'editor', string> = {
+  panel: 'spec-dag',
+  editor: 'spec-dag-tab'
+}
+
+type ValidPluginPanel = { id: string; surface: 'panel' | 'editor'; contributionId: string }
+type CreatorPanelBinding = {
+  panelId: string
+  surface: 'panel' | 'editor'
+  contributionId: string
+  revision: number
+  dataVersion: string
+  scopeJson: string
+}
+
+function validPluginPanel(panel: unknown): ValidPluginPanel | null {
+  if (!panel || typeof panel !== 'object') return null
+  const candidate = panel as { id?: unknown; surface?: unknown; contributionId?: unknown }
+  if (typeof candidate.id !== 'string' || !candidate.id.trim()) return null
+  if (candidate.surface !== 'panel' && candidate.surface !== 'editor') return null
+  if (typeof candidate.contributionId !== 'string' || !candidate.contributionId.trim()) return null
+  if (PANEL_CONTRIBUTION_BY_SURFACE[candidate.surface] !== candidate.contributionId) return null
+  return { id: candidate.id, surface: candidate.surface, contributionId: candidate.contributionId }
+}
+
+function staleSnapshotCreateError(): Error & { code: string } {
+  const err = new Error('面板已关闭或重开、快照索引已重建或 Worker 已释放，过期的创建快照请求已失效；未写入索引或面板绑定。') as Error & {
+    code: string
+  }
+  err.code = 'snapshot_create_stale'
+  return err
+}
 
 export type WorkerRuntimeDeps = {
   orcaAppDir?: string
@@ -101,6 +176,20 @@ export type WorkerRuntimeDeps = {
   gitRunner?: GitShaRunner
   watchDebounceMs?: number
   idleTeardownMs?: number
+  analysisCli?: AnalysisCliRunner
+  analysisHomeDir?: string
+  analysisIndexDir?: string
+  queryIndexDir?: string
+  analysisSkillPaths?: string[]
+  analysisPluginRoot?: string
+  analysisShowAttempts?: number
+  analysisSleep?: (ms: number) => Promise<void>
+  analysisNow?: () => number
+  /**
+   * Trusted host/Worker-side identity verifier for restricted trace/evidence reads.
+   * Real Orca hosts that cannot attest the caller leave this unset, so body stays denied.
+   */
+  evidenceTrust?: SnapshotEvidenceTrustPort | null
 }
 
 export type WorkerRuntimeController = {
@@ -189,21 +278,6 @@ async function readPluginSettings(orca: OrcaWorkerApi): Promise<PluginSettings> 
   }
 }
 
-function collectCoordinatorWindows(bundle: LocalRunsBundle): Array<{ runId: string; sessionId: string; startTs: number; endTs: number }> {
-  const out: Array<{ runId: string; sessionId: string; startTs: number; endTs: number }> = []
-  const nowSec = Date.now() / 1000
-  for (const run of bundle.runs.values()) {
-    if (!run.coordinatorSessionId) continue
-    const startTs = parseTsSec(run.createdAt) ?? nowSec - 86400
-    const tasks = bundle.tasksByRun.get(run.id) ?? []
-    const endCandidates = tasks
-      .map((t) => parseTsSec(t.completedAt))
-      .filter((x): x is number => x !== null)
-    const endTs = endCandidates.length > 0 ? Math.max(...endCandidates) : nowSec
-    out.push({ runId: run.id, sessionId: run.coordinatorSessionId, startTs, endTs })
-  }
-  return out
-}
 
 function extractOpenPrBranches(ghGraph: GhRepoGraph | null): Set<string> {
   const set = new Set<string>()
@@ -221,20 +295,6 @@ function extractOpenPrBranches(ghGraph: GhRepoGraph | null): Set<string> {
   return set
 }
 
-function buildProvenanceDetail(p: string): string {
-  switch (p) {
-    case 'exact_exclusive':
-      return '独占会话直连本地日志（精确归因）'
-    case 'exact_window_split':
-      return '共享会话按时间窗去重切分（精确归因）'
-    case 'interval_approx':
-      return '协调者主聊天区间估算（不混入 Worker 账单）'
-    case 'unknown_missing':
-      return '未找到本地日志或会话记录（数据缺口）'
-    default:
-      return '尚未派发或人工验收'
-  }
-}
 
 let activeRuntime: WorkerRuntimeController | null = null
 
@@ -244,6 +304,7 @@ export function createWorkerRuntime(
 ): WorkerRuntimeController {
   const orcaAppDir = resolveOrcaAppDir(deps?.orcaAppDir)
   const orchDbPath = join(orcaAppDir, 'orchestration.db')
+  const snapshotIndexDir = deps?.queryIndexDir ?? join(orcaAppDir, 'plugins-data')
   const cli = deps?.cli ?? createDefaultOrcaCliRunner()
   const gh = deps?.gh ?? createDefaultGhCliRunner()
   const storage = makeStoragePort(orca)
@@ -252,11 +313,234 @@ export function createWorkerRuntime(
     ...deps?.tailerEnv,
     orcaAppDir: deps?.tailerEnv?.orcaAppDir ?? orcaAppDir
   })
+  const analysisChat = createAnalysisChatService(orca, {
+    cli: deps?.analysisCli,
+    orcaAppDir,
+    homeDir: deps?.analysisHomeDir,
+    indexDir: deps?.analysisIndexDir,
+    skillPaths: deps?.analysisSkillPaths,
+    pluginRoot: deps?.analysisPluginRoot,
+    showAttempts: deps?.analysisShowAttempts,
+    sleep: deps?.analysisSleep,
+    now: deps?.analysisNow,
+    snapshotLookup: (snapshotId, revision) => inspectSnapshotVersion(snapshotIndexDir, snapshotId, revision),
+    readUsage: async (sessionIds) => {
+      const collected = tailer.collectSessionUsage(sessionIds)
+      const out = new Map<string, AnalysisUsageSummary>()
+      for (const [sessionId, summary] of collected) {
+        out.set(sessionId, {
+          status: summary.status === 'known' ? 'known' : 'missing',
+          total: summary.bucket.total,
+          input: summary.bucket.input,
+          output: summary.bucket.output,
+          cacheRead: summary.bucket.cacheRead,
+          cacheWrite: summary.bucket.cacheWrite,
+          turns: summary.turns,
+          model: summary.model,
+          provider: summary.provider,
+          collectedAt: new Date().toISOString(),
+          note: ''
+        })
+      }
+      return out
+    }
+  })
   const idleTeardownMs = deps?.idleTeardownMs ?? DEFAULT_IDLE_TEARDOWN_MS
   const watchDebounceMs = deps?.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
 
+  async function collectWorkerTokens(opts: {
+    dispatches: LocalDispatchRecord[]
+    coordinatorWindows: CoordinatorWindowInput[]
+    allowRescan?: boolean
+  }): Promise<TokenCollectionResult> {
+    const seen = new Set<string>()
+    const merged: LocalDispatchRecord[] = []
+    for (const d of opts.dispatches) {
+      if (!d.dispatchId || seen.has(d.dispatchId)) continue
+      seen.add(d.dispatchId)
+      merged.push(d)
+    }
+    const related = loadRelatedDispatchesBySessions(
+      orchDbPath,
+      opts.dispatches.map((d) => d.assigneeSessionId)
+    )
+    for (const d of related) {
+      if (!d.dispatchId || seen.has(d.dispatchId)) continue
+      seen.add(d.dispatchId)
+      merged.push(d)
+    }
+    return tailer.collect({
+      dispatches: merged,
+      coordinatorWindows: opts.coordinatorWindows,
+      storage,
+      allowRescan: opts.allowRescan
+    })
+  }
+
   const disposables: Disposable[] = []
   const activePanels = new Map<string, { surface: 'panel' | 'editor'; lastSeenAt: number }>()
+  const panelBindings = new Map<string, CreatorPanelBinding>()
+  const panelEpochs = new Map<string, number>()
+  let allPanelsEpoch = 0
+  let snapshotEpoch = 0
+
+  type SnapshotCreateGuard = {
+    snapshotEpoch: number
+    allPanelsEpoch: number
+    panel: ValidPluginPanel | null
+    panelEpoch: number | null
+  }
+
+  function captureSnapshotCreateGuard(context: { panel?: unknown } | undefined): SnapshotCreateGuard {
+    const panel = validPluginPanel(context?.panel)
+    return {
+      snapshotEpoch,
+      allPanelsEpoch,
+      panel,
+      panelEpoch: panel ? (panelEpochs.get(panel.id) ?? 0) : null
+    }
+  }
+
+  function ensureSnapshotCreateFresh(guard: SnapshotCreateGuard): void {
+    const panelFresh =
+      guard.panel === null || guard.panelEpoch === (panelEpochs.get(guard.panel.id) ?? 0)
+    if (
+      !disposed &&
+      guard.snapshotEpoch === snapshotEpoch &&
+      guard.allPanelsEpoch === allPanelsEpoch &&
+      panelFresh
+    ) {
+      return
+    }
+    throw staleSnapshotCreateError()
+  }
+
+  function rememberPanelBinding(
+    snapshotId: string,
+    panel: ValidPluginPanel,
+    meta: { versions: { revision: number; dataVersion: string }; scope: unknown }
+  ): void {
+    panelBindings.delete(snapshotId)
+    panelBindings.set(snapshotId, {
+      panelId: panel.id,
+      surface: panel.surface,
+      contributionId: panel.contributionId,
+      revision: meta.versions.revision,
+      dataVersion: meta.versions.dataVersion,
+      scopeJson: JSON.stringify(meta.scope)
+    })
+    while (panelBindings.size > MAX_PANEL_BINDINGS) {
+      const oldest = panelBindings.keys().next().value
+      if (oldest === undefined) break
+      panelBindings.delete(oldest)
+    }
+  }
+
+  function forgetPanelBindings(panelId?: string | null): void {
+    if (!panelId) {
+      panelBindings.clear()
+      return
+    }
+    for (const [snapshotId, binding] of panelBindings) {
+      if (binding.panelId === panelId) panelBindings.delete(snapshotId)
+    }
+  }
+
+  const creatorPanelTrust: SnapshotEvidenceTrustPort = {
+    verify(request: SnapshotEvidenceTrustRequest): SnapshotEvidenceTrustDecision {
+      const caller = validPluginPanel({
+        id: request.caller.panelId,
+        surface: request.caller.surface,
+        contributionId: request.caller.contributionId
+      })
+      if (!caller) {
+        return {
+          verified: false,
+          reason: 'caller_not_attested',
+          message: '宿主未提供本插件有效的面板或编辑器调用上下文'
+        }
+      }
+      if (
+        request.operation !== request.target.kind ||
+        (request.operation !== 'waterfall' && request.operation !== 'sequence' && request.operation !== 'selection')
+      ) {
+        return {
+          verified: false,
+          reason: 'panel_operation_not_allowed',
+          message: '创建面板绑定仅允许读取脱敏执行瀑布、通信时序与选区标记，不开放追踪或证据正文'
+        }
+      }
+      const binding = panelBindings.get(request.snapshot.snapshotId)
+      if (!binding) {
+        return {
+          verified: false,
+          reason: 'panel_not_bound',
+          message: '该快照不是由当前仍打开的面板在本 Worker 生命周期内创建，请重新固定范围'
+        }
+      }
+      if (
+        binding.panelId !== caller.id ||
+        binding.surface !== caller.surface ||
+        binding.contributionId !== caller.contributionId
+      ) {
+        return {
+          verified: false,
+          reason: 'caller_not_attested',
+          message: '调用方不是创建该快照的同一面板实例'
+        }
+      }
+      let scopeJson = ''
+      try {
+        scopeJson = JSON.stringify(request.snapshot.scope)
+      } catch {
+        scopeJson = ''
+      }
+      if (
+        binding.revision !== request.snapshot.revision ||
+        binding.dataVersion !== request.snapshot.dataVersion ||
+        binding.scopeJson !== scopeJson
+      ) {
+        return {
+          verified: false,
+          reason: 'scope_binding_mismatch',
+          message: '快照版本、数据版本或范围与创建面板绑定的范围不一致'
+        }
+      }
+      const scope = request.snapshot.scope
+      const target = request.target
+      if (target.kind === 'waterfall') {
+        const dispatchId = target.filters.dispatchId
+        if (dispatchId !== null && !scope.dispatchIds.includes(dispatchId)) {
+          return {
+            verified: false,
+            reason: 'scope_binding_mismatch',
+            message: '筛选派发超出固定快照范围'
+          }
+        }
+      }
+      if (target.kind === 'sequence' || target.kind === 'selection') {
+        const filters = target.filters
+        if (filters.dispatchId !== null && !scope.dispatchIds.includes(filters.dispatchId)) {
+          return {
+            verified: false,
+            reason: 'scope_binding_mismatch',
+            message: '筛选派发超出固定快照范围'
+          }
+        }
+        const crossWindow =
+          (filters.windowStart !== null && scope.windowStart !== null && filters.windowStart < scope.windowStart) ||
+          (filters.windowEnd !== null && scope.windowEnd !== null && filters.windowEnd > scope.windowEnd)
+        if (crossWindow) {
+          return {
+            verified: false,
+            reason: 'scope_binding_mismatch',
+            message: '查询窗口超出固定快照范围'
+          }
+        }
+      }
+      return { verified: true, method: 'creator-panel-binding' }
+    }
+  }
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
   let rev = 0
@@ -450,7 +734,7 @@ export function createWorkerRuntime(
     const reposById = new Map(cachedRepos.map((r) => [r.id, r]))
     const botNames = new Set(cachedBots.map((b) => b.name))
     const botFolderMap = buildBotFolderMap(cachedAgents, botNames)
-    const botItemChats = getBotItemChatsMap()
+    let botItemChats = getBotItemChatsMap()
     const resolver: IssueResolver = (repoSlug, numbers) => resolveIssuesCached(repoSlug, numbers)
 
     let specs: DiscoveredSpec[] = []
@@ -466,6 +750,14 @@ export function createWorkerRuntime(
     let projectKey: string | null = null
 
     if (entityKind === 'project') {
+      // Bot item chats have priority over project worktrees. Load every Bot's items first so a
+      // Bot coordinator session can never be claimed by both views.
+      for (const bot of cachedBots) {
+        if (!cachedItemsByBot.has(bot.name) || opts.forceRefresh) {
+          cachedItemsByBot.set(bot.name, await listBotItems(bot.name, cli))
+        }
+      }
+      botItemChats = getBotItemChatsMap()
       const repoId = opts.projectKey ?? ''
       const foundRepo = cachedRepos.find((r) => r.id === repoId)
       const projectName = foundRepo?.displayName || opts.botName || repoId || '项目'
@@ -495,7 +787,9 @@ export function createWorkerRuntime(
       })
       specs = proj.specs
       coordinationItems = []
-      communicationSessions = proj.communicationSessions
+      // 分析会话独立核算，不进入“沟通中”列表或项目基准。
+      const analysisSessions = new Set(await analysisChat.sessionIds())
+      communicationSessions = proj.communicationSessions.filter((session) => !analysisSessions.has(session.sessionId))
       repoInfo = proj.repoInfo
     } else {
       const targetBot =
@@ -512,6 +806,7 @@ export function createWorkerRuntime(
         items = await listBotItems(targetBot.name, cli)
         cachedItemsByBot.set(targetBot.name, items)
       }
+      botItemChats = getBotItemChatsMap()
 
       const discoveredBot = discoverBotSpecs(targetBot, items, runLookup, settings)
       specs = discoveredBot.specs
@@ -581,12 +876,12 @@ export function createWorkerRuntime(
       queryHostSnapshot(orca)
     ])
 
+    const asOf = Math.round(Date.now() / 1000)
     const bundle = loadRunsBundle(orchDbPath, targetRunIds)
-    const coordWindows = collectCoordinatorWindows(bundle)
-    const tokenResult = await tailer.collect({
+    const coordWindows = buildCoordinatorWindows(bundle, asOf)
+    const tokenResult = await collectWorkerTokens({
       dispatches: bundle.allDispatches,
       coordinatorWindows: coordWindows,
-      storage,
       allowRescan: opts.forceRefresh
     })
     const localHeadShas = await readLocalHeadShas(
@@ -623,7 +918,8 @@ export function createWorkerRuntime(
       localHeadShas,
       availableRuns: runs,
       settings,
-      freshness
+      freshness,
+      nowSec: asOf
     })
     const emptyForProject =
       entityKind === 'project'
@@ -675,12 +971,12 @@ export function createWorkerRuntime(
       ''
 
     const [host] = await Promise.all([queryHostSnapshot(orca)])
+    const asOf = Math.round(Date.now() / 1000)
     const bundle = loadRunsBundle(orchDbPath, selectedRunId ? [selectedRunId] : [])
-    const coordWindows = collectCoordinatorWindows(bundle)
-    const tokenResult = await tailer.collect({
+    const coordWindows = buildCoordinatorWindows(bundle, asOf)
+    const tokenResult = await collectWorkerTokens({
       dispatches: bundle.allDispatches,
       coordinatorWindows: coordWindows,
-      storage,
       allowRescan: opts.forceRefresh
     })
 
@@ -707,7 +1003,8 @@ export function createWorkerRuntime(
       host,
       availableRuns: runs,
       settings,
-      freshness
+      freshness,
+      nowSec: asOf
     })
 
     const ctx: CachedContext = {
@@ -767,7 +1064,8 @@ export function createWorkerRuntime(
       localHeadShas,
       availableRuns: prev.availableRuns,
       settings,
-      freshness
+      freshness,
+      nowSec: prev.dashboard.asOf ?? Math.round(Date.now() / 1000)
     })
     decorateSpecDashboard(
       nextDash,
@@ -820,12 +1118,12 @@ export function createWorkerRuntime(
       const host = await queryHostSnapshot(orca)
       const runs = listRunsSummary(orchDbPath)
       const targetRunIds = prev.runId ? [prev.runId] : []
+      const asOf = Math.round(Date.now() / 1000)
       const bundle = loadRunsBundle(orchDbPath, targetRunIds)
-      const coordWindows = collectCoordinatorWindows(bundle)
-      const tokenResult = await tailer.collect({
+      const coordWindows = buildCoordinatorWindows(bundle, asOf)
+      const tokenResult = await collectWorkerTokens({
         dispatches: bundle.allDispatches,
         coordinatorWindows: coordWindows,
-        storage,
         allowRescan: false
       })
       const localHeadShas = new Map<string, string>()
@@ -853,7 +1151,8 @@ export function createWorkerRuntime(
         host,
         availableRuns: runs,
         settings,
-        freshness
+        freshness,
+        nowSec: asOf
       })
 
       lastContext = {
@@ -884,10 +1183,15 @@ export function createWorkerRuntime(
   disposables.push(orca.events.on('workspace.changed', onHostEvent))
 
   // RPC handlers
+  const transport = createPanelTransport(orca)
+  disposables.push(orca.panels.handle('panel.response.next', transport.next))
   disposables.push(
     orca.panels.handle('panel.hello', (input, ctx) => {
       const surface = input?.surface === 'editor' ? 'editor' : ctx?.panel?.surface === 'editor' ? 'editor' : 'panel'
       const panelId = ctx?.panel?.id ?? `panel-${activePanels.size + 1}`
+      if (!activePanels.has(panelId)) {
+        panelEpochs.set(panelId, (panelEpochs.get(panelId) ?? 0) + 1)
+      }
       activePanels.set(panelId, { surface, lastSeenAt: Date.now() })
       ensureWatching()
       const pendingFocus = surface === 'editor' ? navigator.consumePendingFocus() : null
@@ -898,8 +1202,16 @@ export function createWorkerRuntime(
   disposables.push(
     orca.panels.handle('panel.bye', (_input, ctx) => {
       const panelId = ctx?.panel?.id
-      if (panelId) activePanels.delete(panelId)
-      else activePanels.clear()
+      if (panelId) {
+        activePanels.delete(panelId)
+        panelEpochs.set(panelId, (panelEpochs.get(panelId) ?? 0) + 1)
+      } else {
+        activePanels.clear()
+        panelEpochs.clear()
+        allPanelsEpoch += 1
+      }
+      transport.clear(panelId)
+      forgetPanelBindings(panelId)
       if (activePanels.size === 0) scheduleIdleTeardown()
       return { ok: true as const }
     })
@@ -959,7 +1271,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('dashboard.load', async (input): Promise<DashboardPayload> => {
+    transport.handle('dashboard.load', async (input): Promise<DashboardPayload> => {
       if (input?.mode === 'run') {
         const ctx = await buildRunContext({
           runId: input.runId,
@@ -979,9 +1291,10 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('timeline.load', async (input): Promise<TimelinePayload> => {
+    transport.handle('timeline.load', async (input): Promise<TimelinePayload> => {
       const settings = await readPluginSettings(orca)
-      const range = input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
+      const range =
+        input?.range === '1h' || input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
       const runId = input?.runId ? String(input.runId) : null
       const entityKind: EntityKind =
         input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
@@ -1011,13 +1324,146 @@ export function createWorkerRuntime(
         settings,
         range,
         runId,
-        nowSec: Date.now() / 1000
+        nowSec: ctx.dashboard.asOf ?? Date.now() / 1000
       })
     })
   )
 
   disposables.push(
-    orca.panels.handle('spec.steps', async (input): Promise<SpecStepsPayload> => {
+    transport.handle('overview.load', async (input): Promise<OverviewPayload> => {
+      const settings = await readPluginSettings(orca)
+      const range: TimelineRange =
+        input?.range === '1h' || input?.range === '7d' || input?.range === '30d' ? input.range : 'all'
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
+      const botName = input?.botName
+      const ctx =
+        !input?.forceRefresh &&
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !botName || lastContext.botName === botName)
+          ? lastContext
+          : await buildSpecContext({
+              entityKind,
+              botName,
+              projectKey: projectKey ?? undefined,
+              forceRefresh: Boolean(input?.forceRefresh),
+              allowBackgroundGh: false
+            })
+      return buildOverview({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        range,
+        timezone: input?.timezone ?? null,
+        entityKind,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      })
+    })
+  )
+
+  disposables.push(
+    transport.handle('comparison.load', async (input): Promise<ComparisonPayload> => {
+      const settings = await readPluginSettings(orca)
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
+      const botName = input?.botName
+      const ctx =
+        !input?.forceRefresh &&
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !botName || lastContext.botName === botName)
+          ? lastContext
+          : await buildSpecContext({
+              entityKind,
+              botName,
+              projectKey: projectKey ?? undefined,
+              forceRefresh: Boolean(input?.forceRefresh),
+              allowBackgroundGh: false
+            })
+      const nowSec = ctx.dashboard.asOf ?? Math.round(Date.now() / 1000)
+      const { tasks, pendingTokens, pendingEvents } = buildComparisonTaskInputs({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings
+      })
+      const entityName =
+        entityKind === 'project'
+          ? ctx.dashboard.projectKey || ctx.projectKey || '当前项目'
+          : ctx.dashboard.botName || ctx.botName || '当前 Bot'
+      return buildComparison({
+        groupA: input.groupA,
+        groupB: input.groupB,
+        tasks,
+        nowSec,
+        projectKey: ctx.dashboard.projectKey ?? ctx.projectKey ?? null,
+        projectLabel: `${entityKind === 'project' ? '项目' : 'Bot'} ${entityName}`,
+        timezone: input?.timezone ?? null,
+        pendingTokens,
+        pendingEvents
+      })
+    })
+  )
+
+  disposables.push(
+    transport.handle('requirement.detail', async (input): Promise<RequirementDetailPayload> => {
+      const specKey = typeof input?.specKey === 'string' ? input.specKey.trim() : ''
+      if (!specKey) {
+        const err = new Error('缺少需求标识 specKey') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const settings = await readPluginSettings(orca)
+      const entityKind: EntityKind =
+        input?.entityKind === 'project' || (Boolean(input?.projectKey) && !input?.botName) ? 'project' : 'bot'
+      const projectKey = input?.projectKey ?? null
+      const botName = input?.botName
+      const ctx =
+        lastContext &&
+        lastContext.mode === 'spec' &&
+        lastContext.entityKind === entityKind &&
+        (entityKind === 'project'
+          ? lastContext.projectKey === projectKey
+          : !botName || lastContext.botName === botName)
+          ? lastContext
+          : await buildSpecContext({
+              entityKind,
+              botName,
+              projectKey: projectKey ?? undefined,
+              allowBackgroundGh: false
+            })
+      const analyses = await analysisChat.list()
+      return buildRequirementDetail({
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        specKey,
+        entityKind,
+        botName: input?.botName ?? ctx.botName,
+        projectKey: input?.projectKey ?? ctx.projectKey,
+        timezone: input?.timezone ?? null,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+        analyses: analyses.records
+      })
+    })
+  )
+
+  disposables.push(
+    transport.handle('spec.steps', async (input): Promise<SpecStepsPayload> => {
       const settings = await readPluginSettings(orca)
       if (input.mode === 'run' || input.specKey.startsWith('run:')) {
         const rid = input.runId ?? input.specKey.replace(/^run:/, '')
@@ -1108,7 +1554,7 @@ export function createWorkerRuntime(
   )
 
   disposables.push(
-    orca.panels.handle('task.detail', async (input): Promise<TaskDetailPayload> => {
+    transport.handle('task.detail', async (input): Promise<TaskDetailPayload> => {
       const settings = await readPluginSettings(orca)
       const raw = loadTaskDetailRaw(orchDbPath, input.runId, input.taskId)
       if (!raw) {
@@ -1120,10 +1566,9 @@ export function createWorkerRuntime(
       const tokenResult =
         lastContext && lastContext.bundle.tasksByRun.has(input.runId)
           ? lastContext.tokenResult
-          : await tailer.collect({
+          : await collectWorkerTokens({
               dispatches: raw.dispatches,
               coordinatorWindows: [],
-              storage,
               allowRescan: false
             })
 
@@ -1134,10 +1579,31 @@ export function createWorkerRuntime(
       let aggTurns = 0
       const provSet = new Set<string>()
       const modelCounts = new Map<string, number>()
+      const turnsByDispatch = new Map<string, number>()
+      let classTurns = 0
+      for (const d of raw.dispatches) {
+        const m = tokenResult.byDispatch.get(d.dispatchId)
+        const t = m?.usage.turns ?? 0
+        turnsByDispatch.set(d.dispatchId, t)
+        classTurns += t
+      }
+      const cls = classifyStep({
+        title: raw.title,
+        status: raw.status,
+        dispatches: raw.dispatches,
+        turns: classTurns,
+        turnsByDispatch,
+        reworkRegex: compileReworkRegex(settings.reworkPattern),
+        highTurnsThreshold: settings.highTurnsThreshold
+      })
+      const classByDispatch = new Map(
+        cls.dispatchClasses.filter((c) => c.dispatchId).map((c) => [c.dispatchId as string, c])
+      )
 
       const dispatches: TaskDetailDispatch[] = raw.dispatches.map((d) => {
         const m = tokenResult.byDispatch.get(d.dispatchId)
         const u = m?.usage ?? emptyTokenBucket()
+        const dc = classByDispatch.get(d.dispatchId)
         aggIn += u.input
         aggOut += u.output
         aggCr += u.cacheRead
@@ -1158,6 +1624,11 @@ export function createWorkerRuntime(
           durationSec: m?.durationSec ?? null,
           retryOf: d.retryOfDispatchId,
           followUpOf: d.followUpOfDispatchId,
+          workload: dc?.workload ?? 'unknown',
+          isRework: Boolean(dc?.isRework),
+          reasonCode: dc?.reasonCode ?? 'unclassified',
+          classificationReason: dc?.reason ?? '无法分类',
+          signals: dc?.signals ?? [],
           tokens: u,
           lastFailure: d.lastFailure
         }
@@ -1181,16 +1652,8 @@ export function createWorkerRuntime(
               ? 'exact_exclusive'
               : 'unknown_missing'
 
-      const cls = classifyStep({
-        title: raw.title,
-        status: raw.status,
-        dispatches: raw.dispatches,
-        turns: aggTurns,
-        reworkRegex: compileReworkRegex(settings.reworkPattern),
-        highTurnsThreshold: settings.highTurnsThreshold
-      })
-
       return {
+        asOf: Math.floor(Date.now() / 1000),
         runId: raw.runId,
         taskId: raw.taskId,
         title: raw.title,
@@ -1198,11 +1661,13 @@ export function createWorkerRuntime(
         category: cls.category,
         isRework: cls.isRework,
         reworkReason: cls.reworkReason,
+        workload: cls.workload,
+        classificationBasis: cls.basis,
         specExcerpt: raw.spec,
         resultSubject: raw.resultSubject,
         resultBody: raw.resultBody,
         provenance,
-        provenanceDetail: buildProvenanceDetail(provenance),
+        provenanceDetail: provenanceDetail(provenance),
         tokens: {
           input: aggIn,
           output: aggOut,
@@ -1258,6 +1723,284 @@ export function createWorkerRuntime(
   disposables.push(orca.panels.handle('nav.openTab', async (input) => navigator.openFullTab(orca, cli, input)))
   disposables.push(orca.panels.handle('nav.openTarget', async (input) => openReadOnlyTarget(orca, cli, input)))
 
+  async function resolveSnapshotContext(input: SnapshotCreateInput) {
+    const timezone = input.timezone ?? null
+    if (input.kind === 'selection') {
+      const start = typeof input.windowStart === 'number' && Number.isFinite(input.windowStart) ? input.windowStart : null
+      const end = typeof input.windowEnd === 'number' && Number.isFinite(input.windowEnd) ? input.windowEnd : null
+      if (start === null || end === null || start >= end) {
+        const err = new Error('时间选区需要有效的 windowStart 与 windowEnd，且起点必须早于终点') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      const entityKind: EntityKind =
+        input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
+          ? 'project'
+          : input.entityKind === 'bot'
+            ? 'bot'
+            : lastContext?.mode === 'spec'
+              ? lastContext.entityKind
+              : 'bot'
+      const botName = input.botName ?? (entityKind === 'bot' ? lastContext?.botName ?? undefined : undefined)
+      const projectKey =
+        input.projectKey ??
+        (entityKind === 'project' && lastContext?.mode === 'spec' ? lastContext.projectKey ?? undefined : undefined)
+      const ctx = input.runId
+        ? await buildRunContext({ runId: input.runId, forceRefresh: false })
+        : await buildSpecContext({
+            entityKind,
+            botName,
+            projectKey,
+            forceRefresh: false,
+            allowBackgroundGh: false
+          })
+      const settings = await readPluginSettings(orca)
+      return buildSnapshotData({
+        scope: {
+          ...input,
+          entityKind,
+          botName: ctx.dashboard.botName ?? botName,
+          projectKey: ctx.dashboard.projectKey ?? projectKey,
+          timezone
+        },
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
+      })
+    }
+    if (input.kind === 'requirement' || input.kind === 'project') {
+      const entityKind: EntityKind =
+        input.entityKind === 'project' || (Boolean(input.projectKey) && !input.botName)
+          ? 'project'
+          : input.entityKind === 'bot'
+            ? 'bot'
+            : lastContext?.mode === 'spec'
+              ? lastContext.entityKind
+              : 'bot'
+      const botName = input.botName ?? (entityKind === 'bot' ? lastContext?.botName ?? undefined : undefined)
+      const projectKey =
+        input.projectKey ??
+        (entityKind === 'project' && lastContext?.mode === 'spec' ? lastContext.projectKey ?? undefined : undefined)
+      const ctx = await buildSpecContext({
+        entityKind,
+        botName,
+        projectKey,
+        forceRefresh: false,
+        allowBackgroundGh: false
+      })
+      const settings = await readPluginSettings(orca)
+      return buildSnapshotData({
+        scope: { ...input, entityKind, botName: ctx.botName, projectKey: ctx.projectKey, timezone },
+        dashboard: ctx.dashboard,
+        bundle: ctx.bundle,
+        tokenResult: ctx.tokenResult,
+        ghGraph: ctx.ghGraph,
+        settings,
+        nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
+      })
+    }
+    let runId = input.runId ?? null
+    if (!runId && (input.kind === 'task' || input.kind === 'dispatch')) {
+      const scanBundles = (bundle: LocalRunsBundle): string | null => {
+        if (input.kind === 'task' && input.taskId) {
+          for (const [rid, tasks] of bundle.tasksByRun) {
+            if (tasks.some((t) => t.id === input.taskId)) return rid
+          }
+        }
+        if (input.kind === 'dispatch' && input.dispatchId) {
+          for (const [rid, list] of bundle.dispatchesByRun) {
+            if (list.some((d) => d.dispatchId === input.dispatchId)) return rid
+          }
+        }
+        return null
+      }
+      if (lastContext) runId = scanBundles(lastContext.bundle)
+      if (!runId) {
+        const allRuns = listRunsSummary(orchDbPath)
+        const scanned = loadRunsBundle(orchDbPath, allRuns.map((r) => r.id))
+        runId = scanBundles(scanned)
+      }
+    }
+    if (!runId) {
+      const err = new Error(
+        input.kind === 'run' ? '选定 Run 范围需要 runId' : `未找到${input.kind === 'task' ? '任务' : '派发'}所属的 Run`
+      ) as Error & { code: string }
+      err.code = input.kind === 'run' ? 'invalid_params' : 'scope_not_found'
+      throw err
+    }
+    const ctx = await buildRunContext({ runId, forceRefresh: false })
+    const settings = await readPluginSettings(orca)
+    return buildSnapshotData({
+      scope: { ...input, entityKind: input.entityKind ?? ctx.dashboard.entityKind, botName: input.botName ?? ctx.dashboard.botName, projectKey: input.projectKey ?? ctx.dashboard.projectKey, timezone },
+      dashboard: ctx.dashboard,
+      bundle: ctx.bundle,
+      tokenResult: ctx.tokenResult,
+      ghGraph: ctx.ghGraph,
+      settings,
+      nowSec: ctx.dashboard.asOf ?? Math.round(Date.now() / 1000),
+      readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds)
+    })
+  }
+
+  disposables.push(
+    transport.handle('snapshot.create', async (input, context) => {
+      if (disposed) throw staleSnapshotCreateError()
+      const guard = captureSnapshotCreateGuard(context)
+      const built = await resolveSnapshotContext(input)
+      // Closing/reopening the panel, rebuilding the index or disposing the Worker while this
+      // request was awaiting context invalidates it before it can write data or a binding.
+      ensureSnapshotCreateFresh(guard)
+      // Authorization is never accepted from panel input or stored in the readable index.
+      const created = persistSnapshot(snapshotIndexDir, built)
+      if (guard.panel) rememberPanelBinding(created.meta.snapshotId, guard.panel, created.meta)
+      return created
+    })
+  )
+  const evidenceTrust = deps?.evidenceTrust ?? null
+  // An explicit host/Worker trust port is authoritative: its denial is never bypassed by the
+  // default creator-panel binding. Without one, the in-memory creator binding is the only port.
+  const queryTrust = evidenceTrust ?? creatorPanelTrust
+  disposables.push(
+    transport.handle('snapshot.query', async (input, context) => {
+      const guard = captureSnapshotCreateGuard(context)
+      const caller: SnapshotAccessCaller = {
+        panelId: context?.panel?.id ?? null,
+        surface: context?.panel?.surface ?? null,
+        contributionId: context?.panel?.contributionId ?? null
+      }
+      const result = await querySnapshot(snapshotIndexDir, input, {
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds),
+        caller,
+        verifyEvidenceAccess: (request) => queryTrust.verify(request)
+      })
+      ensureSnapshotCreateFresh(guard)
+      return result
+    })
+  )
+  disposables.push(
+    orca.panels.handle('snapshot.report', async (input, context) => {
+      const caller: SnapshotAccessCaller = {
+        panelId: context?.panel?.id ?? null,
+        surface: context?.panel?.surface ?? null,
+        contributionId: context?.panel?.contributionId ?? null
+      }
+      return buildSnapshotReport(snapshotIndexDir, input, {
+        readTraceSources: (sessionIds) => tailer.readTraceSources(sessionIds),
+        caller,
+        ...(evidenceTrust ? { verifyEvidenceAccess: (request) => evidenceTrust.verify(request) } : {})
+      })
+    })
+  )
+  disposables.push(orca.panels.handle('snapshot.status', async () => snapshotIndexStatus(snapshotIndexDir)))
+  disposables.push(
+    orca.panels.handle('snapshot.initialize', async () => {
+      snapshotEpoch += 1
+      transport.clear()
+      forgetPanelBindings()
+      return initializeSnapshotIndex(snapshotIndexDir)
+    })
+  )
+  disposables.push(
+    orca.panels.handle('snapshot.rebuild', async () => {
+      snapshotEpoch += 1
+      transport.clear()
+      forgetPanelBindings()
+      return rebuildSnapshotIndex(snapshotIndexDir)
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('analysis.chat.capabilities', async (input) => analysisChat.capabilities(input))
+  )
+  disposables.push(
+    transport.handle('analysis.prepare', async (input, context): Promise<AnalysisPrepareResult> => {
+      const scopeInput = input?.scope
+      if (!scopeInput || typeof scopeInput !== 'object') {
+        const err = new Error('缺少分析范围 scope') as Error & { code: string }
+        err.code = 'invalid_params'
+        throw err
+      }
+      if (disposed) throw staleSnapshotCreateError()
+      const guard = captureSnapshotCreateGuard(context)
+      const built = await resolveSnapshotContext(scopeInput)
+      ensureSnapshotCreateFresh(guard)
+      const created = persistSnapshot(snapshotIndexDir, built)
+      const snapshotId = created.meta.snapshotId
+      const revision = created.meta.versions.revision
+      // 已固定的全量数据，不能用面板任务第一页代替整个分析范围。
+      const summaryData = { ...built.summary, versions: created.meta.versions }
+      const rawQuestionType = typeof input.questionType === 'string' ? input.questionType.trim() : ''
+      const questionType = (ANALYSIS_QUESTION_TYPES as readonly string[]).includes(rawQuestionType)
+        ? (rawQuestionType as AnalysisPrepareResult['questionType'])
+        : '综合复盘'
+      const rawQuestion = typeof input.question === 'string' && input.question.trim() ? input.question.trim().slice(0, 2000) : null
+      const tasks = built.tasks
+      let selectionSummary = null
+      if (created.meta.scope.kind === 'selection') {
+        const selectionResp = (await querySnapshot(snapshotIndexDir, {
+          snapshotId,
+          revision,
+          kind: 'selection',
+          granularity: 'events'
+        })) as SnapshotQueryResponse<SnapshotSelectionData>
+        selectionSummary = selectionReportProjection(selectionResp.data)
+      }
+      const summary = buildAnalysisSummaryText({
+        meta: created.meta,
+        summary: summaryData,
+        tasks,
+        selection: selectionSummary
+      })
+      const now = Date.now()
+      return {
+        analysisId: `analysis-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+        snapshotId,
+        revision,
+        versions: created.meta.versions,
+        scope: created.meta.scope,
+        scopeLabel: created.meta.scope.label,
+        asOf: created.meta.createdAt,
+        asOfIso: created.meta.asOfIso,
+        timezone: created.meta.tz,
+        questionType,
+        question: rawQuestion,
+        prompt: buildDefaultAnalysisPrompt(questionType, rawQuestion, created.meta.scope.label),
+        summary,
+        missingCount: summaryData.missingReasons.length,
+        createdAt: created.meta.createdAt
+      }
+    })
+  )
+  disposables.push(
+    orca.panels.handle('analysis.components', async () => {
+      const opts: { pluginRoot?: string; homeDir?: string; skillPaths?: string[] } = {
+        homeDir: deps?.analysisHomeDir,
+        skillPaths: deps?.analysisSkillPaths
+      }
+      if (deps?.analysisPluginRoot) opts.pluginRoot = deps.analysisPluginRoot
+      return analyzeComponents(opts)
+    })
+  )
+  disposables.push(orca.panels.handle('analysis.chat.start', async (input) => analysisChat.start(input)))
+  disposables.push(orca.panels.handle('analysis.chat.wait', async (input) => analysisChat.wait(input)))
+  disposables.push(orca.panels.handle('analysis.chat.replay', async (input) => analysisChat.replay(input)))
+  disposables.push(orca.panels.handle('analysis.chat.list', async () => analysisChat.list()))
+  disposables.push(
+    orca.panels.handle('analysis.chat.read', async (input, context) =>
+      analysisChat.readReply(input, { callerAttested: Boolean(validPluginPanel(context?.panel)) })
+    )
+  )
+  disposables.push(
+    orca.panels.handle('analysis.history.synthesize', async (input, context) =>
+      analysisChat.synthesizeHistory(input, { callerAttested: Boolean(validPluginPanel(context?.panel)) })
+    )
+  )
+
   disposables.push(orca.panels.handle('settings.get', async () => readPluginSettings(orca)))
   disposables.push(
     orca.panels.handle('settings.update', async (input) => {
@@ -1293,9 +2036,14 @@ export function createWorkerRuntime(
     activePanelCount: () => activePanels.size,
     dispose() {
       disposed = true
+      snapshotEpoch += 1
+      allPanelsEpoch += 1
       clearIdleTimer()
       watcher.stop()
       activePanels.clear()
+      panelEpochs.clear()
+      transport.clear()
+      forgetPanelBindings()
       for (const d of disposables) {
         try {
           d.dispose()

@@ -2,6 +2,7 @@
 // daily completion buckets, and client-side metrics from task detail dispatches.
 
 import type {
+  TaskDetailDispatch,
   TaskDetailPayload,
   TimeMetrics,
   TimelineDispatch,
@@ -35,6 +36,10 @@ export function mergeClientSpans(list: Span[]): Span[] {
   return out
 }
 
+function unionClientSpans(spans: Span[]): number {
+  return mergeClientSpans(spans).reduce((sum, r) => sum + (r.e - r.s), 0)
+}
+
 export function gapsFromMerged(merged: Span[]): Span[] {
   const out: Span[] = []
   for (let i = 0; i < merged.length - 1; i++) {
@@ -59,19 +64,52 @@ export function clipSpanClient(
   return { s: s2, e: e2 }
 }
 
+function peakClientSpans(intervals: Span[]): number {
+  const events: Array<{ t: number; d: number }> = []
+  for (const r of intervals) {
+    if (!(r.e > r.s)) continue
+    events.push({ t: r.s, d: 1 })
+    events.push({ t: r.e, d: -1 })
+  }
+  events.sort((a, b) => a.t - b.t || a.d - b.d)
+  let cur = 0
+  let peak = 0
+  for (const ev of events) {
+    cur += ev.d
+    if (cur > peak) peak = cur
+  }
+  return peak
+}
+
 export function clientMetricsFromDispatches(
   dispatches: TimelineDispatch[] | undefined,
   pay: TimelineWindow,
   isRework: boolean
 ): TimeMetrics {
+  const seen = new Set<string>()
+  const list: TimelineDispatch[] = []
+  for (const d of dispatches || []) {
+    if (d.id) {
+      if (seen.has(d.id)) continue
+      seen.add(d.id)
+    }
+    list.push(d)
+  }
   const intervals: Span[] = []
-  const reworkIntervals: Span[] = []
+  const classIntervals: Record<string, Span[]> = {
+    normal: [],
+    quality: [],
+    rework: [],
+    sync: [],
+    unknown: []
+  }
   let firstStart: number | null = null
   let lastEnd: number | null = null
   let ongoing = false
   let timed = false
-  for (const d of dispatches || []) {
+  for (const d of list) {
     if (d.start === null || d.end === null || !Number.isFinite(d.start) || !Number.isFinite(d.end)) continue
+    if (d.invalid) continue
     timed = true
     const end = Math.max(d.start, d.end)
     if (d.ongoing) ongoing = true
@@ -80,19 +118,30 @@ export function clientMetricsFromDispatches(
     const sp = clipSpanClient(d.start, end, pay)
     if (sp && sp.e > sp.s) {
       intervals.push(sp)
-      if (isRework) reworkIntervals.push(sp)
+      const w = d.workload || (d.isRework || isRework ? 'rework' : 'normal')
+      const bucket = classIntervals[w] ?? classIntervals.unknown
+      bucket.push(sp)
     }
   }
+  const asOf = pay.endSec ?? Math.floor(Date.now() / 1000)
   if (!timed) {
     return {
       totalSec: null,
       activeSec: null,
       waitSec: null,
+      dispatchSumSec: null,
+      dispatchPeak: 0,
+      avgParallelism: null,
       reworkSec: null,
       reworkPct: null,
-      dispatchCount: (dispatches || []).length,
+      normalSec: null,
+      reviewSec: null,
+      syncSec: null,
+      unknownSec: null,
+      dispatchCount: list.length,
       firstStart: null,
       lastEnd: null,
+      asOf,
       ongoing: false,
       unknown: true
     }
@@ -100,16 +149,25 @@ export function clientMetricsFromDispatches(
   const merged = mergeClientSpans(intervals)
   const active = merged.reduce((sum, r) => sum + (r.e - r.s), 0)
   const total = merged.length > 0 ? Math.max(0, merged[merged.length - 1].e - merged[0].s) : 0
-  const rework = mergeClientSpans(reworkIntervals).reduce((sum, r) => sum + (r.e - r.s), 0)
+  const cumulative = intervals.reduce((sum, r) => sum + Math.max(0, r.e - r.s), 0)
+  const rework = unionClientSpans(classIntervals.rework)
   return {
     totalSec: total,
     activeSec: active,
     waitSec: Math.max(0, total - active),
+    dispatchSumSec: cumulative,
+    dispatchPeak: peakClientSpans(intervals),
+    avgParallelism: total > 0 ? Math.round((cumulative / total) * 100) / 100 : null,
     reworkSec: rework,
     reworkPct: active > 0 ? Math.round((rework / active) * 1000) / 10 : null,
-    dispatchCount: (dispatches || []).length,
+    normalSec: unionClientSpans(classIntervals.normal),
+    reviewSec: unionClientSpans(classIntervals.quality),
+    syncSec: unionClientSpans(classIntervals.sync),
+    unknownSec: unionClientSpans(classIntervals.unknown),
+    dispatchCount: list.length,
     firstStart,
     lastEnd,
+    asOf,
     ongoing,
     unknown: false
   }
@@ -229,39 +287,128 @@ export function buildDailyBars(
   })
 }
 
+const ACTIVE_DISPATCH_STATUSES: Record<string, true> = {
+  dispatched: true,
+  in_progress: true,
+  running: true,
+  active: true,
+  working: true,
+  started: true,
+  queued: true,
+  pending: true
+}
+
 export function timeMetricsFromDetail(det: TaskDetailPayload | null | undefined): TimeMetrics | null {
   if (!det || !Array.isArray(det.dispatches) || det.dispatches.length === 0) return null
-  const nowMs = Date.now()
+  const asOf = det.asOf ?? Math.floor(Date.now() / 1000)
   const intervals: Span[] = []
+  const classSpans: Record<string, Span[]> = { normal: [], quality: [], rework: [], sync: [], unknown: [] }
+  const pushInterval = (d: TaskDetailDispatch, s: number, e: number) => {
+    const sp = { s, e }
+    intervals.push(sp)
+    const w = d.workload || (d.isRework ? 'rework' : 'unknown')
+    const bucket = classSpans[w] ?? classSpans.unknown
+    bucket.push(sp)
+  }
   let ongoing = false
   let firstStart: number | null = null
   let lastEnd: number | null = null
-  for (const d of det.dispatches) {
+  const seen = new Set<string>()
+  const unique = det.dispatches.filter((d) => {
+    if (!d.dispatchId) return true
+    if (seen.has(d.dispatchId)) return false
+    seen.add(d.dispatchId)
+    return true
+  })
+  for (const d of unique) {
     const sMs = d.dispatchedAt ? Date.parse(d.dispatchedAt) : NaN
     if (!Number.isFinite(sMs)) continue
-    const hasEnd = Boolean(d.completedAt)
-    const parsedEnd = hasEnd && d.completedAt ? Date.parse(d.completedAt) : nowMs
-    if (!hasEnd) ongoing = true
     const s = sMs / 1000
-    let ee = (Number.isFinite(parsedEnd) ? parsedEnd : nowMs) / 1000
-    if (ee < s) ee = s
     firstStart = firstStart === null ? s : Math.min(firstStart, s)
-    lastEnd = lastEnd === null ? ee : Math.max(lastEnd, ee)
-    if (ee > s) intervals.push({ s, e: ee })
+    const hasEnd = Boolean(d.completedAt)
+    const parsedEndMs = hasEnd && d.completedAt ? Date.parse(d.completedAt) : NaN
+    const activeStatus = !d.status || Boolean(ACTIVE_DISPATCH_STATUSES[d.status.trim().toLowerCase()])
+    if (!hasEnd && activeStatus) {
+      ongoing = true
+      const ee = asOf >= s ? asOf : s
+      lastEnd = lastEnd === null ? ee : Math.max(lastEnd, ee)
+      if (ee > s) pushInterval(d, s, ee)
+      continue
+    }
+    if (hasEnd && Number.isFinite(parsedEndMs)) {
+      let ee = parsedEndMs / 1000
+      if (ee < s) ee = s
+      lastEnd = lastEnd === null ? ee : Math.max(lastEnd, ee)
+      if (ee > s) pushInterval(d, s, ee)
+    }
+    // Terminal status with missing/illegal completion time: keep the known start only.
   }
-  if (firstStart === null) return { unknown: true, dispatchCount: det.dispatches.length, totalSec: null, activeSec: null, waitSec: null, reworkSec: null, reworkPct: null, firstStart: null, lastEnd: null, ongoing: false } as TimeMetrics
+  if (firstStart === null) {
+    return {
+      totalSec: null,
+      activeSec: null,
+      waitSec: null,
+      dispatchSumSec: null,
+      dispatchPeak: 0,
+      avgParallelism: null,
+      reworkSec: null,
+      reworkPct: null,
+      normalSec: null,
+      reviewSec: null,
+      syncSec: null,
+      unknownSec: null,
+      dispatchCount: unique.length,
+      firstStart: null,
+      lastEnd: null,
+      asOf,
+      ongoing: false,
+      unknown: true
+    }
+  }
+  if (intervals.length === 0) {
+    return {
+      totalSec: null,
+      activeSec: 0,
+      waitSec: null,
+      dispatchSumSec: null,
+      dispatchPeak: 0,
+      avgParallelism: null,
+      reworkSec: 0,
+      reworkPct: null,
+      normalSec: 0,
+      reviewSec: 0,
+      syncSec: 0,
+      unknownSec: 0,
+      dispatchCount: unique.length,
+      firstStart,
+      lastEnd,
+      asOf,
+      ongoing,
+      unknown: false
+    }
+  }
   const merged = mergeClientSpans(intervals)
   const active = merged.reduce((sum, r) => sum + (r.e - r.s), 0)
-  const total = lastEnd !== null ? Math.max(0, lastEnd - firstStart) : null
+  const total = merged.length > 0 ? Math.max(0, merged[merged.length - 1].e - merged[0].s) : null
+  const cumulative = intervals.reduce((sum, r) => sum + Math.max(0, r.e - r.s), 0)
+  const rework = unionClientSpans(classSpans.rework)
   return {
     totalSec: total,
     activeSec: active,
     waitSec: total !== null ? Math.max(0, total - active) : null,
-    reworkSec: null,
-    reworkPct: null,
-    dispatchCount: det.dispatches.length,
+    dispatchSumSec: cumulative,
+    dispatchPeak: peakClientSpans(intervals),
+    avgParallelism: total !== null && total > 0 ? Math.round((cumulative / total) * 100) / 100 : null,
+    reworkSec: rework,
+    reworkPct: active > 0 ? Math.round((rework / active) * 1000) / 10 : null,
+    normalSec: unionClientSpans(classSpans.normal),
+    reviewSec: unionClientSpans(classSpans.quality),
+    syncSec: unionClientSpans(classSpans.sync),
+    unknownSec: unionClientSpans(classSpans.unknown),
+    dispatchCount: unique.length,
     firstStart,
     lastEnd,
+    asOf,
     ongoing,
     unknown: false
   }

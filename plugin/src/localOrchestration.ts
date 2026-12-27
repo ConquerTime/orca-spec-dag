@@ -13,9 +13,11 @@ export type SqliteRow = Record<string, unknown>
 export type SqliteStatement = {
   all(...params: unknown[]): SqliteRow[]
   get(...params: unknown[]): SqliteRow | undefined
+  run(...params: unknown[]): unknown
 }
 export type SqliteDatabase = {
   prepare(sql: string): SqliteStatement
+  exec(sql: string): void
   close(): void
 }
 export type SqliteModule = {
@@ -41,6 +43,8 @@ export type LocalTaskRecord = {
   resultPrNumbers: number[]
   createdAt: string | null
   completedAt: string | null
+  /** 可选：该任务用量样本生成时的统计规则版本；缺省按当前版本处理。 */
+  statsVersion?: string | null
 }
 
 export type LocalDispatchRecord = {
@@ -132,19 +136,8 @@ export function resolveOrcaAppDir(override?: string): string {
   return join(home, '.config', 'orca')
 }
 
-export function sanitizeText(raw: unknown, maxLen = 1600): string {
-  if (!raw) return ''
-  let text = String(raw)
-  text = text.replace(
-    /(bearer\s+[a-z0-9._\-]{10,}|sk-[a-z0-9_\-]{12,}|ghp_[a-z0-9]{12,}|gho_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|cookie:\s*[^\n]+|(?:api[_-]?key|secret|access[_-]?token|password)\s*[:=]\s*[^\s,;]+)/gi,
-    '[REDACTED]'
-  )
-  text = text.replace(/\/Users\/[^/\s"'`]+(?:\/[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  text = text.replace(/\/home\/[^/\s"'`]+(?:\/[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  text = text.replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+(?:\\[^\s"'`,;)\]]*)?/g, '[LOCAL_PATH]')
-  if (text.length > maxLen) return text.slice(0, maxLen) + '…'
-  return text
-}
+import { sanitizeText } from './textSanitize.mjs'
+export { sanitizeText } from './textSanitize.mjs'
 
 export function parseTsSec(v: unknown): number | null {
   if (v === null || v === undefined) return null
@@ -478,6 +471,51 @@ export function loadRunsBundle(dbPath: string, runIds: string[]): LocalRunsBundl
     conn.close()
   }
 
+  return out
+}
+
+/**
+ * Loads every dispatch that references any of the given sessions, across all Runs.
+ * Attribution must see the complete related set so narrowing the visible scope
+ * (single Run, task or dispatch) never turns a shared session into an exclusive one.
+ */
+export function loadRelatedDispatchesBySessions(dbPath: string, sessionIds: string[]): LocalDispatchRecord[] {
+  const unique = [...new Set(sessionIds.filter(Boolean))]
+  if (unique.length === 0) return []
+  const conn = openReadOnlyDb(dbPath)
+  if (!conn) return []
+  const out: LocalDispatchRecord[] = []
+  const seen = new Set<string>()
+  try {
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200)
+      const ph = chunk.map(() => '?').join(',')
+      const rows = conn
+        .prepare(
+          `SELECT dc.id AS dispatch_id, dc.task_id, dc.run_id, dc.assignee_orca_session_id,
+                  dc.creator_orca_session_id, dc.status, dc.dispatched_at, dc.completed_at,
+                  dc.retry_of_dispatch_id, dc.follow_up_of_dispatch_id,
+                  wd.worktree_id, wd.agent_terminal_handle, wd.last_error,
+                  dc.last_failure, wdf.model AS dock_model
+           FROM dispatch_contexts dc
+           LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+           LEFT JOIN worker_dock_facts wdf ON wdf.dispatch_id = dc.id
+           WHERE dc.assignee_orca_session_id IN (${ph})
+           ORDER BY dc.dispatched_at ASC`
+        )
+        .all(...chunk)
+      for (const dr of rows) {
+        const rec = mapDispatchRow(dr)
+        if (!rec.dispatchId || seen.has(rec.dispatchId)) continue
+        seen.add(rec.dispatchId)
+        out.push(rec)
+      }
+    }
+  } catch {
+    // return whatever was loaded
+  } finally {
+    conn.close()
+  }
   return out
 }
 
